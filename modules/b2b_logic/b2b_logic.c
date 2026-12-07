@@ -1816,8 +1816,8 @@ int pv_get_entity(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	b2bl_tuple_t *tuple;
 	b2bl_entity_id_t *entity;
 	b2bl_entity_id_t *curr_entities[MAX_BRIDGE_ENT];
-	b2bl_entity_id_t dummy_entity;
-	b2b_dlginfo_t dummy_dlginfo;
+	b2bl_entity_id_t dummy_entity = {0};
+	b2b_dlginfo_t dummy_dlginfo = {{0}};
 	str callid = {NULL, 0};
 	int i;
 	int locked = 0;
@@ -1936,6 +1936,12 @@ int pv_get_entity(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 		}
 		break;
 	case PV_ENTITY_ID:
+		if (entity == &dummy_entity) {
+			/* the entity is not created yet, its id is not known */
+			LM_DBG("Entity id not known yet for tuple: [%.*s]\n",
+				tuple->key->len, tuple->key->s);
+			goto ret_null;
+		}
 		res->rs = entity->scenario_id;
 		break;
 	case PV_ENTITIY_FROMTAG:
