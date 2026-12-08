@@ -505,22 +505,26 @@ unsigned int b2b_table_hsize(b2b_table table)
 int b2b_parse_key(str* key, unsigned int hsize, unsigned int* hash_index,
 		unsigned int* local_index)
 {
-	char* p;
+	char *p, *end;
 	str s;
 
 	if(!key || !key->s)
 		return -1;
 
-	if(strncmp(key->s, b2b_key_prefix.s, b2b_key_prefix.len) != 0 ||
-			key->len<(b2b_key_prefix.len +4) || key->s[b2b_key_prefix.len]!='.')
+	/* the key may come from a SIP message, the database or a cluster peer:
+	 * it is not NUL-terminated, so never look past key->len */
+	if(key->len < b2b_key_prefix.len + 4 ||
+			strncmp(key->s, b2b_key_prefix.s, b2b_key_prefix.len) != 0 ||
+			key->s[b2b_key_prefix.len]!='.')
 	{
 		LM_DBG("Does not have b2b_entities prefix\n");
 		return -1;
 	}
+	end = key->s + key->len;
 
 	s.s = key->s + b2b_key_prefix.len+1;
-	p= strchr(s.s, '.');
-	if(p == NULL || ((p-s.s) > key->len) )
+	p = q_memchr(s.s, '.', end - s.s);
+	if(p == NULL)
 	{
 		LM_DBG("Wrong format for b2b key\n");
 		return -1;
@@ -540,8 +544,8 @@ int b2b_parse_key(str* key, unsigned int hsize, unsigned int* hash_index,
 
 	p++;
 	s.s = p;
-	p= strchr(s.s, '.');
-	if(p == NULL || ((p-s.s) > key->len) )
+	p = q_memchr(s.s, '.', end - s.s);
+	if(p == NULL)
 	{
 		LM_DBG("Wrong format for b2b key\n");
 		return -1;
