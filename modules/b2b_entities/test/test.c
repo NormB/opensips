@@ -63,6 +63,12 @@ static void test_parse_key(void)
 	ok(b2b_parse_key(&key, server_hsize, &h, &l) < 0,
 		"huge hash index is rejected");
 
+	/* keys are not NUL-terminated: a dot past the end must not count */
+	key.s = "B2B.3.4.x";
+	key.len = 7; /* "B2B.3.4" */
+	ok(b2b_parse_key(&key, server_hsize, &h, &l) < 0,
+		"a key is not read past its length");
+
 	ok(b2b_et_hsize(B2B_SERVER) == 16 && b2b_et_hsize(B2B_CLIENT) == 8 &&
 		b2b_et_hsize(B2B_NONE) == 16, "table size by entity type");
 }
