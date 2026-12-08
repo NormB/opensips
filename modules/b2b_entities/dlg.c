@@ -395,10 +395,42 @@ b2b_dlg_t* b2b_search_htable_next(b2b_dlg_t* start_dlg, b2b_table table, unsigne
 	return dlg;
 }
 
-b2b_dlg_t* b2b_search_htable(b2b_table table, unsigned int hash_index,
-		unsigned int local_index)
+/* A server entity's callee tag is its key, or its key followed by
+ * ".<leg index>" once a reply went out on an indexed early leg: either
+ * form names the same entity. */
+static int b2b_server_key_match(const str *tag, const str *key)
 {
-	return b2b_search_htable_next(NULL, table, hash_index, local_index);
+	const str *s = tag->len <= key->len ? tag : key;
+	const str *l = s == tag ? key : tag;
+	int i;
+
+	if (!s->s || !l->s || memcmp(l->s, s->s, s->len))
+		return 0;
+	if (l->len == s->len)
+		return 1;
+	if (l->s[s->len] != '.' || l->len == s->len + 1)
+		return 0;
+	for (i = s->len + 1; i < l->len; i++)
+		if (l->s[i] < '0' || l->s[i] > '9')
+			return 0;
+	return 1;
+}
+
+/* The entity with this key. The indexes in a key are not unique: entities
+ * sharing them are told apart by the full key, which is the callee tag of
+ * a server entity and the Call-ID of a client one. */
+b2b_dlg_t* b2b_search_htable(b2b_table table, unsigned int hash_index,
+		unsigned int local_index, const str *key)
+{
+	b2b_dlg_t *dlg = NULL;
+
+	while ((dlg = b2b_search_htable_next(dlg, table, hash_index,
+			local_index)))
+		if (table == server_htable ?
+				b2b_server_key_match(&dlg->tag[CALLEE_LEG], key) :
+				str_match(&dlg->callid, key))
+			return dlg;
+	return NULL;
 }
 
 /* this is only called by server new */
@@ -2138,7 +2170,7 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 		B2BE_LOCK_GET(table, hash_index);
 		if(dlginfo == NULL)
 		{
-			dlg = b2b_search_htable(table, hash_index, local_index);
+			dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 		}
 		else
 		{
@@ -2557,7 +2589,7 @@ void b2b_entity_delete(enum b2b_entity_type et, str* b2b_key,
 		dlg = b2b_search_htable_dlg(table, hash_index, local_index,
 		&dlginfo->totag, &dlginfo->fromtag, &dlginfo->callid);
 	else
-		dlg = b2b_search_htable(table, hash_index, local_index);
+		dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 
 	if(dlg== NULL)
 	{
@@ -2640,7 +2672,7 @@ int b2b_entity_exists(enum b2b_entity_type et, str* b2b_key)
 	}
 
 	B2BE_LOCK_GET(table, hash_index);
-	dlg = b2b_search_htable(table, hash_index, local_index);
+	dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 	B2BE_LOCK_RELEASE(table, hash_index);
 
 	return dlg?1:0;
@@ -2930,7 +2962,7 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 		B2BE_LOCK_GET(table, hash_index);
 		if(dlginfo == NULL)
 		{
-			dlg = b2b_search_htable(table, hash_index, local_index);
+			dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 		}
 		else
 		{
@@ -3649,7 +3681,7 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	B2BE_LOCK_GET(htable, hash_index);
 	if(!dlg_based_search)
 	{
-		dlg = b2b_search_htable(htable, hash_index, local_index);
+		dlg = b2b_search_htable(htable, hash_index, local_index, b2b_key);
 	}
 	else
 	{

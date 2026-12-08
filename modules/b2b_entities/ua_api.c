@@ -552,7 +552,7 @@ static int ua_build_hdrs(str *hdrs, int body, str *content_type, str *extra_head
 /* looks the key up in both tables; returns the dialog with its lock
  * acquired, or NULL with no lock held */
 static b2b_dlg_t *ua_get_dlg_by_key(unsigned int hash_index,
-	unsigned int local_index, int *et)
+	unsigned int local_index, str *key, int *et)
 {
 	b2b_dlg_t *dlg;
 
@@ -560,7 +560,7 @@ static b2b_dlg_t *ua_get_dlg_by_key(unsigned int hash_index,
 		*et = B2B_SERVER;
 		B2BE_LOCK_GET(server_htable, hash_index);
 
-		dlg = b2b_search_htable(server_htable, hash_index, local_index);
+		dlg = b2b_search_htable(server_htable, hash_index, local_index, key);
 		if (dlg)
 			return dlg;
 		B2BE_LOCK_RELEASE(server_htable, hash_index);
@@ -570,7 +570,7 @@ static b2b_dlg_t *ua_get_dlg_by_key(unsigned int hash_index,
 		*et = B2B_CLIENT;
 		B2BE_LOCK_GET(client_htable, hash_index);
 
-		dlg = b2b_search_htable(client_htable, hash_index, local_index);
+		dlg = b2b_search_htable(client_htable, hash_index, local_index, key);
 		if (dlg)
 			return dlg;
 		B2BE_LOCK_RELEASE(client_htable, hash_index);
@@ -598,7 +598,7 @@ int ua_send_reply(int et, str *b2b_key, int method, int code, str *reason,
 	 * we do a lookup now in both hashtables */
 	if (et == B2B_NONE) {
 		/* ua_get_dlg_by_key also aquires the dlg lock */
-		dlg = ua_get_dlg_by_key(hash_index, local_index, &et);
+		dlg = ua_get_dlg_by_key(hash_index, local_index, b2b_key, &et);
 		if (!dlg) {
 			LM_ERR("No dialog found for b2b key [%.*s]\n",
 				b2b_key->len, b2b_key->s);
@@ -655,7 +655,7 @@ int ua_send_request(int et, str *b2b_key, str *method, str *body,
 	 * we do a lookup now in both hashtables */
 	if (et == B2B_NONE) {
 		/* ua_get_dlg_by_key also aquires the dlg lock */
-		dlg = ua_get_dlg_by_key(hash_index, local_index, &et);
+		dlg = ua_get_dlg_by_key(hash_index, local_index, b2b_key, &et);
 		if (!dlg) {
 			LM_ERR("No dialog found for b2b key [%.*s]\n",
 				b2b_key->len, b2b_key->s);
@@ -709,7 +709,7 @@ int ua_entity_delete(int et, str* b2b_key, int db_del, int remove_tl)
 	 * we do a lookup now in both hashtables */
 	if (et == B2B_NONE) {
 		/* ua_get_dlg_by_key also aquires the dlg lock */
-		dlg = ua_get_dlg_by_key(hash_index, local_index, &et);
+		dlg = ua_get_dlg_by_key(hash_index, local_index, b2b_key, &et);
 
 		if(et == B2B_SERVER)
 			table = server_htable;
@@ -729,7 +729,7 @@ int ua_entity_delete(int et, str* b2b_key, int db_del, int remove_tl)
 
 		B2BE_LOCK_GET(table, hash_index);
 
-		dlg = b2b_search_htable(table, hash_index, local_index);
+		dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 		if(dlg== NULL)
 		{
 			LM_ERR("No dialog found\n");
@@ -1181,7 +1181,7 @@ mi_response_t *b2b_ua_session_list(const mi_params_t *params,
 		}
 
 		/* ua_get_dlg_by_key also aquires the dlg lock */
-		dlg = ua_get_dlg_by_key(hash_index, local_index, &et);
+		dlg = ua_get_dlg_by_key(hash_index, local_index, &key, &et);
 
 		if(et == B2B_SERVER)
 			table = server_htable;
