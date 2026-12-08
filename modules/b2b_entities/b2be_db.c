@@ -623,6 +623,13 @@ static int load_entity(int_str_t *vals)
 	dlg.tag[1] = vals[2].s;
 	dlg.callid = vals[3].s;
 
+	/* a record missing a field the dialog can't work without is skipped */
+	if ((type != B2B_SERVER && type != B2B_CLIENT) || !dlg.callid.len ||
+			!vals[5].s.s || !vals[7].s.s) {
+		LM_ERR("missing type, callid, from_uri or to_uri\n");
+		return -1;
+	}
+
 	if(type == B2B_SERVER)/* extract hash and local index */
 	{
 		b2b_key = &vals[2].s;
@@ -697,13 +704,13 @@ static int load_entity(int_str_t *vals)
 	if (!b2b_htable_insert(htable,shm_dlg,hash_index, b2b_key, type, 1, 0, 0))
 	{
 		LM_ERR("Failed to insert new record\n");
-		return -1;
+		goto error;
 	}
 
 	if (vals[14].s.len) {
 		if (shm_str_dup(&shm_dlg->storage, &vals[14].s) < 0) {
 			LM_ERR("oom!\n");
-			return -1;
+			goto error;
 		}
 	}
 
@@ -718,12 +725,16 @@ static int load_entity(int_str_t *vals)
 		if(new_leg== NULL)
 		{
 			LM_ERR("Failed to construct b2b leg structure\n");
-			return -1;
+			goto error;
 		}
 		shm_dlg->legs = new_leg;
 	}
 
 	return 0;
+error:
+	/* the dialog is already linked in the table: don't leave it half-built */
+	b2b_delete_record(shm_dlg, htable, hash_index);
+	return -1;
 }
 
 int b2b_entities_restore_db(void)
@@ -786,7 +797,8 @@ int b2b_entities_restore_db(void)
 
 			memset(vals, 0, sizeof vals);
 
-			vals[0].i      = row_vals[0].val.int_val;
+			/* a NULL type is not a valid entity type, unlike 0 (server) */
+			vals[0].i      = VAL_NULL(&row_vals[0]) ? -1 : row_vals[0].val.int_val;
 			vals[2].s.s    = (char*)row_vals[2].val.string_val;
 			vals[2].s.len  = vals[2].s.s?strlen(vals[2].s.s):0;
 			vals[3].s.s    = (char*)row_vals[3].val.string_val;
@@ -796,11 +808,11 @@ int b2b_entities_restore_db(void)
 			vals[4].s.s          = (char*)row_vals[4].val.string_val;
 			vals[4].s.len        = vals[4].s.s?strlen(vals[4].s.s):0;
 			vals[5].s.s          = (char*)row_vals[5].val.string_val;
-			vals[5].s.len        = strlen(vals[5].s.s);
+			vals[5].s.len        = vals[5].s.s?strlen(vals[5].s.s):0;
 			vals[6].s.s          = (char*)row_vals[6].val.string_val;
 			vals[6].s.len        = vals[6].s.s?strlen(vals[6].s.s):0;
 			vals[7].s.s          = (char*)row_vals[7].val.string_val;
-			vals[7].s.len        = strlen(vals[7].s.s);
+			vals[7].s.len        = vals[7].s.s?strlen(vals[7].s.s):0;
 			vals[8].s.s          = (char*)row_vals[8].val.string_val;
 			vals[8].s.len        = vals[8].s.s?strlen(vals[8].s.s):0;
 			vals[1].s.s          = (char*)row_vals[1].val.string_val;
@@ -938,6 +950,7 @@ int b2b_entities_restore_cdb(void)
 	} while (0)
 
 		bad = 0;
+		vals[0].i = -1; /* a NULL type is not a valid entity type */
 		GET_VAL(0, 0);
 		GET_VAL(2, 1);
 		GET_VAL(3, 1);
