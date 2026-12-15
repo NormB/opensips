@@ -59,6 +59,7 @@
 #include "../../cachedb/cachedb.h"
 
 #include "cachedb_nats_dbase.h"
+#include "cachedb_nats_url.h"
 #include "cachedb_nats_watch.h"
 #include "cachedb_nats_stats.h"
 #include "../nats/nats_bind.h"
@@ -91,16 +92,53 @@ void nats_cdb_disconnected_warn(const char *op)
  * nats_new_connection() — allocate and initialise a NATS cachedb connection.
  *
  * Called indirectly by cachedb_do_init(), which passes this function as a
- * callback.  Allocates a nats_cachedb_con, copies the cachedb_id supplied
+ * callback.  Allocates a nats_cachedb_con, keeps the cachedb_id supplied
  * by the framework, and obtains a KV store handle from the shared
- * connection pool for the bucket the URL names (its path, "nats://host/bucket"),
- * or the kv_bucket module parameter when the URL has none.
+ * connection pool for the bucket the URL names (its path,
+ * "nats:group://host:port/bucket"), or the kv_bucket module parameter when
+ * the URL has none.  The path comes from the URL text as written in the
+ * script (cdbn_stage_bucket(), called by nats_cachedb_init()), not from
+ * id->database, which the core parser fills wrongly when the userinfo holds
+ * a '/', and not from id->initial_url, which the core has percent-decoded
+ * ("pa%3Fx" would read as "pa?x").
  *
  * @param id   Parsed cachedb URL (scheme, host, group, etc.).  Ownership
  *             is retained by the cachedb framework — we just store a pointer.
- * @return     Pointer to the new connection, or NULL on failure.
+ * @return     Pointer to the new connection, or NULL on failure (no KV
+ *             handle).  The URL is never logged: it may hold credentials.
  *             The caller (cachedb_do_init) wraps this in a cachedb_con.
  */
+/* The bucket of the URL being opened, handed from nats_cachedb_init() to
+ * nats_new_connection(): cachedb_do_init() passes the constructor only the
+ * parsed id.  File-static is safe: cachedb_do_init() runs the constructor
+ * synchronously, and a process opens its connections one at a time (mod_init
+ * / child_init), so nothing else touches these meanwhile. */
+static char init_bucket[CDBN_BUCKET_MAX + 1];
+static int init_bucket_len;
+
+/* Take the bucket from the raw URL text (@url, @len: as in the script,
+ * escapes not decoded) for the next nats_new_connection().  0, or -1 with
+ * the error logged -- never the URL, it may hold credentials. */
+static int cdbn_stage_bucket(const char *url, int len)
+{
+	const char *b = NULL;
+	int bl = 0, rc;
+
+	init_bucket_len = 0;
+	rc = cdbn_url_bucket(url, len, &b, &bl);
+	if (rc == CDBN_URL_BUCKET)
+		LM_ERR("cachedb_url: the bucket (the path after the hosts) must be "
+			"1 to %d characters of A-Z a-z 0-9 _ -\n", CDBN_BUCKET_MAX);
+	else if (rc < 0)
+		LM_ERR("cachedb_url is not a usable NATS URL\n");
+	if (rc < 0)
+		return -1;
+	if (bl)
+		memcpy(init_bucket, b, bl);
+	init_bucket_len = bl;
+	return 0;
+}
+
 static nats_cachedb_con *nats_new_connection(struct cachedb_id *id)
 {
 	nats_cachedb_con *con;
@@ -119,10 +157,16 @@ static nats_cachedb_con *nats_new_connection(struct cachedb_id *id)
 
 	con->id = id;
 	con->ref = 1;
-	/* the bucket is the URL's database part; cachedb_id_cmp() keeps two
-	 * URLs that differ in it on two connections */
-	con->bucket_name = (id->database && id->database[0]) ?
-		id->database : kv_bucket;
+	/* the bucket is the URL's path (staged by cdbn_stage_bucket()); two URLs
+	 * that differ in it are two connections for cachedb_id_cmp() */
+	if (init_bucket_len) {
+		memcpy(con->bucket_buf, init_bucket, init_bucket_len);
+		con->bucket_buf[init_bucket_len] = '\0';
+		con->bucket_name = con->bucket_buf;
+	} else
+		con->bucket_name = kv_bucket;
+	LM_INFO("cachedb_nats group '%s' uses KV bucket '%s'\n",
+		id->group_name ? id->group_name : "", con->bucket_name);
 
 	/* Without a NATS connection (degraded start, see child_init), the
 	 * connection is created without a KV handle: the operations get it
@@ -232,9 +276,18 @@ int nats_con_refresh_kv(nats_cachedb_con *ncon)
  */
 #ifdef UNIT_TESTS
 /* the constructor the module hands cachedb_do_init(), for the tests */
-void *cn_ut_new_connection(struct cachedb_id *id)
+void *cn_ut_new_connection(struct cachedb_id *id, const char *raw_url)
 {
-	return nats_new_connection(id);
+	nats_cachedb_con *c = NULL;
+
+	if (!raw_url) {
+		init_bucket_len = 0;
+		return nats_new_connection(id);
+	}
+	if (cdbn_stage_bucket(raw_url, strlen(raw_url)) == 0)
+		c = nats_new_connection(id);
+	init_bucket_len = 0;
+	return c;
 }
 #endif
 
@@ -255,12 +308,19 @@ static void nats_free_connection(cachedb_pool_con *cpc)
  * connection pool, and calls nats_new_connection() to create the
  * backend-specific connection object.
  *
- * @param url  The cachedb URL from opensips.cfg (e.g. "nats://bucket_name").
+ * @param url  The cachedb URL from opensips.cfg (e.g.
+ *             "nats:group://host:4222/bucket_name").
  * @return     An opaque cachedb_con handle, or NULL on failure.
  */
 cachedb_con *nats_cachedb_init(str *url)
 {
-	return cachedb_do_init(url, (void *)nats_new_connection);
+	cachedb_con *con = NULL;
+
+	if (cdbn_stage_bucket(url->s, url->len) < 0)
+		return NULL;
+	con = cachedb_do_init(url, (void *)nats_new_connection);
+	init_bucket_len = 0;
+	return con;
 }
 
 /**
