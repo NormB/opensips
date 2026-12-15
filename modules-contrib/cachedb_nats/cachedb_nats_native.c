@@ -1274,8 +1274,6 @@ static int map_subject(char *out, int out_size, const char *ns,
 	return pos;
 }
 
-/* map_list() — the live keys matching filter.  NATS_NOT_FOUND (empty
- * bucket) is an empty list.  Returns 0, or -1 on a listing error. */
 #ifdef UNIT_TESTS
 int cn_ut_map_encode(const char *in, int in_len, char *out, int out_size)
 { return nats_map_encode(in, in_len, out, out_size); }
@@ -1286,48 +1284,246 @@ int cn_ut_map_subject(char *out, int out_size, const char *ns,
 { return map_subject(out, out_size, ns, a, b, b_len, wildcard); }
 #endif
 
-static int map_list(kvStore *kv, const char *filter, kvKeysList *keys)
+/* the live keys of a listing, sorted (pkg memory) */
+struct map_keys {
+	char **keys;
+	int count;
+};
+
+/* one stored message seen by a listing */
+struct map_msg {
+	char *key;
+	uint64_t seq;
+	int live;
+};
+
+static void map_keys_free(struct map_keys *keys)
+{
+	int i;
+
+	for (i = 0; i < keys->count; i++)
+		pkg_free(keys->keys[i]);
+	if (keys->keys)
+		pkg_free(keys->keys);
+	keys->keys = NULL;
+	keys->count = 0;
+}
+
+/* by key, then oldest first: the last message of each key ends its run */
+static int map_msg_cmp(const void *a, const void *b)
+{
+	const struct map_msg *x = a, *y = b;
+	int c = strcmp(x->key, y->key);
+
+	if (c)
+		return c;
+	return (x->seq > y->seq) - (x->seq < y->seq);
+}
+
+static int map_keycmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* map_msg_live() — whether a stored message leaves its key live.  The same
+ * reading as nats.c's _getKVOp(): a KV-Operation of DEL or PURGE, or a
+ * server marker (MaxAge, Purge, Remove), is a delete; anything else a put. */
+static int map_msg_live(natsMsg *msg)
+{
+	const char *v = NULL;
+
+	if (nats_dl.natsMsgHeader_Get(msg, "KV-Operation", &v) == NATS_OK)
+		return strcmp(v, "DEL") && strcmp(v, "PURGE");
+	if (nats_dl.natsMsgHeader_Get(msg, "Nats-Marker-Reason", &v) == NATS_OK)
+		return strcmp(v, "MaxAge") && strcmp(v, "Purge") && strcmp(v, "Remove");
+	return 1;
+}
+
+/* map_list_consumer() — the listing for a bucket whose stream does not
+ * allow direct gets: kvStore_KeysWithFilters(), which creates an ordered
+ * consumer on the bucket. */
+static int map_list_consumer(kvStore *kv, const char *filter,
+		struct map_keys *out)
 {
 	const char *filters[1] = { filter };
+	kvKeysList keys;
 	natsStatus s;
+	int i;
 
-	memset(keys, 0, sizeof(*keys));
-	s = nats_dl.kvStore_KeysWithFilters(keys, kv, filters, 1, NULL);
-	if (s == NATS_NOT_FOUND) {
-		memset(keys, 0, sizeof(*keys));
+	memset(&keys, 0, sizeof keys);
+	s = nats_dl.kvStore_KeysWithFilters(&keys, kv, filters, 1, NULL);
+	if (s == NATS_NOT_FOUND)
 		return 0;
-	}
 	if (s != NATS_OK) {
 		LM_ERR("map: listing '%s' failed: %s\n", filter, NATS_ERR_TEXT(s));
 		return -1;
 	}
+	if (keys.Count > 0) {
+		out->keys = pkg_malloc(keys.Count * sizeof(char *));
+		if (!out->keys)
+			goto oom;
+		for (i = 0; i < keys.Count; i++) {
+			out->keys[i] = pkg_malloc(strlen(keys.Keys[i]) + 1);
+			if (!out->keys[i])
+				goto oom;
+			strcpy(out->keys[i], keys.Keys[i]);
+			out->count++;
+		}
+		qsort(out->keys, out->count, sizeof(char *), map_keycmp);
+	}
+	nats_dl.kvKeysList_Destroy(&keys);
 	return 0;
+oom:
+	LM_ERR("no more pkg memory\n");
+	nats_dl.kvKeysList_Destroy(&keys);
+	map_keys_free(out);
+	return -1;
+}
+
+/**
+ * map_list() — the live keys of the bucket matching filter, sorted.
+ *
+ * The bucket's messages under the filter are read one by one with direct
+ * gets ($JS.API.DIRECT.GET.KV_<bucket>, next_by_subj), the read
+ * kvStore_Get() also uses, and the last message of each key says whether
+ * it is live.  kvStore_KeysWithFilters() would create a consumer
+ * on the bucket: the permission to do so lets a client have the stream
+ * delivered to any subject, which a client that may only use its own
+ * bucket should not be given.  A stream without direct gets (no
+ * responders) is listed through the consumer.
+ *
+ * Returns 0 (an empty bucket is an empty list), or -1 on a listing error.
+ */
+static int map_list(nats_cachedb_con *ncon, const char *filter,
+		struct map_keys *out)
+{
+	/* "KV_" bucket and "$KV." bucket "." filter */
+	char stream[160], subject[NATS_MAP_KEY_BUF + 160];
+	jsDirectGetMsgOptions dg;
+	struct map_msg *msgs = NULL, *m;
+	natsMsg *msg;
+	natsStatus s;
+	const char *subj;
+	jsCtx *js;
+	uint64_t seq = 1;
+	int n = 0, size = 0, plen, i, rc = -1;
+
+	memset(out, 0, sizeof *out);
+	js = nats_pool_get_js();
+	if (!js || !ncon->bucket_name) {
+		LM_ERR("map: no JetStream context for listing '%s'\n", filter);
+		return -1;
+	}
+	plen = snprintf(subject, sizeof subject, "$KV.%s.", ncon->bucket_name);
+	if (plen < 0 || plen >= (int)sizeof stream ||
+			snprintf(subject + plen, sizeof subject - plen, "%s", filter) >=
+			(int)sizeof subject - plen ||
+			snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name) >=
+			(int)sizeof stream) {
+		LM_ERR("map: bucket or filter too long: '%s'\n", filter);
+		return -1;
+	}
+
+	nats_dl.jsDirectGetMsgOptions_Init(&dg);
+	dg.NextBySubject = subject;
+	for (;;) {
+		dg.Sequence = seq;
+		msg = NULL;
+		s = nats_dl.js_DirectGetMsg(&msg, js, stream, NULL, &dg);
+		if (s == NATS_NOT_FOUND)
+			break;
+		if (s == NATS_NO_RESPONDERS && n == 0 && seq == 1) {
+			LM_DBG("map: stream %s has no direct get, listing '%s' "
+				"through a consumer\n", stream, filter);
+			return map_list_consumer(ncon->kv, filter, out);
+		}
+		if (s != NATS_OK) {
+			LM_ERR("map: listing '%s' failed: %s\n", filter,
+				NATS_ERR_TEXT(s));
+			goto done;
+		}
+		seq = nats_dl.natsMsg_GetSequence(msg) + 1;
+		subj = nats_dl.natsMsg_GetSubject(msg);
+		if (!subj || strncmp(subj, subject, plen) || !subj[plen]) {
+			nats_dl.natsMsg_Destroy(msg);
+			continue;
+		}
+		if (n == size) {
+			size = size ? 2 * size : 64;
+			m = pkg_realloc(msgs, size * sizeof *msgs);
+			if (!m)
+				goto oom_msg;
+			msgs = m;
+		}
+		m = &msgs[n];
+		m->key = pkg_malloc(strlen(subj + plen) + 1);
+		if (!m->key)
+			goto oom_msg;
+		strcpy(m->key, subj + plen);
+		m->seq = seq - 1;
+		m->live = map_msg_live(msg);
+		n++;
+		nats_dl.natsMsg_Destroy(msg);
+	}
+
+	if (n > 1)
+		qsort(msgs, n, sizeof *msgs, map_msg_cmp);
+	for (i = 0; i < n; i++) {
+		if (msgs[i].live && (i + 1 == n || strcmp(msgs[i].key, msgs[i + 1].key)))
+			msgs[out->count++].key = msgs[i].key;   /* in place: count <= i */
+		else
+			pkg_free(msgs[i].key);
+	}
+	n = 0;
+	if (out->count) {
+		out->keys = pkg_malloc(out->count * sizeof(char *));
+		if (!out->keys) {
+			LM_ERR("no more pkg memory\n");
+			for (i = 0; i < out->count; i++)
+				pkg_free(msgs[i].key);
+			out->count = 0;
+			goto done;
+		}
+		for (i = 0; i < out->count; i++)
+			out->keys[i] = msgs[i].key;
+	}
+	rc = 0;
+	goto done;
+
+oom_msg:
+	LM_ERR("no more pkg memory\n");
+	nats_dl.natsMsg_Destroy(msg);
+done:
+	for (i = 0; i < n; i++)
+		pkg_free(msgs[i].key);
+	if (msgs)
+		pkg_free(msgs);
+	return rc;
 }
 
 /* map_delete_keys() — delete every key matching filter. */
-static int map_delete_keys(kvStore *kv, const char *filter)
+static int map_delete_keys(nats_cachedb_con *ncon, const char *filter)
 {
-	kvKeysList keys;
+	struct map_keys keys;
 	natsStatus s;
 	int i, rc = 0;
 
-	if (map_list(kv, filter, &keys) < 0)
+	if (map_list(ncon, filter, &keys) < 0)
 		return -1;
-	for (i = 0; i < keys.Count; i++) {
-		s = nats_dl.kvStore_Delete(kv, keys.Keys[i]);
+	for (i = 0; i < keys.count; i++) {
+		s = nats_dl.kvStore_Delete(ncon->kv, keys.keys[i]);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
-			LM_ERR("map: failed to delete '%s': %s\n", keys.Keys[i],
+			LM_ERR("map: failed to delete '%s': %s\n", keys.keys[i],
 				NATS_ERR_TEXT(s));
 			rc = -1;
 		}
 	}
-	if (keys.Keys)
-		nats_dl.kvKeysList_Destroy(&keys);
+	map_keys_free(&keys);
 	return rc;
 }
 
 /* map_delete() — delete every field of the map at key. */
-static int map_delete(kvStore *kv, const str *key)
+static int map_delete(nats_cachedb_con *ncon, const str *key)
 {
 	char filter[NATS_MAP_KEY_BUF];
 
@@ -1335,12 +1531,7 @@ static int map_delete(kvStore *kv, const str *key)
 		LM_ERR("map: key too long\n");
 		return -1;
 	}
-	return map_delete_keys(kv, filter);
-}
-
-static int map_keycmp(const void *a, const void *b)
-{
-	return strcmp(*(char *const *)a, *(char *const *)b);
+	return map_delete_keys(ncon, filter);
 }
 
 /* map_field_value() — decode a type-tagged field value into pair->val.
@@ -1395,7 +1586,8 @@ static int map_field_value(cdb_pair_t *pair, const char *v, int len)
  * nats_cache_map_get() — the maps at key (key NULL: every map).
  *
  * One row per map, holding a single CDB_DICT pair named after the map key.
- * The listed keys are sorted so the fields of each map are consecutive.
+ * The keys come sorted from map_list(), so the fields of each map are
+ * consecutive.
  *
  * Returns: 0 on success (even if nothing matches), -1 on error.
  */
@@ -1404,7 +1596,7 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	nats_cachedb_con *ncon;
 	char filter[NATS_MAP_KEY_BUF];
 	char mkey[NATS_MAP_KEY_BUF], field[NATS_MAP_KEY_BUF];
-	kvKeysList keys;
+	struct map_keys keys;
 	cdb_pair_t *map = NULL, *pair;
 	cdb_row_t *row;
 	cdb_key_t ck;
@@ -1434,13 +1626,11 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 		LM_ERR("map_get: invalid or too long map key\n");
 		return -1;
 	}
-	if (map_list(ncon->kv, filter, &keys) < 0)
+	if (map_list(ncon, filter, &keys) < 0)
 		return -1;
-	if (keys.Count > 1)
-		qsort(keys.Keys, keys.Count, sizeof(char *), map_keycmp);
 
-	for (i = 0; i < keys.Count; i++) {
-		const char *k = keys.Keys[i], *enc_key, *enc_field;
+	for (i = 0; i < keys.count; i++) {
+		const char *k = keys.keys[i], *enc_key, *enc_field;
 		int enc_key_len;
 
 		/* "_map." enc(key) "." enc(field) */
@@ -1508,16 +1698,14 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 		}
 		nats_dl.kvEntry_Destroy(entry);
 	}
-	if (keys.Keys)
-		nats_dl.kvKeysList_Destroy(&keys);
+	map_keys_free(&keys);
 
 	LM_DBG("map_get: %d map(s)\n", res->count);
 	return 0;
 
 oom:
 	LM_ERR("no more pkg memory\n");
-	if (keys.Keys)
-		nats_dl.kvKeysList_Destroy(&keys);
+	map_keys_free(&keys);
 	cdb_free_rows(res);
 	return -1;
 }
@@ -1643,7 +1831,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 {
 	nats_cachedb_con *ncon;
 	char subject[NATS_MAP_KEY_BUF], member[NATS_MAP_KEY_BUF];
-	kvKeysList keys;
+	struct map_keys keys;
 	natsStatus s;
 	str mkey;
 	int i, glen, rc = 0;
@@ -1668,7 +1856,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 	}
 
 	if (!subkey)
-		return map_delete(ncon->kv, key);
+		return map_delete(ncon, key);
 
 	if (key) {
 		/* the map, and its membership of the group */
@@ -1683,7 +1871,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 				NATS_ERR_TEXT(s));
 			rc = -1;
 		}
-		return map_delete(ncon->kv, key) < 0 ? -1 : rc;
+		return map_delete(ncon, key) < 0 ? -1 : rc;
 	}
 
 	/* every map of the group, then the membership entries */
@@ -1693,11 +1881,11 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 		LM_ERR("map_remove: group too long\n");
 		return -1;
 	}
-	if (map_list(ncon->kv, subject, &keys) < 0)
+	if (map_list(ncon, subject, &keys) < 0)
 		return -1;
 	glen -= 1;   /* "_mapgrp.enc(subkey)." -- the members follow */
-	for (i = 0; i < keys.Count; i++) {
-		const char *k = keys.Keys[i];
+	for (i = 0; i < keys.count; i++) {
+		const char *k = keys.keys[i];
 
 		if ((int)strlen(k) <= glen || strncmp(k, subject, glen))
 			continue;
@@ -1708,7 +1896,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 			continue;
 		}
 		mkey.s = member;
-		if (map_delete(ncon->kv, &mkey) < 0)
+		if (map_delete(ncon, &mkey) < 0)
 			rc = -1;
 		s = nats_dl.kvStore_Delete(ncon->kv, k);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
@@ -1717,8 +1905,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 			rc = -1;
 		}
 	}
-	if (keys.Keys)
-		nats_dl.kvKeysList_Destroy(&keys);
+	map_keys_free(&keys);
 	return rc;
 }
 

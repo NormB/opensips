@@ -300,6 +300,19 @@ its group membership; *map_remove(NULL, group)* deletes every map of the
 group.  Removing what does not exist succeeds.
 
 
+*map_get* and *map_remove* find the entries of a map by reading the
+bucket's stream with direct gets: one request to
+`$JS.API.DIRECT.GET.KV_<bucket>` (with `next_by_subj`) per stored
+message under the map, a read like the one a KV get makes on
+`$JS.API.DIRECT.GET.KV_<bucket>.>`.  They create no consumer, so a NATS
+user limited to its own bucket needs no `$JS.API.CONSUMER.CREATE`
+permission, which would also let it have the bucket's messages
+delivered to any subject.  A
+bucket whose stream does not allow direct gets (created without
+`allow_direct`, as before nats-server 2.9) is listed through an ordered
+consumer, which needs that permission.
+
+
 > [!NOTE]
 > b2b loads its state in `mod_init`, before OpenSIPS forks its
 > processes.  The NATS connection made for that is closed before the

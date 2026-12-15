@@ -38,6 +38,12 @@
  * nats_api fakes, results freed by the core's cdb_free_rows, pkg balance
  * from the allocator's own used size).  pkg allocations are balanced: freeing a
  * result the way cdb_free_rows() does must release everything.
+ *
+ * The KV keeps its stream too (every put and delete is a message, one per
+ * key unless a test keeps history), which the fake js_DirectGetMsg() reads
+ * the way the server answers next_by_subj: map listings must find the
+ * keys there, never through a consumer (kvStore_KeysWithFilters), except
+ * on a stream without direct gets.
  */
 
 #include <tap.h>
@@ -76,6 +82,27 @@ static struct fkv kvs[4096];
 static int nkv;
 static uint64_t kv_rev;
 static int bad_keys;    /* keys the broker would have refused */
+
+/* the bucket's stream: one message per put or delete */
+enum { OP_PUT, OP_DEL, OP_PURGE, OP_MARKER_MAXAGE };
+struct fmsg_log { char *key; uint64_t seq; int op; int gone; };
+static struct fmsg_log slog[8192];
+static int nslog;
+static int keep_history;  /* 0: the stream keeps one message per key */
+
+static void stream_append(const char *k, uint64_t seq, int op)
+{
+	int i;
+	if (!keep_history)
+		for (i = 0; i < nslog; i++)
+			if (!slog[i].gone && !strcmp(slog[i].key, k))
+				slog[i].gone = 1;
+	slog[nslog].key = strdup(k);
+	slog[nslog].seq = seq;
+	slog[nslog].op = op;
+	slog[nslog].gone = 0;
+	nslog++;
+}
 
 /* nats.c validKey(): [-/_=.a-zA-Z0-9\\], no leading/trailing '.', no ".." */
 static int key_valid(const char *k)
@@ -119,6 +146,7 @@ static natsStatus fake_Put(uint64_t *rev, kvStore *kv, const char *k,
 	e->len = len;
 	e->live = 1;
 	e->rev = ++kv_rev;
+	stream_append(k, e->rev, OP_PUT);
 	if (rev) *rev = e->rev;
 	return NATS_OK;
 }
@@ -152,7 +180,16 @@ static natsStatus fake_Delete(kvStore *kv, const char *k)
 	if (!key_valid(k)) { bad_keys++; return NATS_INVALID_ARG; }
 	e = kv_find(k);
 	if (e) e->live = 0;
+	stream_append(k, ++kv_rev, OP_DEL);
 	return NATS_OK;
+}
+
+/* a tombstone written by someone else: a purge or a server marker */
+static void stream_tombstone(const char *k, int op)
+{
+	struct fkv *e = kv_find(k);
+	if (e) e->live = 0;
+	stream_append(k, ++kv_rev, op);
 }
 
 /* subject match: '*' one token, '>' one or more trailing tokens */
@@ -172,11 +209,13 @@ static int subj_match(const char *filter, const char *key)
 		f = fe + 1; k = ke + 1;
 	}
 }
+static int n_consumer_listings;
 static natsStatus fake_KeysWithFilters(kvKeysList *list, kvStore *kv,
 	const char **filters, int n, const kvWatchOptions *o)
 {
 	int i, j;
 	(void)kv; (void)o;
+	n_consumer_listings++;
 	list->Keys = calloc(nkv + 1, sizeof(char *));
 	list->Count = 0;
 	for (i = 0; i < nkv; i++) {
@@ -212,6 +251,75 @@ static void fake_Destroy(kvEntry *e)
 	free(fe->key); free(fe->val); free(fe);
 }
 static const char *fake_GetText(natsStatus s) { (void)s; return "fake"; }
+
+/* ── direct get (next_by_subj) over the stream ──────────────────── */
+
+struct fmsg { char subject[1200]; uint64_t seq; int op; };
+static int n_dg, n_msg_live;    /* requests made, messages not destroyed */
+static int dg_bad_req;          /* a request not on the bucket's stream */
+static uint64_t dg_last_seq;    /* the sequences asked must only grow */
+static natsStatus dg_status;    /* answer every request with this */
+static int dg_fail_after = -1;  /* ... or fail (timeout) after N answers */
+
+static natsStatus fake_DirectGet(natsMsg **out, jsCtx *js, const char *stream,
+	jsOptions *opts, jsDirectGetMsgOptions *dg)
+{
+	static const char pfx[] = "$KV.b2b.";
+	struct fmsg *m;
+	int i, best = -1;
+	(void)js; (void)opts;
+	n_dg++;
+	if (dg_status != NATS_OK)
+		return dg_status;
+	if (dg_fail_after >= 0 && n_dg > dg_fail_after)
+		return NATS_TIMEOUT;
+	if (dg->Sequence == 1)
+		dg_last_seq = 0;   /* a new listing */
+	if (strcmp(stream, "KV_b2b") || !dg->NextBySubject || dg->LastBySubject ||
+			strncmp(dg->NextBySubject, pfx, sizeof pfx - 1) ||
+			dg->Sequence <= dg_last_seq)
+		dg_bad_req++;
+	dg_last_seq = dg->Sequence;
+	for (i = 0; i < nslog; i++)
+		if (!slog[i].gone && slog[i].seq >= dg->Sequence &&
+				subj_match(dg->NextBySubject + sizeof pfx - 1, slog[i].key) &&
+				(best < 0 || slog[i].seq < slog[best].seq))
+			best = i;
+	if (best < 0)
+		return NATS_NOT_FOUND;
+	m = malloc(sizeof *m);
+	snprintf(m->subject, sizeof m->subject, "%s%s", pfx, slog[best].key);
+	m->seq = slog[best].seq;
+	m->op = slog[best].op;
+	n_msg_live++;
+	*out = (natsMsg *)m;
+	return NATS_OK;
+}
+static natsStatus fake_DGOptsInit(jsDirectGetMsgOptions *o)
+{ memset(o, 0, sizeof *o); return NATS_OK; }
+static const char *fake_MsgSubject(const natsMsg *msg)
+{ return ((const struct fmsg *)msg)->subject; }
+static uint64_t fake_MsgSeq(natsMsg *msg)
+{ return ((struct fmsg *)msg)->seq; }
+static natsStatus fake_HeaderGet(natsMsg *msg, const char *key, const char **v)
+{
+	int op = ((struct fmsg *)msg)->op;
+	if (!strcmp(key, "KV-Operation") && (op == OP_DEL || op == OP_PURGE)) {
+		*v = op == OP_DEL ? "DEL" : "PURGE";
+		return NATS_OK;
+	}
+	if (!strcmp(key, "Nats-Marker-Reason") && op == OP_MARKER_MAXAGE) {
+		*v = "MaxAge";
+		return NATS_OK;
+	}
+	return NATS_NOT_FOUND;
+}
+static void fake_MsgDestroy(natsMsg *msg)
+{
+	if (!msg) return;
+	n_msg_live--;
+	free(msg);
+}
 
 
 static int live_keys(void)
@@ -356,9 +464,16 @@ void cn_ut_map_ops(void)
 	nats_dl.kvEntry_Revision = fake_Revision;
 	nats_dl.kvEntry_Destroy = fake_Destroy;
 	nats_dl.natsStatus_GetText = fake_GetText;
+	nats_dl.js_DirectGetMsg = fake_DirectGet;
+	nats_dl.jsDirectGetMsgOptions_Init = fake_DGOptsInit;
+	nats_dl.natsMsg_GetSubject = fake_MsgSubject;
+	nats_dl.natsMsg_GetSequence = fake_MsgSeq;
+	nats_dl.natsMsgHeader_Get = fake_HeaderGet;
+	nats_dl.natsMsg_Destroy = fake_MsgDestroy;
 
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)0x1001;
+	ncon.bucket_name = "b2b";
 	memset(&c, 0, sizeof c);
 	c.data = &ncon;
 	con = &c;
@@ -500,6 +615,76 @@ void cn_ut_map_ops(void)
 	ASSERT(live_keys() == 2,
 		"only the two foreign keys remain: no field or group entry left behind");
 	ASSERT(del(NULL, "G2") == 0, "removing an empty group is not an error");
+
+	diag("listing: direct gets, never a consumer:");
+	ASSERT(n_consumer_listings == 0 && n_dg > 0,
+		"every map_get / map_remove above listed with direct gets only");
+	ASSERT(dg_bad_req == 0,
+		"each on stream KV_b2b, next_by_subj under $KV.b2b., sequences growing");
+	ASSERT(n_msg_live == 0, "every message a direct get returned is destroyed");
+	base = pkg_live;
+	{
+		/* the stream keeps every message: the last one of a key decides */
+		const char *pa[] = { "s:a=1" }, *pb[] = { "s:a=2", "s:b=1" };
+		keep_history = 1;
+		set("H", 1, NULL, 1, pa);
+		set("H", 1, NULL, 2, pb);
+		fake_Delete(NULL, "_map.H.b");
+		fake_PutString(NULL, NULL, "_map.H.c", "S3");
+		fake_Delete(NULL, "_map.H.c");
+		fake_PutString(NULL, NULL, "_map.H.c", "S4");
+		k.s = "H"; k.len = 1;
+		nats_cache_map_get(con, &k, &res);
+		m = find_map(&res, "H", 1);
+		ASSERT(m && field_count(m) == 2 && is_str(find_field(m, "a"), "2", 1) &&
+			is_str(find_field(m, "c"), "4", 1) && !find_field(m, "b"),
+			"history: a key listed once, by its last message (put, put / put, del / del, put)");
+		cdb_free_rows(&res);
+		keep_history = 0;
+	}
+	{
+		const char *pt[] = { "s:x=1", "s:y=2", "s:z=3" };
+		set("T", 1, NULL, 3, pt);
+		stream_tombstone("_map.T.x", OP_PURGE);
+		stream_tombstone("_map.T.y", OP_MARKER_MAXAGE);
+		k.s = "T"; k.len = 1;
+		nats_cache_map_get(con, &k, &res);
+		m = find_map(&res, "T", 1);
+		ASSERT(m && field_count(m) == 1 && find_field(m, "z"),
+			"a key purged (KV-Operation: PURGE) or expired (Nats-Marker-Reason) is not listed");
+		cdb_free_rows(&res);
+	}
+	{
+		int before = n_consumer_listings;
+		dg_status = NATS_NO_RESPONDERS;
+		k.s = "T"; k.len = 1;
+		rc = nats_cache_map_get(con, &k, &res);
+		m = find_map(&res, "T", 1);
+		ASSERT(rc == 0 && n_consumer_listings == before + 1 &&
+			m && field_count(m) == 1 && find_field(m, "z"),
+			"a stream without direct gets (no responders) is listed through a consumer");
+		cdb_free_rows(&res);
+		dg_status = NATS_OK;
+	}
+	{
+		const char *pe[] = { "s:p=1", "s:q=2", "s:r=3" };
+		set("E", 1, NULL, 3, pe);
+		dg_fail_after = n_dg + 1;   /* one message, then a timeout */
+		k.s = "E"; k.len = 1;
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == -1 && res.count == 0,
+			"a listing that fails half way fails the map_get");
+		cdb_free_rows(&res);
+		dg_fail_after = n_dg + 1;
+		ASSERT(del("E", NULL) == -1 && kv_find("_map.E.p")->live,
+			"... and the map_remove, before deleting anything");
+		dg_fail_after = -1;
+		ASSERT(n_msg_live == 0, "no message left undestroyed by a failed listing");
+		ASSERT(del("E", NULL) == 0 && del("T", NULL) == 0 && del("H", NULL) == 0,
+			"remove the listing maps");
+	}
+	ASSERT(pkg_live == base, "listing: pkg balance back to its start");
+	ASSERT(live_keys() == 2, "listing: only the two foreign keys remain");
 
 	diag("no aliasing, no wildcard injection:");
 	{
