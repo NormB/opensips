@@ -240,6 +240,8 @@ pub fn on_request_within(s: &mut Session, kind: Within, m: &MsgInfo, now: i64) -
 /// (interval, Min-SE) to use. Ported from the previous `rust_sst`.
 #[must_use]
 pub fn check(requested: u32, requested_min_se: u32, our_min_se: u32) -> (bool, u32, u32) {
+    // RFC 4028: never below 90 s, whatever the script asks
+    let our_min_se = our_min_se.max(RFC_MIN_SE);
     let effective_min_se = requested_min_se.max(our_min_se);
     if requested > 0 && requested < effective_min_se {
         (false, 0, effective_min_se)
@@ -253,7 +255,7 @@ pub fn check(requested: u32, requested_min_se: u32, our_min_se: u32) -> (bool, u
 /// `sst_update()`: the Session-Expires and Min-SE values for a 2xx.
 #[must_use]
 pub fn update_values(interval: u32, min_se: u32, refresher: Refresher, default_interval: u32, default_min_se: u32) -> (String, String) {
-    let min_se = if min_se > 0 { min_se } else { default_min_se };
+    let min_se = if min_se > 0 { min_se } else { default_min_se }.max(RFC_MIN_SE);
     let interval = if interval > 0 { interval } else { default_interval }.max(min_se);
     (format!("{interval};refresher={}", refresher.as_str()), min_se.to_string())
 }

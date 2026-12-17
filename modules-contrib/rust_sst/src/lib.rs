@@ -151,7 +151,8 @@ fn apply(msg: *mut sys::sip_msg, edits: &[Edit]) {
         };
         if rc < 0 {
             opensips_log!(ERR, MOD, "cannot apply {e:?}");
-        } else if !matches!(e, Edit::RemoveMinSe) {
+        } else if rc > 0 && !matches!(e, Edit::RemoveMinSe) {
+            // 0: Require already had timer, nothing was added
             inc(&stat_ptr::headers_inserted);
         }
     }

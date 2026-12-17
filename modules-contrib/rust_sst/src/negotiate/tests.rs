@@ -248,3 +248,26 @@ fn update_values_apply_defaults_and_minimums() {
     assert_eq!(update_values(60, 120, Refresher::Uac, 1800, 90), ("120;refresher=uac".into(), "120".into()));
     assert_eq!(update_values(3600, 0, Refresher::Uac, 1800, 90), ("3600;refresher=uac".into(), "90".into()));
 }
+
+#[test]
+fn check_never_goes_below_the_rfc_floor() {
+    // an explicit Min-SE below 90 is raised to 90
+    for ours in [0, 1, 50, 89] {
+        assert_eq!(check(100, 0, ours), (true, 100, 90), "ours={ours}");
+        assert_eq!(check(60, 0, ours), (false, 0, 90), "60 < 90, ours={ours}");
+        assert_eq!(check(89, 0, ours), (false, 0, 90));
+        assert_eq!(check(90, 0, ours), (true, 90, 90));
+    }
+    assert_eq!(check(0, 0, 50), (true, 180, 90), "no request: twice the floor");
+    assert_eq!(check(100, 0, 91), (true, 100, 91));
+    assert_eq!(check(u32::MAX, 0, 50), (true, u32::MAX, 90));
+    assert_eq!(check(0, 0, u32::MAX), (true, u32::MAX, u32::MAX));
+}
+
+#[test]
+fn update_values_never_go_below_the_rfc_floor() {
+    assert_eq!(update_values(0, 50, Refresher::Uac, 1800, 90), ("1800;refresher=uac".into(), "90".into()));
+    assert_eq!(update_values(60, 50, Refresher::Uas, 1800, 90), ("90;refresher=uas".into(), "90".into()));
+    assert_eq!(update_values(0, 0, Refresher::Uac, 1800, 90), ("1800;refresher=uac".into(), "90".into()));
+    assert_eq!(update_values(0, 120, Refresher::Uac, 1800, 90), ("1800;refresher=uac".into(), "120".into()));
+}

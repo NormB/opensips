@@ -68,7 +68,7 @@ int rust_sst_cseq_refreshable(struct sip_msg *msg)
 		get_cseq(msg)->method_id == METHOD_UPDATE;
 }
 
-/* Append a header line (with CRLF) at the end of the headers. */
+/* Append a header line (with CRLF) at the end of the headers: 1, or -1. */
 int rust_sst_append_hf(struct sip_msg *msg, const char *hdr, int len)
 {
 	struct lump *anchor;
@@ -87,7 +87,7 @@ int rust_sst_append_hf(struct sip_msg *msg, const char *hdr, int len)
 		pkg_free(s);
 		return -1;
 	}
-	return 0;
+	return 1;
 }
 
 /* Remove every Min-SE header; returns how many. */
@@ -107,7 +107,7 @@ int rust_sst_remove_min_se(struct sip_msg *msg)
 }
 
 /* Make sure "timer" is in Require: add it to the first Require header,
- * or add a Require header. */
+ * or add a Require header. 1 when added, 0 when already there, -1. */
 int rust_sst_require_timer(struct sip_msg *msg)
 {
 	static const char ext[] = ", timer";
@@ -137,5 +137,5 @@ int rust_sst_require_timer(struct sip_msg *msg)
 		pkg_free(s);
 		return -1;
 	}
-	return 0;
+	return 1;
 }

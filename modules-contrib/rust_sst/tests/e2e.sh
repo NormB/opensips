@@ -12,6 +12,9 @@
 #  3. sst_reload() reloads the policies for every worker.
 #  4. A 422 with Min-SE teaches the destination's minimum (adaptive_min_se):
 #     the next INVITE there asks for it.
+#  5. A UAS that answers with Require: timer but no Session-Expires: only
+#     the Session-Expires the proxy adds counts in headers_inserted.
+#  6. sst_check()/sst_update() with an explicit Min-SE below 90 use 90.
 #
 # Needs: make all, the contrib build of rust_sst, sipp.
 
@@ -22,6 +25,7 @@ UAS_TIMER=$((PORT + 1))   # handles a re-INVITE
 UAS_PLAIN=$((PORT + 2))   # SIPp's built-in UAS
 UAS_422=$((PORT + 3))     # answers 422 Min-SE: 3600
 UAC_PORT=$((PORT + 4))
+UAS_REQ=$((PORT + 6))     # Require: timer, but no Session-Expires
 
 printf '# account,interval,min_se,refresher\nsipp,600,90,uas\n' > "$WORK/policies.csv"
 
@@ -150,6 +154,20 @@ EOF
 	echo '</scenario>'
 } > "$WORK/uas_422.xml"
 
+{
+	echo '<?xml version="1.0" encoding="ISO-8859-1" ?>'
+	echo '<scenario name="UAS that requires timer but sends no Session-Expires">'
+	echo '  <recv request="INVITE" crlf="true"/>'
+	reply 200 OK 'Require: timer'
+	echo '  <recv request="ACK"/>'
+	echo '  <recv request="INVITE"/>'
+	reply 200 OK 'Require: timer'
+	echo '  <recv request="ACK"/>'
+	echo '  <recv request="BYE"/>'
+	reply 200 OK
+	echo '</scenario>'
+} > "$WORK/uas_req.xml"
+
 start_opensips "
 loadmodule \"rr.so\"
 loadmodule \"sipmsgops.so\"
@@ -173,6 +191,13 @@ route {
 		if (\$rU == \"reload\") {
 			sst_reload();
 			xlog(\"L_ERR\", \"SST_RELOADED \$var(sst_reload_count)\n\");
+		} else if (\$rU == \"minse\") {
+			sst_check(\"100\", \"50\");
+			xlog(\"L_ERR\", \"SST_CHECK rc=\$rc min_se=\$var(sst_min_se)\n\");
+			sst_update(\"0\", \"50\", \"uac\");
+			xlog(\"L_ERR\", \"SST_UPDATE se=\$var(sst_session_expires) min_se=\$var(sst_min_se)\n\");
+			sst_check(\"60\", \"50\");
+			xlog(\"L_ERR\", \"SST_CHECK60 rc=\$rc\n\");
 		} else {
 			sst_status();
 			sst_stats();
@@ -187,6 +212,8 @@ route {
 		\$du = \"sip:127.0.0.1:$UAS_TIMER\";
 	else if (\$rU == \"gw422\")
 		\$du = \"sip:127.0.0.1:$UAS_422\";
+	else if (\$rU == \"reqtimer\")
+		\$du = \"sip:127.0.0.1:$UAS_REQ\";
 	else
 		\$du = \"sip:127.0.0.1:$UAS_PLAIN\";
 	record_route();
@@ -198,7 +225,8 @@ route {
 sipp -sf "$WORK/uas_timer.xml" -i 127.0.0.1 -p "$UAS_TIMER" -bg > /dev/null 2>&1
 sipp -sn uas -i 127.0.0.1 -p "$UAS_PLAIN" -trace_msg -message_file "$WORK/uas_plain.msg" -bg > /dev/null 2>&1
 sipp -sf "$WORK/uas_422.xml" -i 127.0.0.1 -p "$UAS_422" -bg > /dev/null 2>&1
-for p in "$UAS_TIMER" "$UAS_PLAIN" "$UAS_422"; do
+sipp -sf "$WORK/uas_req.xml" -i 127.0.0.1 -p "$UAS_REQ" -bg > /dev/null 2>&1
+for p in "$UAS_TIMER" "$UAS_PLAIN" "$UAS_422" "$UAS_REQ"; do
 	BG_PIDS+=("$(pgrep -n -f "sipp .*-p $p")")
 done
 
@@ -282,6 +310,14 @@ uac_wait
 check "a call after the reload completes" test "$UAC_RC" = 0
 check "the next INVITE uses the reloaded policy" grep -q '^Session-Expires: 900' "$WORK/uas_plain.msg"
 
+# 5. Require: timer already in the 2xx: only Session-Expires is added
+inserted() { json_get "$(mi get_statistics '[["rust_sst:"]]')" 'r["result"]["rust_sst:headers_inserted"]'; }
+before=$(inserted)
+uac -sf "$WORK/uac_timer.xml" -s reqtimer
+uac_wait
+check "a call to a UAS that requires timer completes" test "$UAC_RC" = 0
+check "headers_inserted counts the 2 Session-Expires, not Require" test "$(( $(inserted) - before ))" = 2
+
 # 4. a 422 teaches the destination's Min-SE
 uac -sn uac -s gw422
 uac_wait
@@ -291,9 +327,16 @@ uac_wait
 check "a call after the 422 completes" test "$UAC_RC" = 0
 check "the next INVITE to that host asks for the learned 3600" grep -q '^Session-Expires: 3600' "$WORK/uas_plain.msg"
 
+# 6. an explicit Min-SE below the RFC 4028 floor is raised to 90
+options minse
+sleep 0.5
+check "sst_check(100, 50): accepted, Min-SE 90" grep -qa 'SST_CHECK rc=1 min_se=90$' "$WORK/opensips.log"
+check "sst_update(0, 50, ...): Min-SE 90" grep -qa 'SST_UPDATE se=1800;refresher=uac min_se=90$' "$WORK/opensips.log"
+check "sst_check(60, 50): 60 is below 90, refused" grep -qa 'SST_CHECK60 rc=-1$' "$WORK/opensips.log"
+
 stats=$(mi get_statistics '[["rust_sst:"]]')
 check "statistics: no session left active" test "$(json_get "$stats" 'r["result"]["rust_sst:active"]')" = 0
-check "statistics: one refresh" test "$(json_get "$stats" 'r["result"]["rust_sst:refreshes"]')" = 1
+check "statistics: two refreshes (one per re-INVITE)" test "$(json_get "$stats" 'r["result"]["rust_sst:refreshes"]')" = 2
 check "no crash or panic in the log" log_clean
 [ "$FAIL" -gt 0 ] && for f in "$WORK"/uac*.err; do echo "== $f"; head -5 "$f"; done
 stop_opensips

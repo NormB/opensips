@@ -285,8 +285,8 @@ Parameters:
 - *interval* (string): the interval to check; `0` uses the INVITE's
   Session-Expires.
 - *min_se* (string): the proxy's minimum; `0` uses the caller's policy, or
-  [default_min_se](#default_min_se-integer). A non-zero value is used as
-  given.
+  [default_min_se](#default_min_se-integer). A value below 90 (the
+  RFC 4028 minimum) is raised to 90.
 
 The effective minimum is the larger of *min_se* and the INVITE's own Min-SE.
 The interval is acceptable if it is at least that minimum, or if there is
@@ -348,7 +348,8 @@ Parameters:
   [default_interval](#default_interval-integer). It is raised to the
   resulting Min-SE if smaller.
 - *min_se* (string): the Min-SE; `0` uses
-  [default_min_se](#default_min_se-integer).
+  [default_min_se](#default_min_se-integer). A value below 90 is raised
+  to 90.
 - *refresher* (string): `uac` or `uas`; anything else uses
   [default_refresher](#default_refresher-string), else `uas`.
 
@@ -598,7 +599,8 @@ Counter: re-INVITEs and UPDATEs seen within tracked dialogs.
 #### headers_inserted
 
 Counter: header changes the module made: Session-Expires and Min-SE headers
-added, and `timer` added to Require.
+added, and `timer` added to Require (not counted when Require already
+had it).
 
 ### Exported Pseudo-Variables
 
@@ -670,4 +672,9 @@ For users of earlier `rust_sst` builds:
   `default_refresher` silently meant `uas`).
 - **Events:** only `E_SST_EXPIRED` is logged; the `E_SST_STALE` event and
   publishing to NATS, mentioned in the old documentation, do not exist.
+- **`sst_check()` / `sst_update()`** raise an explicit *min_se* below 90
+  to 90; it used to be taken as given, so `sst_check("60", "50")`
+  accepted an interval RFC 4028 forbids.
+- **`headers_inserted`** no longer counts a `timer` the reply's Require
+  already had.
 - The old DocBook documentation in `doc/` is superseded by this file.
