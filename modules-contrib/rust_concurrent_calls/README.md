@@ -50,7 +50,10 @@ on the initial INVITE. If the account is below its limit, the function
 takes the call in the same step, creates the dialog if the script has
 not done so yet, and the call is released when the dialog is
 terminated, fails or expires (once, whichever comes first). There is
-nothing to do on BYE, CANCEL or a negative reply.
+nothing to do on BYE, CANCEL or a negative reply. The call is recorded
+under its Call-ID (see [max_calls](#max_calls-integer)), so a
+[concurrent_dec()](#concurrent_decaccount-direction) on its BYE ends it
+too, once: the dialog then finds nothing left to release.
 
 On any other request (a re-INVITE, a BYE, an INVITE with a To tag),
 or in a reply route, the check functions only compare the current count
@@ -87,13 +90,16 @@ route {
 With `auto_track` set to 0, or when `dialog.so` is not loaded (the
 module then logs a warning and falls back), nothing is released
 automatically. The script takes a call with
-[concurrent_acquire()](#concurrent_acquireaccount) (checks the limit)
-or [concurrent_inc()](#concurrent_incaccount) (does not), and must
-release it with [concurrent_dec()](#concurrent_decaccount) on every
+[concurrent_acquire()](#concurrent_acquireaccount-direction) (checks the limit)
+or [concurrent_inc()](#concurrent_incaccount-direction) (does not), and must
+release it with [concurrent_dec()](#concurrent_decaccount-direction) on every
 way the call can end: a negative final reply, CANCEL, BYE and calls
 that are never answered or never hung up. A missed release keeps the
-slot taken until [concurrent_reset](#concurrent_reset). Manual mode
-counts only the account total, never a direction.
+slot taken until [concurrent_reset](#concurrent_reset). The manual
+functions count the account total, or a direction given as their second
+parameter (`inbound` or `outbound`; a direction also counts in the
+total), which `check_concurrent_inbound()` /
+`check_concurrent_outbound()` then compare with its limit.
 
 Use `concurrent_acquire()` rather than `check_concurrent()` followed by
 `concurrent_inc()`: between the two calls another worker can take the
@@ -331,8 +337,9 @@ BLOCKED account=alice dir=Total count=5 limit=5
 BURST account=alice threshold=5 window=2s
 ```
 
-Calls refused during a cooldown are not logged. Nothing is raised
-through the event interface or sent anywhere else.
+A call refused during a cooldown is logged as
+`BLOCKED account=alice dir=Total cooldown`. Nothing is raised through
+the event interface or sent anywhere else.
 
 Default value is 0.
 
@@ -359,6 +366,24 @@ Default value is 4096.
 ```opensips
 modparam("rust_concurrent_calls", "limits_file", "/etc/opensips/call_limits.csv")
 modparam("rust_concurrent_calls", "max_accounts", 50000)
+```
+
+
+#### max_calls (integer)
+
+
+How many calls automatic mode can track at once, by Call-ID, in shared
+memory: what lets a call be released once, whether its dialog ends it
+or a [concurrent_dec()](#concurrent_decaccount-direction) on its BYE.
+An initial INVITE that finds the table full is refused with an error
+(-2) and takes nothing. Each call costs about 820 bytes of shared
+memory (about 3.3 MB at the default). Must be positive.
+
+Default value is 4096.
+
+```opensips
+modparam("rust_concurrent_calls", "limits_file", "/etc/opensips/call_limits.csv")
+modparam("rust_concurrent_calls", "max_calls", 20000)
 ```
 
 
@@ -480,23 +505,32 @@ route {
 ```
 
 
-#### concurrent_acquire(account)
+#### concurrent_acquire(account, [direction])
 
 
-Take a call for `account` if it is below its total limit; the check
-and the take are one step for all workers. This is the manual-mode way
-to take a call: pair every success with one
-[concurrent_dec()](#concurrent_decaccount).
+Take a call for `account` if it is below its limit; the check and the
+take are one step for all workers. This is the manual-mode way to take
+a call: pair every success with one
+[concurrent_dec()](#concurrent_decaccount-direction) for the same
+direction.
 
 In automatic mode on an initial INVITE it behaves like
-`check_concurrent()`: the call is released when the dialog ends, so do
-not call `concurrent_dec()` for it.
+`check_concurrent()` (or its inbound/outbound variant): the call is
+released when the dialog ends.
+
+Parameters:
+
+- *account* (string).
+- *direction* (string, optional) - `total` (the default), `inbound` /
+  `in` or `outbound` / `out`, any case. Any other value is an error
+  (-2).
 
 Return codes:
 
 - 1: the call is taken.
 - -1: at or over the limit, or in a cooldown; nothing is taken.
-- -2: error (also when the tracking table is full); nothing is taken.
+- -2: error (also when the tracking table is full, or a bad
+  direction); nothing is taken.
 
 ```opensips
 loadmodule "sipmsgops.so"
@@ -505,7 +539,7 @@ modparam("rust_concurrent_calls", "auto_track", 0)
 
 route {
     if (is_method("INVITE") && !has_totag()) {
-        if (!concurrent_acquire("$fU")) {
+        if (!concurrent_acquire("$fU", "outbound")) {
             send_reply(486, "Too Many Calls");
             exit;
         }
@@ -514,28 +548,30 @@ route {
         exit;
     }
     if (is_method("BYE"))
-        concurrent_dec("$fU");
+        concurrent_dec("$fU", "outbound");
     t_relay();
 }
 
 failure_route[call_failed] {
     # the call was not answered: give the slot back
-    concurrent_dec("$fU");
+    concurrent_dec("$fU", "outbound");
 }
 ```
 
 
-#### concurrent_inc(account)
+#### concurrent_inc(account, [direction])
 
 
 Take a call for `account` without looking at the limit (for calls that
 must always pass, such as emergency calls, but should still count).
 The call also counts as a call start for burst detection. Nothing
 releases it automatically, in either mode: pair it with
-[concurrent_dec()](#concurrent_decaccount).
+[concurrent_dec()](#concurrent_decaccount-direction) for the same
+direction. *direction* is as for
+[concurrent_acquire()](#concurrent_acquireaccount-direction).
 
 Return codes: 1 counted, -2 error (also when the tracking table is
-full).
+full, or a bad direction).
 
 ```opensips
 loadmodule "sipmsgops.so"
@@ -550,19 +586,23 @@ route {
 ```
 
 
-#### concurrent_dec(account)
+#### concurrent_dec(account, [direction])
 
 
-Release one call of `account`. Releasing an account with no call in
-progress changes nothing and is not an error, so a duplicated release
-cannot push the count below zero. It releases from the total count
-only.
+Release one call of `account` from *direction* (as for
+[concurrent_acquire()](#concurrent_acquireaccount-direction); a
+direction also releases from the total). Releasing an account with no
+call in progress changes nothing and is not an error, so a duplicated
+release cannot push the count below zero.
 
-Do not use it for calls taken in automatic mode: the dialog releases
-those, and an extra `concurrent_dec()` frees a slot that belongs to
-another call of the account.
+When the message belongs to a call automatic mode took (its Call-ID is
+recorded), that call is ended instead, whatever *account* and
+*direction* say: every slot it took is released, once, and its dialog
+will find nothing left to release. So a `concurrent_dec()` on BYE is
+safe in either mode.
 
-Return codes: 1 (also when there was nothing to release), -2 error.
+Return codes: 1 (also when there was nothing to release), -2 error
+(also a bad direction).
 
 ```opensips
 loadmodule "sipmsgops.so"
@@ -873,9 +913,11 @@ opensips-cli -x mi concurrent_override alice clear
 
 Forget every call count, cooldown and recent call start, and set the
 `concurrent_active` statistic to 0. Limits and overrides are kept. Use
-it to recover from slots leaked by a manual-mode script; see
-[Limitations](#limitations) for what it does to calls still in
-progress.
+it to recover from slots leaked by a manual-mode script. Calls in
+progress are forgotten too: when automatic mode's calls from before the
+reset end, they release nothing, so they cannot free the slots of calls
+taken after it. (A manual `concurrent_dec()` cannot tell old calls from
+new ones; see [Limitations](#limitations).)
 
 Parameters: none.
 
@@ -942,18 +984,10 @@ variables:
 ### Limitations
 
 
-- In manual mode only the total count exists: there is no inbound or
-  outbound variant of `concurrent_acquire()`, `concurrent_inc()` or
-  `concurrent_dec()`, so `check_concurrent_inbound()` and
-  `check_concurrent_outbound()` see 0 calls unless automatic mode took
-  them.
-- Do not mix the modes for one call: `concurrent_dec()` on a call that
-  automatic mode took releases it twice (once by the script, once when
-  the dialog ends), and the second release frees a slot of another call.
-- [concurrent_reset](#concurrent_reset) while calls are up: their
-  dialogs still release a slot when they end. If the account has taken
-  new calls by then, those releases lower the new count, and the
-  account can briefly go over its limit.
+- Manual mode after [concurrent_reset](#concurrent_reset): a
+  `concurrent_dec()` for a call taken before the reset releases a slot
+  of a call taken after it (only automatic mode knows which call is
+  which).
 - Counting is per account string: `alice` and `Alice` are two accounts.
   Accounts longer than 128 bytes are refused.
 - All workers take one lock per table for each check; the critical
@@ -965,6 +999,16 @@ variables:
 ### Changes from earlier versions
 
 
+- **Resets are safe with calls up.** The calls automatic mode took
+  before a `concurrent_reset` used to release slots of later calls when
+  they ended, letting an account go over its limit; they now release
+  nothing.
+- **`concurrent_dec()` on a tracked call** used to release it a second
+  time when its dialog ended; it now ends the call once. New parameter
+  [max_calls](#max_calls-integer).
+- **Directions in manual mode:** `concurrent_acquire()`,
+  `concurrent_inc()` and `concurrent_dec()` take an optional direction.
+- **`publish_events`** now also logs calls refused during a cooldown.
 - **Counting is global.** Limits, counters and overrides used to be
   per worker (a limit of 5 with 8 workers allowed up to 40 calls, and
   `concurrent_reload()` reloaded only the worker that ran it). All of it

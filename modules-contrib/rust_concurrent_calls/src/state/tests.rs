@@ -17,7 +17,7 @@ fn heap_state(cap: usize, cfg: Config) -> (State, Vec<Vec<u64>>) {
         bufs.push(b);
         p
     };
-    let regions = [table(), table(), table()];
+    let regions = [table(), table(), table(), table(), table()];
     let s = unsafe { State::init_in(regions, cap, cfg) };
     (s, bufs)
 }
@@ -36,7 +36,7 @@ fn shared_state(cap: usize, cfg: Config) -> State {
         assert_ne!(p, libc::MAP_FAILED);
         p.cast::<u8>()
     };
-    unsafe { State::init_in([region(), region(), region()], cap, cfg) }
+    unsafe { State::init_in([region(), region(), region(), region(), region()], cap, cfg) }
 }
 
 fn in_children(n: usize, f: impl Fn(usize)) {
@@ -326,3 +326,129 @@ fn override_from_one_process_applies_in_all() {
     in_children(1, |_| s.set_override(b"a", 7).unwrap());
     assert_eq!(s.limit(b"a", Dir::Total), 7);
 }
+
+// ---- calls tracked by Call-ID, and resets -----------------------------
+
+/// Take a call for `key` and record it under `cid`, as automatic mode does.
+fn take(s: &State, cid: &[u8], key: &[u8], dir: Dir) -> Verdict {
+    let (v, epoch) = s.acquire_ticket(key, dir, 0).unwrap();
+    if let Verdict::Allowed { .. } = v {
+        s.track(cid, key, dir, epoch).unwrap();
+    }
+    v
+}
+
+#[test]
+fn a_tracked_call_ends_once_whoever_ends_it() {
+    let (s, _b) = heap_state(16, CFG);
+    take(&s, b"cid-1", b"a", Dir::Total);
+    take(&s, b"cid-2", b"a", Dir::Total);
+    // concurrent_dec() on the BYE, then the dialog's own end
+    assert_eq!(s.end_call(b"cid-1", 0), Some(Ended { account: b"a".to_vec(), released: true }));
+    assert_eq!(s.end_call(b"cid-1", 0), None, "already ended");
+    assert_eq!(s.count(b"a", Dir::Total), 1, "the other call keeps its slot");
+    assert_eq!(s.end_call(b"cid-2", 0).map(|e| e.released), Some(true));
+    assert_eq!(s.count(b"a", Dir::Total), 0);
+    assert_eq!(s.tracked_calls(), 0);
+}
+
+#[test]
+fn a_tracked_call_releases_its_own_direction() {
+    let (s, _b) = heap_state(16, CFG);
+    s.load_limits(&[(b"a".to_vec(), Limits { total: 10, inbound: 1, outbound: 5 })]).unwrap();
+    take(&s, b"in", b"a", Dir::Inbound);
+    take(&s, b"out", b"a", Dir::Outbound);
+    s.end_call(b"in", 0).unwrap();
+    assert_eq!(s.count(b"a", Dir::Inbound), 0);
+    assert_eq!(s.count(b"a", Dir::Outbound), 1);
+    assert_eq!(s.count(b"a", Dir::Total), 1);
+}
+
+#[test]
+fn calls_up_at_a_reset_do_not_free_slots_of_later_calls() {
+    let (s, _b) = heap_state(16, CFG); // limit 2
+    take(&s, b"old-1", b"a", Dir::Total);
+    take(&s, b"old-2", b"a", Dir::Total);
+    s.reset_counts();
+    assert_eq!(s.count(b"a", Dir::Total), 0);
+    take(&s, b"new-1", b"a", Dir::Total);
+    take(&s, b"new-2", b"a", Dir::Total);
+    // the calls from before the reset end
+    assert_eq!(s.end_call(b"old-1", 0).map(|e| e.released), Some(false));
+    assert_eq!(s.end_call(b"old-2", 0).map(|e| e.released), Some(false));
+    assert_eq!(s.count(b"a", Dir::Total), 2, "the new calls keep their slots");
+    assert!(matches!(s.acquire(b"a", Dir::Total, 0), Ok(Verdict::Blocked { .. })), "the limit holds");
+}
+
+#[test]
+fn a_ticket_taken_before_a_reset_releases_nothing_after_it() {
+    let (s, _b) = heap_state(16, CFG);
+    let (_, epoch) = s.acquire_ticket(b"a", Dir::Total, 0).unwrap();
+    s.reset_counts();
+    s.acquire(b"a", Dir::Total, 0).unwrap();
+    s.track(b"late", b"a", Dir::Total, epoch).unwrap();
+    assert_eq!(s.end_call(b"late", 0).map(|e| e.released), Some(false));
+    assert_eq!(s.count(b"a", Dir::Total), 1);
+}
+
+#[test]
+fn reset_hides_old_accounts_and_frees_their_slots() {
+    let (s, _b) = heap_state(2, CFG);
+    s.acquire(b"a", Dir::Total, 0).unwrap();
+    s.acquire(b"b", Dir::Total, 0).unwrap();
+    s.reset_counts();
+    assert_eq!(s.tracked_accounts(), 0);
+    let mut seen = 0;
+    s.for_each_account(|_, _| seen += 1);
+    assert_eq!(seen, 0);
+    assert_eq!(s.check(b"a", Dir::Total, 0), Verdict::Allowed { count: 0, limit: 2 });
+    assert!(matches!(s.acquire(b"c", Dir::Total, 0), Ok(Verdict::Allowed { count: 1, .. })));
+    assert!(matches!(s.acquire(b"d", Dir::Total, 0), Ok(Verdict::Allowed { count: 1, .. })));
+    assert_eq!(s.release(b"a", Dir::Total, 0), None, "nothing of a counts after the reset");
+}
+
+#[test]
+fn call_ids_bounds_and_adversarial() {
+    let (s, _b) = heap_state(16, CFG);
+    let (_, e) = s.acquire_ticket(b"a", Dir::Total, 0).unwrap();
+    assert_eq!(s.track(b"", b"a", Dir::Total, e), Err(TableError::KeyTooLong));
+    assert_eq!(s.track(&[b'c'; CALLID_LEN + 1], b"a", Dir::Total, e), Err(TableError::KeyTooLong));
+    s.track(&[b'c'; CALLID_LEN], b"a", Dir::Total, e).unwrap();
+    s.track(b"c\0id\\x", b"a", Dir::Total, e).unwrap();
+    assert_eq!(s.end_call(b"c", 0), None);
+    assert_eq!(s.end_call(b"", 0), None);
+    assert!(s.end_call(b"c\0id\\x", 0).is_some());
+    assert!(s.end_call(&[b'c'; CALLID_LEN], 0).is_some());
+}
+
+#[test]
+fn a_call_ends_once_across_processes() {
+    let s = shared_state(64, CFG);
+    for i in 0..8 {
+        s.inc(b"a", Dir::Total, 0).unwrap();
+        s.track(format!("cid-{i}").as_bytes(), b"a", Dir::Total, s.epoch()).unwrap();
+    }
+    // 4 processes race to end every call (dialog end vs concurrent_dec)
+    in_children(4, |_| {
+        for i in 0..8 {
+            let _ = s.end_call(format!("cid-{i}").as_bytes(), 0);
+        }
+    });
+    assert_eq!(s.count(b"a", Dir::Total), 0, "8 calls, 8 releases");
+    assert_eq!(s.tracked_calls(), 0);
+}
+
+#[test]
+fn parse_direction() {
+    assert_eq!(parse_dir(None), Some(Dir::Total));
+    assert_eq!(parse_dir(Some(b"")), Some(Dir::Total));
+    assert_eq!(parse_dir(Some(b"total")), Some(Dir::Total));
+    assert_eq!(parse_dir(Some(b"Inbound")), Some(Dir::Inbound));
+    assert_eq!(parse_dir(Some(b" OUTBOUND ")), Some(Dir::Outbound));
+    assert_eq!(parse_dir(Some(b"in")), Some(Dir::Inbound));
+    assert_eq!(parse_dir(Some(b"out")), Some(Dir::Outbound));
+    for bad in [&b"sideways"[..], b"in\0", b"\\in", b"inbound,outbound", b"1"] {
+        assert_eq!(parse_dir(Some(bad)), None, "{:?}", String::from_utf8_lossy(bad));
+    }
+}
+

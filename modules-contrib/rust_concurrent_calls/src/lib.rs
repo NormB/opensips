@@ -23,7 +23,7 @@ use opensips_rs::shm_table::TableError;
 use opensips_rs::{cstr_lit, opensips_log, sys};
 use rust_common::mi_resp::{mi_error, mi_ok, MiObject};
 use rust_common::stat::{StatVar, StatVarOpaque};
-use state::{Config, Dir, State, Verdict, KEY_LEN};
+use state::{parse_dir, Config, Dir, State, Verdict};
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
@@ -45,6 +45,7 @@ static BURST_THRESHOLD: Integer = Integer::with_default(0);
 static BURST_WINDOW_SECS: Integer = Integer::with_default(10);
 static PUBLISH_EVENTS: Integer = Integer::with_default(0);
 static MAX_ACCOUNTS: Integer = Integer::with_default(4096);
+static MAX_CALLS: Integer = Integer::with_default(4096);
 
 // ── Statistics ──────────────────────────────────────────────────────
 
@@ -90,8 +91,6 @@ extern "C" {
         account: *const c_char,
         account_len: c_int,
     ) -> c_int;
-    fn opensips_rs_shm_malloc(size: std::ffi::c_ulong) -> *mut c_void;
-    fn opensips_rs_shm_free(p: *mut c_void);
 }
 
 unsafe fn set_dlg_profile(msg: *mut sys::sip_msg, account: &[u8]) {
@@ -108,9 +107,9 @@ unsafe fn set_dlg_profile(msg: *mut sys::sip_msg, account: &[u8]) {
 }
 
 unsafe extern "C" fn mod_init() -> c_int {
-    let cap = MAX_ACCOUNTS.get();
-    if cap <= 0 {
-        opensips_log!(ERR, MOD, "max_accounts must be positive");
+    let (cap, calls_cap) = (MAX_ACCOUNTS.get(), MAX_CALLS.get());
+    if cap <= 0 || calls_cap <= 0 {
+        opensips_log!(ERR, MOD, "max_accounts and max_calls must be positive");
         return -1;
     }
     let cfg = Config {
@@ -124,8 +123,8 @@ unsafe extern "C" fn mod_init() -> c_int {
         return -1;
     }
     // shared memory, before the workers fork
-    let Some(s) = State::new_shm(cap as usize, cfg) else {
-        opensips_log!(ERR, MOD, "out of shared memory for {cap} accounts");
+    let Some(s) = State::new_shm(cap as usize, calls_cap as usize, cfg) else {
+        opensips_log!(ERR, MOD, "out of shared memory for {cap} accounts and {calls_cap} calls");
         return -1;
     };
     if let Err(e) = load_limits(&s) {
@@ -154,68 +153,49 @@ unsafe extern "C" fn mod_destroy() {}
 
 // ── Dialog tracking ─────────────────────────────────────────────────
 
-/// What a tracked dialog must release; in shm, since any process may run
-/// the dialog's last callback.
-#[repr(C)]
-struct Tracked {
-    released: AtomicBool,
-    dir: Dir,
-    key_len: u16,
-    key: [u8; KEY_LEN],
-}
-
-unsafe extern "C" fn free_tracked(p: *mut c_void) {
-    unsafe { opensips_rs_shm_free(p) };
+/// End the call of a Call-ID: release every slot it took, once.
+fn end_call(call_id: &[u8]) -> Option<state::Ended> {
+    let s = STATE.get()?;
+    let e = s.end_call(call_id, now_secs())?;
+    if e.released {
+        if let Some(st) = stat(&STAT_ACTIVE) { st.dec(); }
+    }
+    Some(e)
 }
 
 unsafe extern "C" fn on_dialog_end(
-    _dlg: *mut sys::dlg_cell,
+    dlg: *mut sys::dlg_cell,
     _cb_type: c_int,
-    params: *mut sys::dlg_cb_params,
+    _params: *mut sys::dlg_cb_params,
 ) {
-    let t = unsafe {
-        if params.is_null() || (*params).param.is_null() || (*(*params).param).is_null() {
-            return;
-        }
-        &*(*(*params).param).cast::<Tracked>()
-    };
-    // terminated, failed and expired can all reach one dialog
-    if t.released.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if let Some(s) = STATE.get() {
-        if s.release(&t.key[..t.key_len as usize], t.dir, now_secs()).is_some() {
-            if let Some(st) = stat(&STAT_ACTIVE) { st.dec(); }
-        }
+    // terminated, failed and expired can all reach one dialog, and a
+    // spiralled INVITE registers once per pass: the first one ends it
+    if let Some(cid) = unsafe { dlg::callid(dlg.cast()) } {
+        end_call(cid.trim().as_bytes());
     }
 }
 
-/// Make sure the INVITE has a dialog and release the call when it ends.
-unsafe fn track_dialog(msg: *mut sys::sip_msg, key: &[u8], dir: Dir) -> Result<(), &'static str> {
+/// Make sure the INVITE has a dialog, record the call under its Call-ID
+/// and release it when the dialog ends.
+unsafe fn track_dialog(msg: *mut sys::sip_msg, key: &[u8], dir: Dir, epoch: u32) -> Result<(), String> {
+    let s = STATE.get().ok_or("not initialized")?;
     unsafe {
         if dlg::get_ctx().is_null() {
             dlg::create(msg, 0)?;
         }
         let d = dlg::get_ctx();
         if d.is_null() {
-            return Err("no dialog");
+            return Err("no dialog".into());
         }
-        let t = opensips_rs_shm_malloc(std::mem::size_of::<Tracked>() as _).cast::<Tracked>();
-        if t.is_null() {
-            return Err("out of shared memory");
-        }
-        let mut key_buf = [0u8; KEY_LEN];
-        key_buf[..key.len()].copy_from_slice(key);
-        t.write(Tracked {
-            released: AtomicBool::new(false),
-            dir,
-            key_len: key.len() as u16,
-            key: key_buf,
-        });
+        let cid = dlg::callid(d).ok_or("the dialog has no Call-ID")?.trim();
+        s.track(cid.as_bytes(), key, dir, epoch).map_err(|e| match e {
+            TableError::Full => "the calls table is full (max_calls)".to_string(),
+            TableError::KeyTooLong => "the Call-ID is empty or too long".to_string(),
+        })?;
         let types = dlg::DLGCB_TERMINATED | dlg::DLGCB_FAILED | dlg::DLGCB_EXPIRED;
-        if let Err(e) = dlg::register_dlg_cb(d, types, Some(on_dialog_end), t.cast(), Some(free_tracked)) {
-            opensips_rs_shm_free(t.cast());
-            return Err(e);
+        if let Err(e) = dlg::register_dlg_cb(d, types, Some(on_dialog_end), ptr::null_mut(), None) {
+            s.end_call(cid.as_bytes(), now_secs());
+            return Err(e.into());
         }
     }
     Ok(())
@@ -249,6 +229,9 @@ fn verdict_rc(s: &State, account: &str, dir: Dir, v: Verdict) -> c_int {
         }
         Verdict::Cooldown => {
             if let Some(st) = stat(&STAT_BLOCKED) { st.inc(); }
+            if PUBLISH_EVENTS.get() != 0 {
+                opensips_log!(WARN, MOD, "BLOCKED account={account} dir={dir:?} cooldown");
+            }
             -1
         }
     }
@@ -259,7 +242,7 @@ fn verdict_rc(s: &State, account: &str, dir: Dir, v: Verdict) -> c_int {
 unsafe fn acquire(msg: *mut sys::sip_msg, account: &str, dir: Dir, track: bool) -> c_int {
     let Some(s) = STATE.get() else { return -2 };
     let key = account.as_bytes();
-    let v = match s.acquire(key, dir, now_secs()) {
+    let (v, epoch) = match s.acquire_ticket(key, dir, now_secs()) {
         Ok(v) => v,
         Err(e) => {
             opensips_log!(ERR, MOD, "account {account:?}: {e}");
@@ -268,7 +251,7 @@ unsafe fn acquire(msg: *mut sys::sip_msg, account: &str, dir: Dir, track: bool) 
     };
     if let Verdict::Allowed { .. } = v {
         if track {
-            if let Err(e) = unsafe { track_dialog(msg, key, dir) } {
+            if let Err(e) = unsafe { track_dialog(msg, key, dir, epoch) } {
                 // cannot release it later: give it back now
                 s.release(key, dir, now_secs());
                 opensips_log!(ERR, MOD, "account {account:?}: cannot track the dialog: {e}");
@@ -314,17 +297,24 @@ cmd_fn!(w_check_concurrent, |msg, p0, _p1| check(msg, p0, Dir::Total));
 cmd_fn!(w_check_concurrent_inbound, |msg, p0, _p1| check(msg, p0, Dir::Inbound));
 cmd_fn!(w_check_concurrent_outbound, |msg, p0, _p1| check(msg, p0, Dir::Outbound));
 
-cmd_fn!(w_concurrent_acquire, |msg, p0, _p1| {
-    match str_param(p0) {
-        Some(a) => acquire(msg, a, Dir::Total, TRACKING.load(Ordering::Relaxed)
-            && is_initial_invite(&SipMessage::from_raw(msg))),
-        None => -2,
+/// The optional direction parameter: total when absent.
+unsafe fn dir_param(p: *mut c_void, func: &str) -> Option<Dir> {
+    let d = if p.is_null() { Some(Dir::Total) } else { unsafe { str_param(p) }.and_then(|s| parse_dir(Some(s.as_bytes()))) };
+    if d.is_none() {
+        opensips_log!(ERR, MOD, "{func}: direction must be total, inbound or outbound");
     }
+    d
+}
+
+cmd_fn!(w_concurrent_acquire, |msg, p0, p1| {
+    let (Some(a), Some(dir)) = (str_param(p0), dir_param(p1, "concurrent_acquire")) else { return -2 };
+    acquire(msg, a, dir, TRACKING.load(Ordering::Relaxed) && is_initial_invite(&SipMessage::from_raw(msg)))
 });
 
-cmd_fn!(w_concurrent_inc, |msg, p0, _p1| {
+cmd_fn!(w_concurrent_inc, |msg, p0, p1| {
     let (Some(a), Some(s)) = (str_param(p0), STATE.get()) else { return -2 };
-    match s.inc(a.as_bytes(), Dir::Total, now_secs()) {
+    let Some(dir) = dir_param(p1, "concurrent_inc") else { return -2 };
+    match s.inc(a.as_bytes(), dir, now_secs()) {
         Ok(_) => {
             if let Some(st) = stat(&STAT_ACTIVE) { st.inc(); }
             if USE_DIALOG_PROFILES.get() != 0 {
@@ -339,10 +329,23 @@ cmd_fn!(w_concurrent_inc, |msg, p0, _p1| {
     }
 });
 
-cmd_fn!(w_concurrent_dec, |_msg, p0, _p1| {
+cmd_fn!(w_concurrent_dec, |msg, p0, p1| {
     let (Some(a), Some(s)) = (str_param(p0), STATE.get()) else { return -2 };
+    let Some(dir) = dir_param(p1, "concurrent_dec") else { return -2 };
+    // a call automatic mode took is ended as a whole, once: its dialog's
+    // end then finds nothing left to release
+    let m = SipMessage::from_raw(msg);
+    if let Some(cid) = m.header("Call-ID") {
+        if let Some(e) = end_call(cid.trim().as_bytes()) {
+            if e.account != a.as_bytes() {
+                opensips_log!(DBG, MOD, "concurrent_dec({a:?}): ended the call of {:?}",
+                    String::from_utf8_lossy(&e.account));
+            }
+            return 1;
+        }
+    }
     // releasing an account with no call is not an error, and changes nothing
-    if s.release(a.as_bytes(), Dir::Total, now_secs()).is_some() {
+    if s.release(a.as_bytes(), dir, now_secs()).is_some() {
         if let Some(st) = stat(&STAT_ACTIVE) { st.dec(); }
     }
     1
@@ -511,6 +514,11 @@ const ONE_STR_PARAM: [sys::cmd_param; 9] = {
     p[0].flags = opensips_rs::command::CMD_PARAM_STR;
     p
 };
+const STR_OPT_STR_PARAMS: [sys::cmd_param; 9] = {
+    let mut p = ONE_STR_PARAM;
+    p[1].flags = opensips_rs::command::CMD_PARAM_STR | opensips_rs::command::CMD_PARAM_OPT;
+    p
+};
 const TWO_STR_PARAMS: [sys::cmd_param; 9] = {
     let mut p = ONE_STR_PARAM;
     p[1].flags = opensips_rs::command::CMD_PARAM_STR;
@@ -528,9 +536,9 @@ static CMDS: SyncArray<sys::cmd_export_, 13> = SyncArray([
     cmd!("check_concurrent", w_check_concurrent, ONE_STR_PARAM),
     cmd!("check_concurrent_inbound", w_check_concurrent_inbound, ONE_STR_PARAM),
     cmd!("check_concurrent_outbound", w_check_concurrent_outbound, ONE_STR_PARAM),
-    cmd!("concurrent_acquire", w_concurrent_acquire, ONE_STR_PARAM),
-    cmd!("concurrent_inc", w_concurrent_inc, ONE_STR_PARAM),
-    cmd!("concurrent_dec", w_concurrent_dec, ONE_STR_PARAM),
+    cmd!("concurrent_acquire", w_concurrent_acquire, STR_OPT_STR_PARAMS),
+    cmd!("concurrent_inc", w_concurrent_inc, STR_OPT_STR_PARAMS),
+    cmd!("concurrent_dec", w_concurrent_dec, STR_OPT_STR_PARAMS),
     cmd!("concurrent_reload", w_concurrent_reload, EMPTY_PARAMS),
     cmd!("concurrent_stats", w_concurrent_stats, EMPTY_PARAMS),
     cmd!("check_burst", w_check_burst, ONE_STR_PARAM),
@@ -553,7 +561,7 @@ macro_rules! param {
     };
 }
 
-static PARAMS: SyncArray<sys::param_export_, 12> = SyncArray([
+static PARAMS: SyncArray<sys::param_export_, 13> = SyncArray([
     param!("limits_file", STR, LIMITS_FILE),
     param!("default_limit", INT, DEFAULT_LIMIT),
     param!("auto_track", INT, AUTO_TRACK),
@@ -565,6 +573,7 @@ static PARAMS: SyncArray<sys::param_export_, 12> = SyncArray([
     param!("burst_window_secs", INT, BURST_WINDOW_SECS),
     param!("publish_events", INT, PUBLISH_EVENTS),
     param!("max_accounts", INT, MAX_ACCOUNTS),
+    param!("max_calls", INT, MAX_CALLS),
     sys::param_export_ { name: ptr::null(), type_: 0, param_pointer: ptr::null_mut() },
 ]);
 
