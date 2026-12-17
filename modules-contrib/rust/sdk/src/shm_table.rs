@@ -348,7 +348,7 @@ impl<V: Copy, const K: usize> ShmTable<V, K> {
             for i in 0..(*self.hdr).cap {
                 let s = &*self.slot(i);
                 if s.used {
-                    f(&s.key[..s.key_len as usize], &s.val.assume_init_ref());
+                    f(&s.key[..s.key_len as usize], s.val.assume_init_ref());
                 }
             }
         }

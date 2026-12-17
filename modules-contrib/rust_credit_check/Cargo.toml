@@ -16,3 +16,6 @@ serde_json = "1"
 [build-dependencies]
 opensips-build = { path = "../rust/build-utils" }
 cc = "1"
+
+[dev-dependencies]
+libc = "0.2"

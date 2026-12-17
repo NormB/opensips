@@ -45,6 +45,11 @@ fn in_children(n: usize, f: impl Fn(usize)) {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
+            // after fork() only this thread exists: a lock another test
+            // thread held (the panic message's output) may never be
+            // released, so print nothing and die on a hang
+            unsafe { libc::alarm(10) };
+            std::panic::set_hook(Box::new(|_| {}));
             let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i))).is_ok();
             unsafe { libc::_exit(i32::from(!ok)) };
         }
