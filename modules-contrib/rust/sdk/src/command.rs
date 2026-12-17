@@ -43,57 +43,6 @@ impl ParamError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn param_error_as_str_is_static() {
-        // `as_str` must return a reference with static lifetime so callers
-        // can stash it without allocation (aarch64 safety).
-        let _: &'static str = ParamError::NullPointer.as_str();
-        let _: &'static str = ParamError::EmptyOrNegativeLength.as_str();
-        let _: &'static str = ParamError::InvalidUtf8.as_str();
-    }
-
-    #[test]
-    fn param_error_messages_distinct() {
-        let msgs = [
-            ParamError::NullPointer.as_str(),
-            ParamError::EmptyOrNegativeLength.as_str(),
-            ParamError::InvalidUtf8.as_str(),
-        ];
-        for i in 0..msgs.len() {
-            for j in (i + 1)..msgs.len() {
-                assert_ne!(msgs[i], msgs[j], "duplicate error message");
-            }
-        }
-    }
-
-    #[test]
-    fn param_error_copy_and_eq() {
-        // Copy + PartialEq are required by the trait contract;
-        // callers rely on `error == ParamError::NullPointer` style matches.
-        let a = ParamError::NullPointer;
-        let b = a;  // Copy
-        assert_eq!(a, b);
-        assert_eq!(a, ParamError::NullPointer);
-        assert_ne!(a, ParamError::InvalidUtf8);
-    }
-
-    #[test]
-    fn cmd_param_flags_are_bits() {
-        // Each flag occupies a distinct bit — verifies no overlap.
-        let all = [
-            CMD_PARAM_INT, CMD_PARAM_STR, CMD_PARAM_VAR, CMD_PARAM_REGEX,
-            CMD_PARAM_OPT, CMD_PARAM_FIX_NULL, CMD_PARAM_NO_EXPAND, CMD_PARAM_STATIC,
-        ];
-        for f in &all {
-            assert!(f.count_ones() == 1, "not single-bit: {}", f);
-        }
-    }
-}
-
 /// Trait for types that can appear as command function parameters.
 pub trait CommandFunctionParam {
     /// The CMD_PARAM_* flags for this parameter type.
@@ -284,4 +233,55 @@ macro_rules! _gen_cmd_shim {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_error_as_str_is_static() {
+        // `as_str` must return a reference with static lifetime so callers
+        // can stash it without allocation (aarch64 safety).
+        let _: &'static str = ParamError::NullPointer.as_str();
+        let _: &'static str = ParamError::EmptyOrNegativeLength.as_str();
+        let _: &'static str = ParamError::InvalidUtf8.as_str();
+    }
+
+    #[test]
+    fn param_error_messages_distinct() {
+        let msgs = [
+            ParamError::NullPointer.as_str(),
+            ParamError::EmptyOrNegativeLength.as_str(),
+            ParamError::InvalidUtf8.as_str(),
+        ];
+        for i in 0..msgs.len() {
+            for j in (i + 1)..msgs.len() {
+                assert_ne!(msgs[i], msgs[j], "duplicate error message");
+            }
+        }
+    }
+
+    #[test]
+    fn param_error_copy_and_eq() {
+        // Copy + PartialEq are required by the trait contract;
+        // callers rely on `error == ParamError::NullPointer` style matches.
+        let a = ParamError::NullPointer;
+        let b = a;  // Copy
+        assert_eq!(a, b);
+        assert_eq!(a, ParamError::NullPointer);
+        assert_ne!(a, ParamError::InvalidUtf8);
+    }
+
+    #[test]
+    fn cmd_param_flags_are_bits() {
+        // Each flag occupies a distinct bit — verifies no overlap.
+        let all = [
+            CMD_PARAM_INT, CMD_PARAM_STR, CMD_PARAM_VAR, CMD_PARAM_REGEX,
+            CMD_PARAM_OPT, CMD_PARAM_FIX_NULL, CMD_PARAM_NO_EXPAND, CMD_PARAM_STATIC,
+        ];
+        for f in &all {
+            assert!(f.count_ones() == 1, "not single-bit: {}", f);
+        }
+    }
 }

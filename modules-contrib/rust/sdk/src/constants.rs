@@ -156,7 +156,7 @@ mod tests {
         assert_ne!(param_type::USE_FUNC & param_type::STR, param_type::STR);
         assert_ne!(param_type::USE_FUNC & param_type::INT, param_type::INT);
         // And it must actually be set (non-zero).
-        assert!(param_type::USE_FUNC > 0);
+        assert_ne!(param_type::USE_FUNC, 0);
     }
 
     #[test]
