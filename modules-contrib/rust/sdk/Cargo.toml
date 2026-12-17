@@ -14,5 +14,9 @@ cc = "1"
 [dependencies]
 # No runtime dependencies — pure FFI SDK
 
+[dev-dependencies]
+# fork()/mmap() for the cross-process tests of the shm table
+libc = "0.2"
+
 [features]
 default = []

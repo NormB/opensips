@@ -47,6 +47,7 @@ pub mod pv;
 pub mod call;
 pub mod error;
 pub mod shm;
+pub mod shm_table;
 pub mod async_ctx;
 pub mod dlg;
 
