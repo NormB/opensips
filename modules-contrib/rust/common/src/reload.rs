@@ -17,6 +17,20 @@ pub struct FileLoader<T> {
     reload_count: std::cell::Cell<u64>,
 }
 
+/// A file read by [`FileLoader::stage`], not yet installed.
+#[derive(Debug)]
+pub struct Staged<T> {
+    data: T,
+    count: usize,
+}
+
+impl<T> Staged<T> {
+    /// Entries read.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
 impl<T> FileLoader<T> {
     /// Create a new FileLoader.
     /// path: file to load.
@@ -45,12 +59,25 @@ impl<T> FileLoader<T> {
 
     /// Reload from file. Atomic swap -- readers see old or new, never partial.
     pub fn reload(&self) -> Result<usize, String> {
+        let staged = self.stage()?;
+        let count = staged.count;
+        self.commit(staged);
+        Ok(count)
+    }
+
+    /// Read and parse the file without installing it, so that several
+    /// files can be reloaded all or nothing: stage them all, then commit
+    /// them only if every one was read.
+    pub fn stage(&self) -> Result<Staged<T>, String> {
         let entries = Self::read_file(self.path.to_str().unwrap_or(""), self.parse_line)?;
         let count = entries.len();
-        let new_data = (self.build)(entries);
-        *self.data.borrow_mut() = new_data;
+        Ok(Staged { data: (self.build)(entries), count })
+    }
+
+    /// Install what [`stage`](Self::stage) read.
+    pub fn commit(&self, staged: Staged<T>) {
+        *self.data.borrow_mut() = staged.data;
         self.reload_count.set(self.reload_count.get() + 1);
-        Ok(count)
     }
 
     pub fn reload_count(&self) -> u64 {
@@ -224,5 +251,55 @@ mod tests {
         assert_eq!(data[1], "tabbed");
         drop(data);
         cleanup(&path);
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    fn build(v: Vec<String>) -> Vec<String> {
+        v
+    }
+
+    fn file(name: &str, body: &str) -> String {
+        let p = std::env::temp_dir().join(format!("fl-{}-{name}", std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn stage_reads_without_installing() {
+        let path = file("a", "one\n");
+        let l = FileLoader::new(&path, default_line_parser, build).unwrap();
+        std::fs::write(&path, "two\nthree\n").unwrap();
+        let staged = l.stage().unwrap();
+        assert_eq!(staged.count(), 2);
+        assert_eq!(*l.get(), vec!["one"], "nothing installed yet");
+        l.commit(staged);
+        assert_eq!(*l.get(), vec!["two", "three"]);
+        assert_eq!(l.reload_count(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stage_failure_changes_nothing() {
+        let path = file("b", "one\n");
+        let l = FileLoader::new(&path, default_line_parser, build).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let e = l.stage().unwrap_err();
+        assert!(e.contains(&path), "{e}");
+        assert_eq!(*l.get(), vec!["one"]);
+        assert_eq!(l.reload_count(), 0);
+    }
+
+    #[test]
+    fn stage_handles_odd_lines() {
+        let path = file("c", "# comment\n\n a\\b \nx\0y\n");
+        let l = FileLoader::new(&path, default_line_parser, build).unwrap();
+        let s = l.stage().unwrap();
+        l.commit(s);
+        assert_eq!(*l.get(), vec!["a\\b", "x\0y"]);
+        let _ = std::fs::remove_file(path);
     }
 }

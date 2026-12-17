@@ -660,20 +660,6 @@ fn load_typed_file(
     }
 }
 
-/// Reload a typed ACL file. Returns the new entry count.
-fn reload_typed(typed: &mut TypedAcl, mode: &str, label: &str) -> Result<usize, String> {
-    match typed.loader.reload() {
-        Ok(count) => {
-            let entries = typed.loader.get();
-            typed.data = build_acl_data(&entries, mode);
-            drop(entries);
-            opensips_log!(INFO, "rust_acl", "{} reloaded: {} entries", label, count);
-            Ok(count)
-        }
-        Err(e) => Err(format!("{} reload failed: {}", label, e)),
-    }
-}
-
 // ── Database integration ──────────────────────────────────────────
 
 #[cfg_attr(not(feature = "database"), allow(dead_code))]
@@ -705,13 +691,19 @@ fn db_row_to_entry(ip: &str, mask: i32, pattern: Option<&str>) -> String {
 }
 
 #[cfg_attr(not(feature = "database"), allow(dead_code))]
-/// Build the SQL query for the address table.
-fn db_build_query(table: &str, _blocklist_group: i64, _allowlist_group: i64) -> String {
-    // Use positional placeholders compatible with sqlx::any
-    format!(
-        "SELECT ip, mask, port, proto, pattern, context_info, grp          FROM {} WHERE grp IN ($1, $2)",
-        table
-    )
+/// Build the SQL query for the address table. MySQL/MariaDB take `?`
+/// placeholders, PostgreSQL and SQLite `$1`. The table name is part of
+/// the SQL text, so it must be a plain (optionally schema-qualified)
+/// identifier.
+fn db_build_query(table: &str, mysql: bool) -> Result<String, String> {
+    let ident = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if table.len() > 128 || !table.split('.').all(ident) || table.split('.').count() > 2 {
+        return Err(format!("db_table {table:?} is not a plain table name"));
+    }
+    let (a, b) = if mysql { ("?", "?") } else { ("$1", "$2") };
+    Ok(format!(
+        "SELECT ip, mask, port, proto, pattern, context_info, grp FROM {table} WHERE grp IN ({a}, {b})"
+    ))
 }
 
 /// Load entries from the database, returning (blocklist_entries, allowlist_entries).
@@ -737,7 +729,11 @@ async fn db_load_entries_async(
 ) -> Result<(Vec<String>, Vec<String>), String> {
     use sqlx::Row;
 
-    let query = db_build_query(table, blocklist_group, allowlist_group);
+    let mysql = {
+        let conn = pool.acquire().await.map_err(|e| format!("DB connection failed: {}", e))?;
+        conn.backend_name().eq_ignore_ascii_case("mysql")
+    };
+    let query = db_build_query(table, mysql)?;
     let rows = sqlx::query(&query)
         .bind(blocklist_group)
         .bind(allowlist_group)
@@ -805,8 +801,7 @@ unsafe extern "C" fn mod_init() -> c_int {
     }
     opensips_log!(INFO, "rust_acl", "  match_mode={}", mode);
 
-    let tc = TRACK_COUNTERS.get_value().unwrap_or("0");
-    if tc == "1" {
+    if track_counters() {
         opensips_log!(INFO, "rust_acl", "  track_counters=enabled");
     }
 
@@ -976,8 +971,7 @@ unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
     };
 
 
-    let track_counters = unsafe { TRACK_COUNTERS.get_value() }
-        .is_some_and(|v| v == "1");
+    let track_counters = track_counters();
 
     let access_policy = unsafe { ACCESS_POLICY.get_value() }
         .and_then(AccessPolicy::from_str)
@@ -1102,37 +1096,73 @@ unsafe extern "C" fn mod_destroy() {
 
 // ── Reloads ──────────────────────────────────────────────────────
 
+/// Read a list's generic file and its typed files, then install them
+/// only if every one was read: a reload is all or nothing, so a failed
+/// one leaves this process with the same lists as every other.
+fn reload_list(
+    generic: Option<&FileLoader<Vec<String>>>,
+    typed: [&mut Option<TypedAcl>; 3],
+    labels: [&str; 3],
+    mode: &str,
+    name: &str,
+) -> Result<(usize, Option<AclData>), String> {
+    let staged_generic = generic
+        .map(|l| l.stage().map_err(|e| format!("{name} reload failed: {e}")))
+        .transpose()?;
+    let mut staged_typed = Vec::new();
+    for (t, label) in typed.iter().zip(labels) {
+        if let Some(t) = t.as_ref() {
+            staged_typed.push(Some(t.loader.stage().map_err(|e| format!("{label} reload failed: {e}"))?));
+        } else {
+            staged_typed.push(None);
+        }
+    }
+    // every file was read: install them all
+    let mut total = 0;
+    let mut data = None;
+    if let (Some(l), Some(st)) = (generic, staged_generic) {
+        total += st.count();
+        l.commit(st);
+        data = Some(build_acl_data(&l.get(), mode));
+    }
+    for ((t, st), label) in typed.into_iter().zip(staged_typed).zip(labels) {
+        if let (Some(t), Some(st)) = (t.as_mut(), st) {
+            let n = st.count();
+            total += n;
+            t.loader.commit(st);
+            t.data = build_acl_data(&t.loader.get(), mode);
+            opensips_log!(INFO, "rust_acl", "{} reloaded: {} entries", label, n);
+        }
+    }
+    Ok((total, data))
+}
+
 /// Reload this process's blocklist files; the total entry count.
 fn reload_block(s: &mut WorkerState) -> Result<usize, String> {
-    let mut total = s.blocklist_loader.reload().map_err(|e| format!("blocklist reload failed: {e}"))?;
-    s.blocklist = build_acl_data(&s.blocklist_loader.get(), &s.mode);
-    for (t, label) in [
-        (&mut s.blocklist_ip, "blocklist_ip"),
-        (&mut s.blocklist_ua, "blocklist_ua"),
-        (&mut s.blocklist_domain, "blocklist_domain"),
-    ] {
-        if let Some(t) = t {
-            total += reload_typed(t, &s.mode, label)?;
-        }
+    let (total, data) = reload_list(
+        Some(&s.blocklist_loader),
+        [&mut s.blocklist_ip, &mut s.blocklist_ua, &mut s.blocklist_domain],
+        ["blocklist_ip", "blocklist_ua", "blocklist_domain"],
+        &s.mode,
+        "blocklist",
+    )?;
+    if let Some(d) = data {
+        s.blocklist = d;
     }
     Ok(total)
 }
 
 /// Reload this process's allowlist files; the total entry count.
 fn reload_allow(s: &mut WorkerState) -> Result<usize, String> {
-    let mut total = 0;
-    if let Some(loader) = s.allowlist_loader.as_ref() {
-        total = loader.reload().map_err(|e| format!("allowlist reload failed: {e}"))?;
-        s.allowlist = Some(build_acl_data(&loader.get(), &s.mode));
-    }
-    for (t, label) in [
-        (&mut s.allowlist_ip, "allowlist_ip"),
-        (&mut s.allowlist_ua, "allowlist_ua"),
-        (&mut s.allowlist_domain, "allowlist_domain"),
-    ] {
-        if let Some(t) = t {
-            total += reload_typed(t, &s.mode, label)?;
-        }
+    let (total, data) = reload_list(
+        s.allowlist_loader.as_ref(),
+        [&mut s.allowlist_ip, &mut s.allowlist_ua, &mut s.allowlist_domain],
+        ["allowlist_ip", "allowlist_ua", "allowlist_domain"],
+        &s.mode,
+        "allowlist",
+    )?;
+    if data.is_some() {
+        s.allowlist = data;
     }
     Ok(total)
 }
@@ -1532,7 +1562,12 @@ script_fn!(w_access_entry_stats, |msg, _p0, _p1| {
 });
 
 fn track_counters() -> bool {
-    unsafe { TRACK_COUNTERS.get_value() }.is_some_and(|v| v.trim() == "1")
+    flag_on(unsafe { TRACK_COUNTERS.get_value() })
+}
+
+/// A `"1"`-style string switch: on for "1", spaces around it allowed.
+fn flag_on(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
 }
 
 // acl_db_reload(): reload the database lists, in every process.
@@ -2573,21 +2608,56 @@ mod tests {
         let entries = loader.get();
         let data = build_acl_data(&entries, "exact");
         drop(entries);
-        let mut typed = TypedAcl { data, loader };
+        let mut typed = Some(TypedAcl { data, loader });
+        fn t(x: &Option<TypedAcl>) -> &AclData { &x.as_ref().unwrap().data }
 
-        assert!(check_acl_data(&typed.data, "192.168.1.1"));
-        assert!(!check_acl_data(&typed.data, "10.0.0.1"));
+        assert!(check_acl_data(t(&typed), "192.168.1.1"));
+        assert!(!check_acl_data(t(&typed), "10.0.0.1"));
 
         // Update file and reload
         std::fs::write(&path, "10.0.0.1\n").unwrap();
-        let result = reload_typed(&mut typed, "exact", "test_typed");
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 1);
+        let result = reload_list(None, [&mut typed, &mut None, &mut None], ["a", "b", "c"], "exact", "test");
+        assert_eq!(result.map(|r| r.0), Ok(1));
 
-        assert!(!check_acl_data(&typed.data, "192.168.1.1"));
-        assert!(check_acl_data(&typed.data, "10.0.0.1"));
+        assert!(!check_acl_data(t(&typed), "192.168.1.1"));
+        assert!(check_acl_data(t(&typed), "10.0.0.1"));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_reload_list_is_all_or_nothing() {
+        let dir = std::env::temp_dir();
+        let p = |n: &str| dir.join(format!("acl-aon-{}-{n}", std::process::id())).to_string_lossy().into_owned();
+        let (gp, ip, up) = (p("generic"), p("ip"), p("ua"));
+        std::fs::write(&gp, "old.example.com\n").unwrap();
+        std::fs::write(&ip, "192.0.2.1\n").unwrap();
+        std::fs::write(&up, "oldua\n").unwrap();
+        let generic = FileLoader::new(&gp, default_line_parser, build_vec).unwrap();
+        let typed = |path: &str| {
+            let loader = FileLoader::new(path, default_line_parser, build_vec).unwrap();
+            let data = build_acl_data(&loader.get(), "exact");
+            Some(TypedAcl { data, loader })
+        };
+        let (mut tip, mut tua) = (typed(&ip), typed(&up));
+        // the generic and the IP file change, the UA file disappears
+        std::fs::write(&gp, "new.example.com\n").unwrap();
+        std::fs::write(&ip, "192.0.2.2\n").unwrap();
+        std::fs::remove_file(&up).unwrap();
+        let r = reload_list(Some(&generic), [&mut tip, &mut tua, &mut None], ["ip", "ua", "domain"], "exact", "blocklist");
+        let Err(e) = r else { panic!("the reload should fail") };
+        assert!(e.contains("ua reload failed"), "{e}");
+        assert_eq!(*generic.get(), vec!["old.example.com"], "generic file not installed");
+        assert!(check_acl_data(&tip.as_ref().unwrap().data, "192.0.2.1"), "IP file not installed");
+        assert!(!check_acl_data(&tip.as_ref().unwrap().data, "192.0.2.2"));
+        // once every file reads, all are installed
+        std::fs::write(&up, "newua\n").unwrap();
+        let (n, data) = reload_list(Some(&generic), [&mut tip, &mut tua, &mut None], ["ip", "ua", "domain"], "exact", "blocklist").unwrap();
+        assert_eq!(n, 3);
+        assert!(check_acl_data(&data.unwrap(), "new.example.com"));
+        assert!(check_acl_data(&tip.as_ref().unwrap().data, "192.0.2.2"));
+        assert!(check_acl_data(&tua.as_ref().unwrap().data, "newua"));
+        for f in [gp, ip, up] { let _ = std::fs::remove_file(f); }
     }
 
     // ── Regex mode tests (Task 35) ───────────────────────────────
@@ -3394,26 +3464,54 @@ mod tests {
         assert_eq!(entry, "10.0.0.40");
     }
 
+    #[test]
+    fn test_flag_on() {
+        for on in ["1", " 1", "1 ", "\t1\n"] {
+            assert!(flag_on(Some(on)), "{on:?}");
+        }
+        for off in ["0", "", " ", "11", "yes", "1\0", "\\1", "one"] {
+            assert!(!flag_on(Some(off)), "{off:?}");
+        }
+        assert!(!flag_on(None));
+    }
+
     // ── SQL query building tests ─────────────────────────────────
 
     #[test]
     fn test_db_build_query_default_table() {
-        let q = db_build_query("address", 1, 2);
+        let q = db_build_query("address", false).unwrap();
         assert!(q.contains("FROM address"));
-        assert!(q.contains("WHERE grp IN"));
-        assert!(q.contains("$1"));
-        assert!(q.contains("$2"));
+        assert!(q.ends_with("WHERE grp IN ($1, $2)"), "{q}");
+    }
+
+    #[test]
+    fn test_db_build_query_mysql_placeholders() {
+        // the MySQL driver only understands `?`; `$1` is a syntax error there
+        let q = db_build_query("address", true).unwrap();
+        assert!(q.ends_with("WHERE grp IN (?, ?)"), "{q}");
+        assert!(!q.contains('$'));
     }
 
     #[test]
     fn test_db_build_query_custom_table() {
-        let q = db_build_query("acl_entries", 5, 10);
+        let q = db_build_query("acl_entries", false).unwrap();
         assert!(q.contains("FROM acl_entries"));
+        let q = db_build_query("opensips.address_2", true).unwrap();
+        assert!(q.contains("FROM opensips.address_2 "));
+    }
+
+    #[test]
+    fn test_db_build_query_rejects_bad_table_names() {
+        // the name goes into the SQL text, so only a plain identifier passes
+        for bad in ["", "address; DROP TABLE x", "a b", "a'b", "a\"b", "a`b", "a\\b", "a\0b", "a-b", "addr\n", ".address", "address.", "a..b", "ädress"] {
+            assert!(db_build_query(bad, false).is_err(), "{bad:?} accepted");
+        }
+        assert!(db_build_query(&"a".repeat(129), false).is_err());
     }
 
     #[test]
     fn test_db_build_query_selects_all_columns() {
-        let q = db_build_query("address", 1, 2);
+        let q = db_build_query("address", false).unwrap();
         assert!(q.contains("ip"));
         assert!(q.contains("mask"));
         assert!(q.contains("pattern"));
@@ -3697,6 +3795,23 @@ mod db_tests {
         .execute(pool)
         .await
         .expect("failed to insert address row");
+    }
+
+    /// Against a real MySQL/MariaDB when ACL_TEST_MYSQL_URL is set (the
+    /// `address` table with grp 1 = 198.51.100.0/24 + 203.0.113.5,
+    /// grp 2 = 192.0.2.7, grp 3 = 192.0.2.99); skipped otherwise.
+    #[tokio::test]
+    async fn test_db_load_mysql() {
+        let Ok(url) = std::env::var("ACL_TEST_MYSQL_URL") else {
+            eprintln!("ACL_TEST_MYSQL_URL not set: skipped");
+            return;
+        };
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        let (mut bl, al) = db_load_entries_async(&pool, "address", 1, 2).await.unwrap();
+        bl.sort();
+        assert_eq!(bl, vec!["198.51.100.0/24", "203.0.113.5"]);
+        assert_eq!(al, vec!["192.0.2.7"]);
     }
 
     #[tokio::test]

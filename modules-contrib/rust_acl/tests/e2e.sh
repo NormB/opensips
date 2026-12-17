@@ -49,6 +49,10 @@ route {
 		auto_allow(\$var(arg), \$hdr(X-TTL));
 	} else if (\$rU == \"reload\") {
 		blocklist_reload();
+	} else if (\$rU == \"reloadcheck\") {
+		blocklist_reload();
+		xlog(\"L_ERR\", \"T reloadrc \$var(arg) rc=\$rc\n\");
+		check_blocklist(\$var(arg));
 	} else if (\$rU == \"stats\") {
 		access_stats();
 		access_entry_stats();
@@ -139,6 +143,19 @@ repeat 8 block 198.51.100.8
 check "MI reload applies in every worker" all_are -1 block 198.51.100.8
 check "entries_blocklist is the new size" test "$(stat entries_blocklist)" = 18
 check "reloads counted once each" test "$(stat reloads)" = 2
+
+# a reload is all or nothing: a typed file that cannot be read leaves
+# every list as it was, in the reloading worker too
+echo 198.51.100.9 >> "$WORK/block.txt"
+chmod 000 "$WORK/block_ip.txt"
+req reloadcheck 198.51.100.9
+check "failed reload returns -2" all_are -2 reloadrc 198.51.100.9
+check "failed reload keeps the old lists in the reloading worker" all_are 1 reloadcheck 198.51.100.9
+repeat 8 block 198.51.100.9
+check "failed reload keeps the old lists everywhere" all_are 1 block 198.51.100.9
+check "failed reload not counted" test "$(stat reloads)" = 2
+chmod 644 "$WORK/block_ip.txt"
+sed -i '$d' "$WORK/block.txt"
 
 # 4. hit counters
 for i in $(seq 1 12); do req block "bad$i.example.net"; done

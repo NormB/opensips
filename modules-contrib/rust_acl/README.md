@@ -309,7 +309,7 @@ modparam("rust_acl", "access_policy", "blocklist-first")
 
 #### track_counters (string)
 
-Set to `"1"` to count, per list entry, how many checks it matched. The
+Set to `"1"` (spaces around it are ignored) to count, per list entry, how many checks it matched. The
 counts are kept in shared memory and reported by
 [access_entry_stats()](#access_entry_stats) and the MI
 [blocklist_show](#blocklist_show) / [allowlist_show](#allowlist_show)
@@ -406,7 +406,10 @@ modparam("rust_acl", "db_url", "sqlite:///var/lib/opensips/acl.db")
 
 Table to read, with the columns of the OpenSIPS `address` table (`ip`,
 `mask`, `port`, `proto`, `pattern`, `context_info`, `grp`). Needs the
-`database` feature.
+`database` feature. The name goes into the query text, so it must be a
+plain name of letters, digits and `_` (at most 128 bytes), optionally
+qualified by a schema (`opensips.address`); any other name makes the
+load fail with an error in the log.
 
 Default value is `address`.
 
@@ -1003,9 +1006,6 @@ friendly-scanner*
   files.
 - A reload reaches another process only when that process handles its
   next check or MI command; there is no push.
-- If one of several files fails during a reload, the files read before
-  it are already replaced in the calling process, while the other
-  processes are not told to reload. Fix the file and reload again.
 - [blocklist_show](#blocklist_show) / [allowlist_show](#allowlist_show)
   list the generic file only, not the typed files.
 - Database lists: queried by each process on its own (no shared copy),
@@ -1048,5 +1048,15 @@ friendly-scanner*
   full temporary list returns `-1`.
 - [db_reload_interval](#db_reload_interval-string) used to be logged
   but never applied; it now reloads the database lists.
+- **Reloads are all or nothing.** When one of a list's files could not
+  be read, the files read before it used to be installed in the calling
+  process (and only there); now none is, and every process keeps the
+  same lists.
+- **MySQL/MariaDB:** the database lists failed to load (the query used
+  `$1` placeholders, which MySQL rejects); they now load.
+  [db_table](#db_table-string) must be a plain table name.
+- [track_counters](#track_counters-string) `" 1"` used to allocate the
+  counter table without counting anything; spaces around `1` are now
+  ignored everywhere.
 - The `db_*` group and interval parameters are strings: write
   `"60"`, not `60` (an unquoted number is refused at startup).
