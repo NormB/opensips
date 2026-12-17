@@ -1118,6 +1118,7 @@ name = "opensips-mod-rust"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "libc",
  "opensips-build",
  "opensips-rs",
  "reqwest",

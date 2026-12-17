@@ -43,7 +43,7 @@ share `modules-contrib/target/`.
 `rust.so` has two parts.
 
 **Built-in functions.** [check_rate()](#check_rate) limits requests per
-source IP, [cache_lookup()](#cache_lookup) / [cache_store()](#cache_store)
+source IP, [cache_lookup()](#cache_lookup) / [cache_save()](#cache_save)
 keep a `$rU` → `$du` routing cache, [http_query()](#http_queryurl) does
 an HTTP GET over a persistent connection pool, and
 [counter_inc()](#counter_inc) increments a counter shared by all
@@ -60,12 +60,13 @@ OpenSIPS reactor and free the worker until the reply arrives.
 
 **Worker model and state.** OpenSIPS workers are separate processes forked
 from the main one. What a Rust function keeps in a `static` or
-`thread_local!` after the fork belongs to one worker only. The rate
-limiter and the routing cache work this way on purpose: each worker has
-its own table, so they need no locks, but they also do not see each
-other's entries (see [Limitations](#limitations)). The counter of
-`counter_inc()` lives in shared memory, allocated before the fork, so
-every worker increments the same value. The service modules keep all
+`thread_local!` after the fork belongs to one worker only. So the rate
+windows, the routing cache and the counter of `counter_inc()` live in
+shared memory, allocated in `mod_init` before the fork: every worker
+counts against the same window, finds the routes the others saved and
+increments the same counter. The rate and cache tables are SDK
+`ShmTable`s, sized by [rate_table_size](#rate_table_size-integer) and
+[cache_size](#cache_size-integer). The service modules keep all
 their state in shared memory (see [Architecture](#architecture)).
 
 Every function exported to OpenSIPS catches Rust panics at the FFI
@@ -95,7 +96,7 @@ into `rust.so`. The HTTP client of `http_query()` uses the system OpenSSL
 
 Requests allowed per source IP within one
 [window_seconds](#window_seconds-integer) window, counted by
-[check_rate()](#check_rate). The count is per worker. A value of 0 or
+[check_rate()](#check_rate), all workers together. A value of 0 or
 less uses the default.
 
 Default value is `100`.
@@ -120,13 +121,45 @@ modparam("rust", "window_seconds", 10)
 #### cache_ttl (integer)
 
 Lifetime, in seconds, of an entry of the routing cache
-([cache_store()](#cache_store)). An expired entry is dropped when it is
-next looked up. A value of 0 or less uses the default.
+([cache_save()](#cache_save)). An expired entry is dropped when it is
+next looked up, or when the cache is full and room is needed. A value of 0 or less uses the default.
 
 Default value is `300`.
 
 ```opensips
 modparam("rust", "cache_ttl", 600)
+```
+
+#### rate_table_size (integer)
+
+How many source IPs [check_rate()](#check_rate) can track at once, in
+one table in shared memory. When it is full, IPs whose window is over
+are dropped to make room; a new IP that still finds no room is not
+counted and its request is allowed (logged at DBG). An IP longer than
+64 bytes is never counted. A value of 0 or less uses the default.
+
+Each entry takes about 100 bytes of shared memory.
+
+Default value is `10000`.
+
+```opensips
+modparam("rust", "rate_table_size", 50000)
+```
+
+#### cache_size (integer)
+
+How many routes the routing cache holds, in one table in shared memory.
+When it is full, expired routes are dropped to make room; if none has
+expired, [cache_save()](#cache_save) fails. A `$rU` longer than 128
+bytes or a `$du` longer than 256 bytes is not cached. A value of 0 or
+less uses the default.
+
+Each entry takes about 420 bytes of shared memory.
+
+Default value is `4096`.
+
+```opensips
+modparam("rust", "cache_size", 20000)
 ```
 
 #### http_timeout (integer)
@@ -190,9 +223,11 @@ Return codes:
 - `-1`: over the limit. A `429 Rate Limited` reply has already been sent
   with `sl_send_reply`; the script should `exit`.
 
-Each worker counts separately (see [Limitations](#limitations)). When a
-worker's table holds more than 10000 IPs, entries whose window has
-expired are evicted.
+The window of a source IP is shared by every worker: `max_rate` is the
+limit for the whole server. The window is fixed: it starts with the first
+request of an IP and ends `window_seconds` later. See
+[rate_table_size](#rate_table_size-integer) for what happens when the
+table is full.
 
 This function can be used from REQUEST_ROUTE and FAILURE_ROUTE.
 
@@ -211,7 +246,8 @@ route {
 
 #### cache_lookup()
 
-Looks up the R-URI user (`$rU`) in the worker's routing cache. On a hit it
+Looks up the R-URI user (`$rU`) in the routing cache, which every worker
+shares. On a hit it
 sets `$du` to the cached destination.
 
 Return codes:
@@ -233,29 +269,34 @@ route {
 }
 ```
 
-#### cache_store()
+#### cache_save()
 
-Stores the current `$du` under the R-URI user (`$rU`) in the worker's
-routing cache, replacing any earlier entry. The entry expires after
-[cache_ttl](#cache_ttl-integer) seconds.
+Stores the current `$du` under the R-URI user (`$rU`) in the routing
+cache, replacing any earlier entry; every worker sees it at once. The
+entry expires after [cache_ttl](#cache_ttl-integer) seconds.
 
-**Currently not callable from the script.** The OpenSIPS core has its own
-`cache_store(storage_id, attr, value)` (the cachedb interface), and the
-core function takes precedence: a script line `cache_store();` fails the
-config check with `too few parameters for command <cache_store>`. So the
-cache can be read with [cache_lookup()](#cache_lookup) but not filled
-from the script until the function is renamed.
+(It is not called `cache_store()`: the OpenSIPS core has a cachedb
+function of that name, which a script call would always reach.)
 
 Return codes:
 
 - `1`: stored.
-- `-1`: `$rU` or `$du` is empty.
+- `-1`: `$rU` or `$du` is empty, `$rU` is longer than 128 bytes, `$du`
+  is longer than 256 bytes, or the cache is full of unexpired routes
+  (see [cache_size](#cache_size-integer)); the reason is logged.
 
-This function is registered for REQUEST_ROUTE.
+This function can be used from REQUEST_ROUTE.
 
-```text
-$du = "sip:198.51.100.20:5060";
-cache_store();    # resolves to the core cachedb cache_store(): config error
+```opensips
+route {
+    if (cache_lookup()) {
+        t_relay();
+        exit;
+    }
+    $du = "sip:198.51.100.20:5060";
+    cache_save();
+    t_relay();
+}
 ```
 
 #### http_query(url)
@@ -431,17 +472,6 @@ the handler index in [Writing Rust handlers](#writing-rust-handlers).
 
 ### Limitations
 
-- `cache_store()` is shadowed by the core function of the same name
-  (see [cache_store()](#cache_store)), so the routing cache cannot be
-  filled from the script.
-- **Per-worker rate limits and cache.** `check_rate()` and the routing
-  cache keep their tables in each worker, so a caller spread over N
-  workers gets up to about `max_rate × N` requests per window, and a
-  cache entry stored in one worker is not seen by `cache_lookup()` in
-  another.
-  For limits that hold across workers, see
-  [rust_concurrent_calls](../rust_concurrent_calls/README.md), or keep the
-  state in a `ShmTable` (see [Architecture](#architecture)).
 - `http_query()` blocks the worker for up to `http_timeout` seconds.
 - The library of `script_name` is loaded once at startup; replacing it
   needs a restart. It must be built against the same OpenSIPS source tree
@@ -456,10 +486,20 @@ the handler index in [Writing Rust handlers](#writing-rust-handlers).
   Without a Rust toolchain the build skips it with a notice instead of
   failing. It is not part of the deb/rpm contrib packages.
 - The function names are `check_rate()`, `cache_lookup()`,
-  `cache_store()`, `http_query()` and `counter_inc()`. The old
+  `cache_save()`, `http_query()` and `counter_inc()`. The old
   documentation (and the sample cfgs in `examples/`) called them
   `rust_check_rate()`, `rust_cache_lookup()`, … — those names never
   existed and do not load.
+- `cache_store()` is now `cache_save()`. Under its old name it could not
+  be called at all: the core's cachedb `cache_store()` took precedence.
+- `check_rate()` and the routing cache are shared by every worker. They
+  used to be per worker, so a source spread over N workers could send
+  about `max_rate × N` requests per window, and a route saved in one
+  worker was not found by the others. New parameters
+  [rate_table_size](#rate_table_size-integer) and
+  [cache_size](#cache_size-integer) size the shared tables.
+- The sample configs in `examples/` use the real function names and are
+  checked with `opensips -C` by `tests/e2e.sh`.
 - `async(rust_exec(...))` no longer crashes the worker on resume.
 - Integer AVPs set from Rust (`set_pv_int()`) are now integers; they used
   to read back as empty strings.

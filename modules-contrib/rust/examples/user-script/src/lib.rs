@@ -552,7 +552,7 @@ opensips_handler!(request_logger, |msg, _param| {
 // Handler 9: rate_limit_by_ua
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // PURPOSE: Rate limit requests keyed by User-Agent header.
-//          This is the same pattern as the compiled-in rust_check_rate()
+//          This is the same pattern as the compiled-in check_rate()
 //          but demonstrates it in user-script form, keyed by UA instead
 //          of source IP.
 //
@@ -981,40 +981,40 @@ opensips_handler!(call_counter, |msg, param| {
 // HOW THIS HANDLER WORKS:
 //   The compiled-in rust module allocates the counter in shared memory
 //   during mod_init (before fork). This handler calls the compiled-in
-//   rust_counter_inc() function via msg.call(), which atomically
+//   counter_inc() function via msg.call(), which atomically
 //   increments the shared counter and sets $var(shared_count).
 //
 // RUST CONCEPTS:
-//   - `msg.call_str("rust_counter_inc", &[])` → calls a compiled-in function
+//   - `msg.call_str("counter_inc", &[])` → calls a compiled-in function
 //     from a user script. The compiled-in function uses AtomicI64 in shm.
 //   - Cross-crate patterns: SDK provides SharedAtomicCounter, the compiled-in
 //     module uses it, user scripts call the function via msg.call_str().
 //
 // SIP CONCEPTS: cross-worker shared state, atomic counters
 // USAGE:        rust_exec("shared_counter")
-//   OR directly in config: rust_counter_inc()
+//   OR directly in config: counter_inc()
 //
 // COMPARE WITH call_counter (handler 13):
 //   call_counter:   thread_local! → per-worker → worker A=100, B=95, C=105
 //   shared_counter: shm AtomicI64 → all workers → total=300 (exact, atomic)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 opensips_handler!(shared_counter, |msg, _param| {
-    // Call the compiled-in rust_counter_inc function.
+    // Call the compiled-in counter_inc function.
     // This function:
     //   1. Uses AtomicI64::fetch_add(1) in shared memory (truly atomic)
     //   2. Sets $var(shared_count) with the new value
     //
     // msg.call() dispatches to any loaded module function by name.
-    // Since rust_counter_inc is registered in the rust module's CMDS array,
+    // Since counter_inc is registered in the rust module's CMDS array,
     // it's callable from user scripts just like sl_send_reply or append_hf.
-    match msg.call_str("rust_counter_inc", &[]) {
+    match msg.call_str("counter_inc", &[]) {
         Ok(_) => {
             opensips_log!(DBG, "rust-script", "shared_counter: incremented (atomic)");
             1
         }
         Err(e) => {
             opensips_log!(ERR, "rust-script",
-                "shared_counter: rust_counter_inc failed: {}", e);
+                "shared_counter: counter_inc failed: {}", e);
             -1
         }
     }
@@ -1815,7 +1815,7 @@ opensips_handler!(http_query, |msg, param| {
 
             let _ = msg.set_pv_int("$var(http_status)", status as i32);
             // Truncate body to 3800 bytes (pv_printf buffer is 4096)
-            let truncated = if body.len() > 3800 { &body[..3800] } else { &body };
+            let truncated = truncate_utf8(&body, 3800);
             let _ = msg.set_pv("$var(http_body)", truncated);
             let _ = msg.set_pv("$var(http_error)", "");
             let _ = msg.set_pv_int("$var(http_time_ms)", elapsed_ms);
@@ -1983,7 +1983,7 @@ opensips_handler!(json_parse, |msg, _param| {
 
     // ── Step 5: Write raw JSON back for verification ──
     // Truncate to 3800 bytes for PV buffer safety.
-    let raw = if json_str.len() > 3800 { &json_str[..3800] } else { &json_str };
+    let raw = truncate_utf8(&json_str, 3800);
     if let Err(e) = msg.set_pv("$var(json_raw)", raw) {
         opensips_log!(ERR, "rust-script",
             "json_parse: set $var(json_raw) failed: {}", e);
@@ -2108,6 +2108,16 @@ struct AsyncHttpState {
 ///   - ASYNC_CONTINUE (-5): partial read, keep monitoring (not used here
 ///     because HTTP/1.0 delivers everything before closing the connection)
 unsafe extern "C" fn resume_http_query(
+    fd: i32,
+    raw_msg: *mut sys::sip_msg,
+    param: *mut std::ffi::c_void,
+) -> i32 {
+    // A panic must not unwind out of an extern "C" function: that aborts
+    // the whole worker. Caught, it ends the async call (ASYNC_DONE).
+    opensips_rs::ffi::catch_unwind_ffi_mut(|| unsafe { resume_http_query_inner(fd, raw_msg, param) })
+}
+
+unsafe fn resume_http_query_inner(
     _fd: i32,
     raw_msg: *mut sys::sip_msg,
     param: *mut std::ffi::c_void,
@@ -2185,7 +2195,7 @@ unsafe extern "C" fn resume_http_query(
 
     // ── Write basic PVs ──
     let _ = msg.set_pv_int("$avp(http_status)", status_code as i32);
-    let truncated_body = if body.len() > 3800 { &body[..3800] } else { &body };
+    let truncated_body = truncate_utf8(&body, 3800);
     let _ = msg.set_pv("$avp(http_body)", truncated_body);
     let _ = msg.set_pv("$avp(http_error)", "");
     let _ = msg.set_pv_int("$avp(http_time_ms)", elapsed_ms);
@@ -2243,11 +2253,7 @@ unsafe extern "C" fn resume_http_query(
     );
 
     // Truncate JSON to PV buffer limit
-    let json_truncated = if json_response.len() > 3800 {
-        &json_response[..3800]
-    } else {
-        &json_response
-    };
+    let json_truncated = truncate_utf8(&json_response, 3800);
     let _ = msg.set_pv("$avp(http_json)", json_truncated);
 
     opensips_log!(INFO, "rust-script",
@@ -2354,7 +2360,7 @@ opensips_async_handler!(async_http_query, |msg, ctx, param| {
                 // a chance to check $avp(http_status) == 0 and handle it.
                 let _ = msg.set_pv_int("$avp(http_status)", 0);
                 let _ = msg.set_pv("$avp(http_body)", "");
-                let _ = msg.set_pv("$var(http_error)", "no URL: set param or $var(http_url)");
+                let _ = msg.set_pv("$avp(http_error)", "no URL: set param or $var(http_url)");
                 let _ = msg.set_pv_int("$avp(http_time_ms)", 0);
                 let _ = msg.set_pv("$avp(http_json)", "{}");
                 opensips_log!(DBG, "rust-script",
@@ -2420,3 +2426,46 @@ opensips_async_handler!(async_http_query, |msg, ctx, param| {
         fd, url);
     1
 });
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a
+/// character boundary. Slicing `&s[..max]` would panic when `max` falls
+/// inside a multi-byte character.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_utf8;
+
+    #[test]
+    fn short_strings_are_untouched() {
+        assert_eq!(truncate_utf8("", 10), "");
+        assert_eq!(truncate_utf8("abc", 3), "abc");
+        assert_eq!(truncate_utf8("a\\b\0c", 10), "a\\b\0c");
+    }
+
+    #[test]
+    fn cuts_ascii_at_max() {
+        assert_eq!(truncate_utf8("abcdef", 4), "abcd");
+        assert_eq!(truncate_utf8("abc", 0), "");
+    }
+
+    #[test]
+    fn never_splits_a_character() {
+        // "é" is 2 bytes, "€" 3, "😀" 4: a cut inside one backs off to its start
+        assert_eq!(truncate_utf8("aé", 2), "a");
+        assert_eq!(truncate_utf8("a€", 3), "a");
+        assert_eq!(truncate_utf8("a😀", 4), "a");
+        assert_eq!(truncate_utf8("a😀", 5), "a😀");
+        let s = format!("{}é tail", "x".repeat(3799)); // é spans bytes 3799-3800
+        assert_eq!(truncate_utf8(&s, 3800), "x".repeat(3799));
+    }
+}

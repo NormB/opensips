@@ -102,3 +102,28 @@ json_get() {
 log_clean() {
 	! grep -E 'segfault|SIGSEGV|core dumped|panicked|CRITICAL:core:sig' "$WORK/opensips.log"
 }
+
+# sip_req <method> <ruri-user> [count]: send requests to OpenSIPS, each
+# from a new source port (so SO_REUSEPORT spreads them over the workers),
+# and print each reply's status line ("-" when none came within 2 s).
+sip_req() {
+	python3 -I - "$PORT" "$1" "$2" "${3:-1}" <<'PY'
+import socket, sys, uuid
+port, method, user, n = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+for i in range(n):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    s.settimeout(2)
+    lp, ci = s.getsockname()[1], uuid.uuid4().hex
+    m = (f"{method} sip:{user}@127.0.0.1:{port} SIP/2.0\r\n"
+         f"Via: SIP/2.0/UDP 127.0.0.1:{lp};branch=z9hG4bK{ci}\r\n"
+         f"From: <sip:e2e@127.0.0.1>;tag={ci[:8]}\r\nTo: <sip:{user}@127.0.0.1>\r\n"
+         f"Call-ID: {ci}\r\nCSeq: 1 {method}\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n")
+    s.sendto(m.encode(), ("127.0.0.1", port))
+    try:
+        print(s.recv(65535).decode(errors="replace").split("\r\n", 1)[0].split(" ", 1)[1])
+    except socket.timeout:
+        print("-")
+    s.close()
+PY
+}

@@ -1,149 +1,63 @@
-//! In-memory routing cache with TTL.
+//! Routing cache: `$rU` -> `$du`, with a TTL.
 //!
-//! Stores destination URI ($du) indexed by Request-URI user ($rU).
-//! Thread-local storage means each worker has its own cache — no locking,
-//! no data races. A pattern impossible in Python/Lua shared interpreters.
+//! The routes live in shared memory (`crate::shared`, an SDK
+//! `ShmTable`): a route one worker saves is found by every other one.
+//! A per-worker cache (a `thread_local!` map) would only ever hit in the
+//! worker that filled it, and OpenSIPS spreads requests over workers.
 //!
-//! # Rust Concepts Demonstrated
-//!
-//! - **`match` with guard clauses**: `Some(u) if !u.is_empty()` combines
-//!   pattern matching with a boolean condition. This is more expressive
-//!   than C's `if (val != NULL && strlen(val) > 0)` — the compiler ensures
-//!   you handle all cases.
-//!
-//! - **`msg.pv()` for PV reads**: reads an OpenSIPS pseudo-variable and
-//!   returns `Option<String>`. `$rU` = R-URI user part, `$du` = destination
-//!   URI. Returns None if the PV is empty/undefined.
-//!
-//! - **`msg.set_pv()` for PV writes**: writes a string value to a writable
-//!   PV. Returns `Result<(), Error>` — the caller must handle potential
-//!   failure (e.g., PV not writable, parse error).
-//!
-//! - **`Option` chaining**: multiple match/if-let steps extract values
-//!   while handling the "absent" case at each step. No null pointer
-//!   dereference possible.
-//!
-//! - **`.clone()` and when it's needed**: we clone strings when they need
-//!   to outlive the borrow from RefCell. Rust requires explicit cloning —
-//!   no implicit copies of heap data. This makes the cost visible.
+//! The function is `cache_save()`, not `cache_store()`: the OpenSIPS
+//! core has a `cache_store()` of its own, which a script call would
+//! always resolve to.
 
+use crate::shared::{now_ms, PutError, DST_LEN, USER_LEN};
 use opensips_rs::{opensips_log, SipMessage};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::c_int;
-use std::time::Instant;
 
-struct CacheEntry {
-    destination: String,
-    inserted: Instant,
+fn ttl_ms(cache_ttl: c_int) -> i64 {
+    if cache_ttl > 0 { cache_ttl as i64 * 1000 } else { 300_000 }
 }
 
-thread_local! {
-    static ROUTE_CACHE: RefCell<HashMap<String, CacheEntry>> = RefCell::new(HashMap::with_capacity(64));
-}
-
-/// Look up a cached destination for the current request's R-URI user.
-///
-/// On cache hit: sets $du to the cached destination and returns 1.
-/// On cache miss: returns -1.
+/// Set `$du` to the route cached for `$rU`.  1 on a hit, -1 on a miss
+/// (or no `$rU`).
 pub fn cache_lookup(msg: &mut SipMessage, cache_ttl: c_int) -> c_int {
-    let ttl = if cache_ttl > 0 {
-        std::time::Duration::from_secs(cache_ttl as u64)
-    } else {
-        std::time::Duration::from_secs(300)
+    let Some(user) = msg.pv("$rU").filter(|u| !u.is_empty()) else {
+        opensips_log!(DBG, "rust", "cache_lookup: no R-URI user");
+        return -1;
     };
-
-    // match with guard clause: `Some(u) if !u.is_empty()`
-    // This matches Option::Some AND checks the inner value isn't empty.
-    // The `_` arm catches both None and Some("").
-    let ruri_user = match msg.pv("$rU") {
-        Some(u) if !u.is_empty() => u,
-        _ => {
-            opensips_log!(DBG, "rust", "cache_lookup: no R-URI user");
-            return -1;
-        }
+    let Some(shared) = crate::SHARED.get() else { return -1 };
+    let Some(dst) = shared.route_get(user.as_bytes(), now_ms(), ttl_ms(cache_ttl)) else {
+        opensips_log!(DBG, "rust", "cache miss for {}", user);
+        return -1;
     };
+    let dst = String::from_utf8_lossy(&dst);
+    if let Err(e) = msg.set_pv("$du", &dst) {
+        opensips_log!(ERR, "rust", "cache_lookup: failed to set $du: {}", e);
+        return -1;
+    }
+    1
+}
 
-    let destination = ROUTE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let now = Instant::now();
-
-        let result = if let Some(entry) = cache.get(&ruri_user) {
-            if now.duration_since(entry.inserted) < ttl {
-                opensips_log!(DBG, "rust", "cache hit for {} -> {}", ruri_user, entry.destination);
-                // .clone() creates an owned copy of the String.
-                // We need this because `entry` borrows from the RefCell,
-                // and we can't return a reference that outlives the borrow.
-                Some(entry.destination.clone())
-            } else {
-                opensips_log!(DBG, "rust", "cache expired for {}", ruri_user);
-                cache.remove(&ruri_user);
-                None
-            }
-        } else {
-            None
-        };
-
-        // Evict expired entries when the cache grows too large.
-        // Prevents unbounded growth from diverse R-URI patterns.
-        if cache.len() > 10_000 {
-            cache.retain(|_, e| now.duration_since(e.inserted) < ttl);
-        }
-
-        result
-    });
-
-    // match on Option to handle hit vs miss.
-    match destination {
-        Some(dst) => {
-            // set_pv writes to $du — sets the destination URI for t_relay().
-            if let Err(e) = msg.set_pv("$du", &dst) {
-                opensips_log!(ERR, "rust", "cache_lookup: failed to set $du: {}", e);
-                return -1;
-            }
-            1
-        }
-        None => {
-            opensips_log!(DBG, "rust", "cache miss for {}", ruri_user);
+/// Cache the current `$du` for `$rU`.  1 when saved, -1 otherwise.
+pub fn cache_save(msg: &mut SipMessage, cache_ttl: c_int) -> c_int {
+    let Some(user) = msg.pv("$rU").filter(|u| !u.is_empty()) else {
+        opensips_log!(WARN, "rust", "cache_save: no R-URI user");
+        return -1;
+    };
+    let Some(dst) = msg.pv("$du").filter(|d| !d.is_empty()) else {
+        opensips_log!(WARN, "rust", "cache_save: no destination URI ($du)");
+        return -1;
+    };
+    let Some(shared) = crate::SHARED.get() else { return -1 };
+    match shared.route_put(user.as_bytes(), dst.as_bytes(), now_ms(), ttl_ms(cache_ttl)) {
+        Ok(()) => 1,
+        Err(e) => {
+            let why = match e {
+                PutError::UserTooLong => format!("R-URI user longer than {USER_LEN} bytes"),
+                PutError::DstTooLong => format!("$du longer than {DST_LEN} bytes"),
+                PutError::Full => "the cache is full (cache_size)".to_string(),
+            };
+            opensips_log!(WARN, "rust", "cache_save: not cached: {}", why);
             -1
         }
     }
-}
-
-/// Store the current destination ($du) in the cache for the R-URI user.
-///
-/// Returns 1 on success, -1 on failure.
-pub fn cache_store(msg: &mut SipMessage) -> c_int {
-    // Same match-with-guard pattern as cache_lookup.
-    let ruri_user = match msg.pv("$rU") {
-        Some(u) if !u.is_empty() => u,
-        _ => {
-            opensips_log!(WARN, "rust", "cache_store: no R-URI user");
-            return -1;
-        }
-    };
-
-    let dst_uri = match msg.pv("$du") {
-        Some(d) if !d.is_empty() => d,
-        _ => {
-            opensips_log!(WARN, "rust", "cache_store: no destination URI ($du)");
-            return -1;
-        }
-    };
-
-    ROUTE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        // .insert() replaces any existing entry for the same key.
-        // .clone() on both key and value because HashMap takes ownership.
-        cache.insert(
-            ruri_user.clone(),
-            CacheEntry {
-                destination: dst_uri.clone(),
-                inserted: Instant::now(),
-            },
-        );
-    });
-
-    opensips_log!(DBG, "rust", "cached {} -> {}", ruri_user, dst_uri);
-    1
 }

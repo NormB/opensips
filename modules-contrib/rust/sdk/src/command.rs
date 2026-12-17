@@ -112,8 +112,8 @@ impl CommandFunctionParam for Option<&str> {
 /// commands! {
 ///     CMDS => [
 ///         // (name, rust_fn, [param_types...], route_flags)
-///         ("rust_check_rate", check_rate, [], REQUEST_ROUTE | FAILURE_ROUTE),
-///         ("rust_http_query", http_query, [&str], REQUEST_ROUTE),
+///         ("check_rate", check_rate, [], REQUEST_ROUTE | FAILURE_ROUTE),
+///         ("http_query", http_query, [&str], REQUEST_ROUTE),
 ///     ]
 /// }
 /// ```

@@ -68,6 +68,7 @@
 #![allow(clippy::redundant_guards)]
 #![allow(clippy::or_fun_call)]
 
+mod shared;
 mod ratelimit;
 mod cache;
 mod http_pool;
@@ -89,6 +90,39 @@ static CACHE_TTL: Integer = Integer::with_default(300);
 static HTTP_TIMEOUT: Integer = Integer::with_default(2);
 static POOL_SIZE: Integer = Integer::with_default(4);
 static SCRIPT_NAME: ModString = ModString::new();
+static RATE_TABLE_SIZE: Integer = Integer::with_default(10_000);
+static CACHE_SIZE: Integer = Integer::with_default(4096);
+
+/// The rate windows and the route cache, in shm, allocated in mod_init
+/// before the fork: every process uses the same tables.
+pub(crate) static SHARED: std::sync::OnceLock<shared::Shared> = std::sync::OnceLock::new();
+
+extern "C" {
+    fn opensips_rs_shm_malloc(size: std::ffi::c_ulong) -> *mut c_void;
+}
+
+fn init_shared() -> Result<(), String> {
+    let size = |p: &Integer, name: &str, def: i32| -> usize {
+        let v = p.get();
+        if v <= 0 {
+            opensips_log!(WARN, "rust", "{}={} is invalid, using {}", name, v, def);
+            def as usize
+        } else {
+            v as usize
+        }
+    };
+    let rates = size(&RATE_TABLE_SIZE, "rate_table_size", 10_000);
+    let routes = size(&CACHE_SIZE, "cache_size", 4096);
+    let bytes = shared::Shared::region_bytes(rates, routes);
+    let regions = bytes.map(|n| unsafe { opensips_rs_shm_malloc(n as std::ffi::c_ulong) }.cast::<u8>());
+    if regions.iter().any(|r| r.is_null()) {
+        return Err(format!("no shared memory for the rate and cache tables ({} bytes)",
+            bytes.iter().sum::<usize>()));
+    }
+    let _ = SHARED.set(unsafe { shared::Shared::init_in(regions, rates, routes) });
+    opensips_log!(INFO, "rust", "  rate_table_size={}, cache_size={}", rates, routes);
+    Ok(())
+}
 
 // ── Module lifecycle ─────────────────────────────────────────────
 
@@ -100,8 +134,12 @@ unsafe extern "C" fn mod_init() -> c_int {
     opensips_log!(INFO, "rust", "  http_timeout={}s, pool_size={}",
         HTTP_TIMEOUT.get(), POOL_SIZE.get());
 
-    // Initialize shared atomic counter (in shm, before fork)
+    // Shared state (in shm, before fork)
     counter::init();
+    if let Err(e) = init_shared() {
+        opensips_log!(ERR, "rust", "{}", e);
+        return -1;
+    }
 
     // Load user script if script_name is configured
     if let Some(path) = SCRIPT_NAME.get_value() {
@@ -150,14 +188,14 @@ unsafe extern "C" fn w_cache_lookup(
     })
 }
 
-unsafe extern "C" fn w_cache_store(
+unsafe extern "C" fn w_cache_save(
     msg: *mut sys::sip_msg,
     _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
     _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
 ) -> c_int {
     opensips_rs::ffi::catch_unwind_ffi_mut(|| {
         let mut sip_msg = opensips_rs::SipMessage::from_raw(msg);
-        cache::cache_store(&mut sip_msg)
+        cache::cache_save(&mut sip_msg, CACHE_TTL.get())
     })
 }
 
@@ -295,8 +333,8 @@ static CMDS: SyncArray<sys::cmd_export_, 7> = SyncArray([
         flags: opensips_rs::route_flags::REQUEST,
     },
     sys::cmd_export_ {
-        name: cstr_lit!("cache_store"),
-        function: Some(w_cache_store),
+        name: cstr_lit!("cache_save"),
+        function: Some(w_cache_save),
         params: EMPTY_PARAMS,
         flags: opensips_rs::route_flags::REQUEST,
     },
@@ -341,7 +379,17 @@ static ACMDS: SyncArray<sys::acmd_export_, 2> = SyncArray([
     },
 ]);
 
-static PARAMS: SyncArray<sys::param_export_, 7> = SyncArray([
+static PARAMS: SyncArray<sys::param_export_, 9> = SyncArray([
+    sys::param_export_ {
+        name: cstr_lit!("rate_table_size"),
+        type_: opensips_rs::param_type::INT,
+        param_pointer: RATE_TABLE_SIZE.as_ptr(),
+    },
+    sys::param_export_ {
+        name: cstr_lit!("cache_size"),
+        type_: opensips_rs::param_type::INT,
+        param_pointer: CACHE_SIZE.as_ptr(),
+    },
     sys::param_export_ {
         name: cstr_lit!("max_rate"),
         type_: opensips_rs::param_type::INT,
