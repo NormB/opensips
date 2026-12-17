@@ -293,6 +293,35 @@ check "refer_clear empties the table" test "$(json_get "$(show)" 'len(r["result"
 s=$(mi get_statistics '[["rust_refer_handler:"]]')
 check "refer_clear: nothing pending" test "$(json_get "$s" 'r["result"]["rust_refer_handler:pending"]')" = 0
 check "no crash or panic in the log" log_clean
+stop_opensips
+
+# a full table is not a refusal: -3, not -1, and not counted as blocked
+start_opensips "
+loadmodule \"sipmsgops.so\"
+loadmodule \"$(contrib_so rust_refer_handler)\"
+modparam(\"rust_refer_handler\", \"max_pending\", 1)
+modparam(\"rust_refer_handler\", \"expire_secs\", 3600)
+route {
+	if (is_method(\"REFER\")) {
+		if (\$rU == \"attended\")
+			handle_attended_refer(\$hdr(Refer-To), \$hdr(X-Replaces));
+		else
+			handle_refer(\$hdr(Refer-To));
+		xlog(\"L_ERR\", \"T REFER \$ci rc=\$rc\n\");
+		send_reply(202, \"Accepted\");
+		exit;
+	}
+	send_reply(200, \"OK\");
+}" || exit 1
+req REFER bob full-1 'Refer-To: <sip:carol@example.com>'
+check "max_pending 1: the first transfer is tracked" logged 'T REFER full-1 rc=1$'
+req REFER bob full-2 'Refer-To: <sip:dave@example.com>'
+check "the table is full: handle_refer() returns -3" logged 'T REFER full-2 rc=-3$'
+req REFER attended full-3 'Refer-To: <sip:erin@example.com>' 'X-Replaces: c@h;to-tag=a;from-tag=b'
+check "... and handle_attended_refer() too" logged 'T REFER full-3 rc=-3$'
+s=$(mi get_statistics '[["rust_refer_handler:"]]')
+check "a full table is not counted as blocked" test "$(json_get "$s" 'r["result"]["rust_refer_handler:blocked"]')" = 0
+check "no crash or panic in the log" log_clean
 [ "$FAIL" -gt 0 ] && for f in "$WORK"/*.err; do [ -s "$f" ] && { echo "== $f"; head -20 "$f"; }; done
 stop_opensips
 finish

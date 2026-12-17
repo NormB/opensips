@@ -238,11 +238,13 @@ Return codes:
 
 - **1** — tracked.
 - **-1** — not tracked: the target is outside
-  [allowed_targets](#allowed_targets-string) (counted in `blocked`), or the
-  table is full of transfers younger than [expire_secs](#expire_secs-integer)
-  (logged as an error).
+  [allowed_targets](#allowed_targets-string) (counted in `blocked`).
 - **-2** — no Refer-To or no Call-ID, or the Call-ID is longer than 256
   bytes.
+- **-3** — not tracked: the table is full of transfers younger than
+  [expire_secs](#expire_secs-integer) (logged as an error; see
+  [max_pending](#max_pending-integer)). A temporary condition: answer
+  with a 5xx (for example `503`) rather than a refusal.
 
 ```opensips
 loadmodule "sipmsgops.so"
@@ -250,7 +252,12 @@ modparam("rust_refer_handler", "allowed_targets", "sip:*@example.com")
 
 route {
     if (is_method("REFER")) {
-        if (!handle_refer($hdr(Refer-To))) {
+        handle_refer($hdr(Refer-To));
+        if ($rc == -3) {
+            send_reply(503, "Service Unavailable");
+            exit;
+        }
+        if ($rc < 0) {
             send_reply(403, "Transfer Not Allowed");
             exit;
         }
@@ -288,6 +295,8 @@ Return codes:
   [handle_refer()](#handle_referrefer_to) gives -1.
 - **-2** — a missing argument or Call-ID, or the Call-ID is longer than 256
   bytes.
+- **-3** — not tracked: the table is full, as for
+  [handle_refer()](#handle_referrefer_to).
 
 ```opensips
 loadmodule "sipmsgops.so"
@@ -687,6 +696,9 @@ route {
 Earlier builds of this module (the April rewrite and the DocBook manual that
 came with it) differ as follows:
 
+- **A full table returns -3** from `handle_refer()` and
+  `handle_attended_refer()`; it returned -1, the code of a refused
+  target, so a script answered a temporary overload with a 403.
 - **State is shared by all workers.** Transfers were tracked per worker
   process, so a NOTIFY handled by another worker than its REFER found
   nothing. [max_pending](#max_pending-integer) is now the size of the one

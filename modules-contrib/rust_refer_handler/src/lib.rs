@@ -187,6 +187,8 @@ fn transfers() -> Option<&'static Transfers> {
 enum Refer {
     Tracked,
     Blocked,
+    /// No room, even after dropping expired transfers: try later.
+    Full,
     Error,
 }
 
@@ -215,7 +217,7 @@ fn refer(call_id: &str, refer_to: &str, replaces: Option<&str>) -> Refer {
         }
         Err(TrackError::Full) => {
             opensips_log!(ERR, MOD, "transfer {call_id:?} not tracked: {} transfers pending (raise max_pending)", t.len());
-            Refer::Blocked
+            Refer::Full
         }
         Err(TrackError::BadCallId) => {
             opensips_log!(ERR, MOD, "transfer not tracked: Call-ID empty or over {} bytes", state::CALLID_LEN);
@@ -370,6 +372,7 @@ script_fn!(w_handle_refer, |msg, p0, _p1| {
         Refer::Tracked => 1,
         Refer::Blocked => -1,
         Refer::Error => -2,
+        Refer::Full => -3,
     }
 });
 
@@ -395,6 +398,7 @@ script_fn!(w_handle_attended_refer, |msg, p0, p1| {
         }
         Refer::Blocked => -1,
         Refer::Error => -2,
+        Refer::Full => -3,
     }
 });
 
