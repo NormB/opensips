@@ -33,3 +33,6 @@ out
 log
 *.log
 *.html
+
+# Cargo build output of the Rust contrib modules
+/modules-contrib/target/
