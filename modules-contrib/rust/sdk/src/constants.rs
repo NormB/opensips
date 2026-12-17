@@ -84,10 +84,12 @@ pub mod dep_behaviour {
 /// `c_ushort` field on `stat_export_`. Controls whether a stat can be
 /// zeroed by `reset_stat`.
 pub mod stat_flags {
+    // taken from statistics.h through bindgen; the values are small
+    // bit flags, so the narrowing casts are lossless
     /// Stat value never drops to 0 on `reset_stat`.
-    pub const NO_RESET: u16 = 1;
+    pub const NO_RESET: u16 = crate::sys::STAT_NO_RESET as u16;
     /// Stat is backed by a getter function rather than a raw counter.
-    pub const IS_FUNC: u16 = 2;
+    pub const IS_FUNC: u16 = crate::sys::STAT_IS_FUNC as u16;
 }
 
 /// Common combined route-flag literals used across modules — for
@@ -104,6 +106,12 @@ pub mod route {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stat_flags_match_core() {
+        assert_eq!(u32::from(super::stat_flags::NO_RESET), crate::sys::STAT_NO_RESET);
+        assert_eq!(u32::from(super::stat_flags::IS_FUNC), crate::sys::STAT_IS_FUNC);
+    }
+
     use super::*;
 
     #[test]

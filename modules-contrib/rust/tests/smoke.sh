@@ -10,6 +10,7 @@
 # Prerequisites (from the top of the source tree):
 #     make all
 #     make modules="modules-contrib/rust modules-contrib/rust_acl ..." modules-contrib
+#     (cd modules-contrib && cargo build --release -p my-opensips-handler)
 #
 # Usage:
 #     modules-contrib/rust/tests/smoke.sh [module ...]
@@ -22,7 +23,7 @@ TOP=$(cd "$(dirname "$0")/../../.." && pwd)
 BIN="$TOP/opensips"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rust-smoke.XXXXXX")
 PORT=${SMOKE_PORT:-25060}
-ALL="rust rust_acl rust_concurrent_calls rust_credit_check rust_http_webhook rust_sst rust_refer_handler"
+ALL="rust rust_async rust_acl rust_concurrent_calls rust_credit_check rust_http_webhook rust_sst rust_refer_handler"
 
 PASS=0
 FAIL=0
@@ -66,11 +67,25 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 # statement(s) under test. The route replies 200 only after they ran.
 module_cfg() {
 	local m=$1
-	MODS=""; PARAMS=""; CALL=""
+	MODS=""; PARAMS=""; CALL=""; ROUTES=""; SO=$m; EXPECT='[-0-9]+' 
 	case $m in
 	rust)
 		PARAMS='modparam("rust", "max_rate", 100)'
 		CALL='check_rate(); $var(rc) = $rc;'
+		;;
+	rust_async)
+		# async(rust_exec()) through TM: the example user script opens a
+		# socket to the HTTP stub and the reactor resumes into route[done]
+		SO=rust
+		SCRIPT="$TOP/modules-contrib/target/release/libmy_opensips_handler.so"
+		[ -f "$SCRIPT" ] || return 2
+		PARAMS="modparam(\"rust\", \"script_name\", \"$SCRIPT\")"
+		CALL="async(rust_exec(\"http_query\", \"http://127.0.0.1:$HTTP_PORT/q\"), done); exit;"
+		EXPECT=200
+		ROUTES='route[done] {
+	sl_send_reply(200, "smoke rc=$avp(http_status)");
+	exit;
+}'
 		;;
 	rust_acl)
 		printf '203.0.113.66\n' > "$WORK/block.txt"
@@ -120,7 +135,7 @@ loadmodule "sl.so"
 loadmodule "tm.so"
 loadmodule "signaling.so"
 $MODS
-loadmodule "$TOP/modules-contrib/$m/$m.so"
+loadmodule "$TOP/modules-contrib/$SO/$SO.so"
 $PARAMS
 
 route {
@@ -128,18 +143,21 @@ route {
 	sl_send_reply(200, "smoke rc=\$var(rc)");
 	exit;
 }
+$ROUTES
 EOF
 }
 
 run_module() {
 	local m=$1 cfg="$WORK/$1.cfg" log="$WORK/$1.log"
 
-	if [ ! -f "$TOP/modules-contrib/$m/$m.so" ]; then
-		fail "$m: $m.so not built"
-		return
-	fi
-	if ! module_cfg "$m"; then
-		fail "$m: unknown module"
+	module_cfg "$m"
+	case $? in
+	0) ;;
+	2) fail "$m: example user script not built (cargo build --release -p my-opensips-handler)"; return ;;
+	*) fail "$m: unknown module"; return ;;
+	esac
+	if [ ! -f "$TOP/modules-contrib/$SO/$SO.so" ]; then
+		fail "$m: $SO.so not built"
 		return
 	fi
 	write_cfg "$m" "$cfg"
@@ -153,7 +171,7 @@ run_module() {
 	"$BIN" -F -f "$cfg" -m 64 -M 8 -w "$WORK" > "$log" 2>&1 &
 	OPENSIPS_PID=$!
 	local i=0
-	until grep -q 'INFO:core:main' "$log" 2>/dev/null || ! kill -0 "$OPENSIPS_PID" 2>/dev/null || [ $i -ge 50 ]; do
+	until grep -q 'udp_init_listener' "$log" 2>/dev/null || ! kill -0 "$OPENSIPS_PID" 2>/dev/null || [ $i -ge 50 ]; do
 		sleep 0.2; i=$((i+1))
 	done
 	sleep 0.5
@@ -165,14 +183,20 @@ run_module() {
 	wait "$OPENSIPS_PID" 2>/dev/null
 	OPENSIPS_PID=
 
-	if ! grep -q 'SIP/2.0 200 smoke rc=' <<<"$reply"; then
-		fail "$m: no 200 reply from the route"
+	if ! grep -qE "SIP/2.0 200 smoke rc=($EXPECT)\b" <<<"$reply"; then
+		fail "$m: no 200 reply with rc=$EXPECT from the route"
+		grep -m1 '^SIP/2.0' <<<"$reply" | sed 's/^/    got: /' 
 		sed 's/^/    /' "$log" | tail -20
 		return
 	fi
 	if grep -v set_core_dump "$log" | grep -E 'CRITICAL|segfault|SIGSEGV|core dumped|panicked|ERROR:(rust|core)' >/dev/null; then
 		fail "$m: errors in log"
 		grep -v set_core_dump "$log" | grep -E "CRITICAL|segfault|SIGSEGV|core dumped|panicked|ERROR" | sed 's/^/    /' | head -10
+		return
+	fi
+	if grep -qE '\[[0-9]+\] [A-Z]+:.*\[[0-9]+\] [A-Z]+:' "$log"; then
+		fail "$m: log records run together (missing newline)"
+		grep -E '\[[0-9]+\] [A-Z]+:.*\[[0-9]+\] [A-Z]+:' "$log" | head -2 | cut -c1-200 | sed 's/^/    /'
 		return
 	fi
 	pass "$m ($(grep -o "smoke rc=[-0-9]*" <<<"$reply" | head -1))"

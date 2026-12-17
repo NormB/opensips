@@ -24,17 +24,20 @@
 //! regular Rust heap allocation (Box) is fine.
 
 use crate::sys;
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 
-/// Async status constants matching OpenSIPS async.h.
-pub const ASYNC_NO_IO: i32 = -8;
-pub const ASYNC_SYNC: i32 = -7;
-pub const ASYNC_NO_FD: i32 = -6;
-pub const ASYNC_CONTINUE: i32 = -5;
-pub const ASYNC_CHANGE_FD: i32 = -4;
-pub const ASYNC_DONE_CLOSE_FD: i32 = -2;
-pub const ASYNC_DONE_NO_IO: i32 = -3;
-pub const ASYNC_DONE: i32 = -1;
+// Async status codes, taken from the async.h enum through bindgen.
+pub const ASYNC_NO_IO: i32 = sys::async_ret_code_ASYNC_NO_IO;
+pub const ASYNC_SYNC: i32 = sys::async_ret_code_ASYNC_SYNC;
+pub const ASYNC_NO_FD: i32 = sys::async_ret_code_ASYNC_NO_FD;
+pub const ASYNC_CONTINUE: i32 = sys::async_ret_code_ASYNC_CONTINUE;
+pub const ASYNC_CHANGE_FD: i32 = sys::async_ret_code_ASYNC_CHANGE_FD;
+pub const ASYNC_DONE_CLOSE_FD: i32 = sys::async_ret_code_ASYNC_DONE_CLOSE_FD;
+pub const ASYNC_DONE_NO_IO: i32 = sys::async_ret_code_ASYNC_DONE_NO_IO;
+pub const ASYNC_DONE: i32 = sys::async_ret_code_ASYNC_DONE;
+
+/// Name reported for a resume callback set with [`AsyncContext::set_resume`].
+pub const DEFAULT_RESUME_NAME: &CStr = c"rust_async_resume";
 
 /// Safe wrapper around `OpenSIPS` `async_ctx`.
 ///
@@ -71,13 +74,33 @@ impl AsyncContext {
     ///
     /// The callback should return one of:
     ///   - `ASYNC_DONE` (-1): async complete, continue to resume route
-    ///   - `ASYNC_DONE_CLOSE_FD` (-2): complete + close fd
-    ///   - `ASYNC_DONE_NO_IO` (-3): complete, no more I/O
+    ///   - `ASYNC_DONE_CLOSE_FD` (-3): complete + close fd
+    ///   - `ASYNC_DONE_NO_IO` (-2): complete, no more I/O
     ///   - `ASYNC_CONTINUE` (-5): not done yet, keep monitoring
     ///   - `ASYNC_CHANGE_FD` (-4): switch to a different fd
-    #[allow(clippy::missing_transmute_annotations)]
+    ///
+    /// The callback is reported as [`DEFAULT_RESUME_NAME`] by the core's
+    /// resume logging and profiling; use [`Self::set_resume_named`] to
+    /// give it its own name.
     pub fn set_resume(&self, f: unsafe extern "C" fn(i32, *mut sys::sip_msg, *mut c_void) -> i32) {
+        self.set_resume_named(f, DEFAULT_RESUME_NAME);
+    }
+
+    /// Set the resume callback together with the name the core reports
+    /// for it (the `ASYNC_SET_RESUME_F()` of a C module).
+    ///
+    /// The core reads `resume_f_name` on every resume, so it must always
+    /// be set together with `resume_f`.
+    #[allow(clippy::missing_transmute_annotations)]
+    pub fn set_resume_named(
+        &self,
+        f: unsafe extern "C" fn(i32, *mut sys::sip_msg, *mut c_void) -> i32,
+        name: &'static CStr,
+    ) {
         unsafe {
+            // the core only reads the name; the cast drops const for the
+            // C `char *` field
+            (*self.raw).resume_f_name = name.as_ptr().cast_mut();
             // resume_f expects `fn(...) -> async_ret_code` where async_ret_code
             // is a C enum that bindgen generates as `type async_ret_code = c_int`.
             // The transmute is safe because both are fn pointers with identical
@@ -126,5 +149,53 @@ impl AsyncContext {
     /// callback is invoked (if set), or the async operation is cancelled.
     pub fn set_timeout(&self, seconds: u32) {
         unsafe { (*self.raw).timeout_s = seconds; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn async_codes_match_core_enum() {
+        assert_eq!(ASYNC_NO_IO, sys::async_ret_code_ASYNC_NO_IO);
+        assert_eq!(ASYNC_SYNC, sys::async_ret_code_ASYNC_SYNC);
+        assert_eq!(ASYNC_NO_FD, sys::async_ret_code_ASYNC_NO_FD);
+        assert_eq!(ASYNC_CONTINUE, sys::async_ret_code_ASYNC_CONTINUE);
+        assert_eq!(ASYNC_CHANGE_FD, sys::async_ret_code_ASYNC_CHANGE_FD);
+        assert_eq!(ASYNC_DONE_CLOSE_FD, sys::async_ret_code_ASYNC_DONE_CLOSE_FD);
+        assert_eq!(ASYNC_DONE_NO_IO, sys::async_ret_code_ASYNC_DONE_NO_IO);
+        assert_eq!(ASYNC_DONE, sys::async_ret_code_ASYNC_DONE);
+    }
+
+    unsafe extern "C" fn dummy_resume(_fd: i32, _m: *mut sys::sip_msg, _p: *mut c_void) -> i32 {
+        ASYNC_DONE
+    }
+
+    fn zeroed_ctx() -> sys::async_ctx {
+        // TM hands modules a zeroed context
+        unsafe { std::mem::zeroed() }
+    }
+
+    #[test]
+    fn set_resume_names_the_resume_function() {
+        // the core reads resume_f_name on every resume (t_resume_async)
+        let mut raw = zeroed_ctx();
+        let ctx = unsafe { AsyncContext::from_raw(&mut raw) };
+        ctx.set_resume(dummy_resume);
+        assert!(!raw.resume_f.is_null());
+        assert!(!raw.resume_f_name.is_null());
+        let name = unsafe { CStr::from_ptr(raw.resume_f_name) };
+        assert_eq!(name.to_str().unwrap(), DEFAULT_RESUME_NAME.to_str().unwrap());
+    }
+
+    #[test]
+    fn set_resume_named_uses_the_given_name() {
+        let mut raw = zeroed_ctx();
+        let ctx = unsafe { AsyncContext::from_raw(&mut raw) };
+        ctx.set_resume_named(dummy_resume, c"resume_http_query");
+        let name = unsafe { CStr::from_ptr(raw.resume_f_name) };
+        assert_eq!(name.to_bytes(), b"resume_http_query");
     }
 }

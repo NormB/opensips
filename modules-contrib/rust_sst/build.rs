@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let src_dir = env::var("OPENSIPS_SRC_DIR")
-        .unwrap_or_else(|_| "/usr/local/src/opensips".to_string());
+    let src_dir = opensips_build::src_dir_from_env().to_string_lossy().into_owned();
     let src_path = Path::new(&src_dir);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 

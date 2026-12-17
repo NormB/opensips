@@ -14,8 +14,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     // Locate `OpenSIPS` source
-    let src_dir = env::var("OPENSIPS_SRC_DIR")
-        .unwrap_or_else(|_| "/usr/local/src/opensips".to_string());
+    let src_dir = opensips_build::src_dir_from_env().to_string_lossy().into_owned();
     let src_path = Path::new(&src_dir);
 
     assert!(
@@ -65,6 +64,9 @@ fn main() {
     let bindings = bindgen::Builder::default()
         .header(bindings_h.to_str().unwrap())
         .clang_arg(format!("-I{src_dir}"))
+        // rerun when any OpenSIPS header bindgen reads changes, so a
+        // source update never leaves stale bindings behind
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         // Allow the types we need
         .allowlist_type("module_exports")
         .allowlist_type("cmd_export_.*")
@@ -122,6 +124,9 @@ fn main() {
         .allowlist_type("acmd_export_.*")
         .allowlist_type("async_ctx")
         .allowlist_type("async_ret_code")
+        .allowlist_var("STAT_.*")
+        .allowlist_var("PV_VAL_.*")
+        .allowlist_var("PV_TYPE_INT")
         .allowlist_var("async_status")
         // Allow key functions
         .allowlist_function("pv_parse_format")

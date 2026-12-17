@@ -8,6 +8,7 @@ keywords = ["opensips", "sip", "voip", "ffi"]
 
 [build-dependencies]
 bindgen = "0.71"
+opensips-build = { path = "../build-utils" }
 cc = "1"
 
 [dependencies]

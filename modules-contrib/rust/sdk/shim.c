@@ -14,12 +14,14 @@
 #include "action.h"
 #include "route_struct.h"
 #include "sr_module.h"
+#include "transformations.h"
 
 /* ── Logging ──────────────────────────────────────────────────────── */
 
 void opensips_rs_log(int level, const char *module, const char *msg)
 {
-    LM_GEN1(level, "[%s] %s", module, msg);
+    /* OpenSIPS log formats carry their own newline */
+    LM_GEN1(level, "[%s] %s\n", module, msg);
 }
 
 /* ── Memory allocators ────────────────────────────────────────────── */
@@ -169,6 +171,25 @@ int opensips_rs_pv_is_writable(pv_spec_t *sp)
     if (!sp)
         return 0;
     return (sp->setf != NULL) ? 1 : 0;
+}
+
+/* Release what a pv_spec parsed into caller storage owns, without
+ * freeing the spec itself (pv_spec_free() would pkg_free it): parsed
+ * transformations, and the shm buffer a $shv read hands over
+ * (PV_PARAM_PVV_SHM). */
+void opensips_rs_pv_spec_release(pv_spec_t *sp)
+{
+    if (!sp)
+        return;
+    if (sp->trans) {
+        free_transformation((trans_t *)sp->trans);
+        sp->trans = NULL;
+    }
+    if ((sp->pvp.pvv_flags & PV_PARAM_PVV_SHM) && sp->pvp.pvv.s) {
+        shm_free(sp->pvp.pvv.s);
+        sp->pvp.pvv.s = NULL;
+        sp->pvp.pvv.len = 0;
+    }
 }
 
 /* ── Version strings for module registration ──────────────────────── */

@@ -11,14 +11,54 @@ use std::ptr;
 
 extern "C" {
     fn opensips_rs_pv_is_writable(sp: *mut sys::_pv_spec) -> c_int;
+    fn opensips_rs_pv_spec_release(sp: *mut sys::_pv_spec);
 }
 
-/// PV value flag: value is null/undefined.
-const PV_VAL_NULL: c_int = 1;
-/// PV value flag: value contains a string.
-const PV_VAL_STR: c_int = 4;
-/// PV value flag: value contains an integer.
-const PV_VAL_INT: c_int = 8;
+// PV value flags, taken from pvar.h through bindgen.
+/// Value is null/undefined.
+const PV_VAL_NULL: c_int = sys::PV_VAL_NULL as c_int;
+/// Value contains a string.
+const PV_VAL_STR: c_int = sys::PV_VAL_STR as c_int;
+/// Value contains an integer.
+const PV_VAL_INT: c_int = sys::PV_VAL_INT as c_int;
+/// The integer is the value's type (not just a by-product of a string).
+const PV_TYPE_INT: c_int = sys::PV_TYPE_INT as c_int;
+/// Value is a boolean (held in `ri`).
+const PV_VAL_BOOL: c_int = sys::PV_VAL_BOOL as c_int;
+/// Flags for setting an integer value: the core (e.g. the `$avp` setter)
+/// tells integers from strings by `PV_TYPE_INT`.
+const INT_FLAGS: c_int = PV_VAL_INT | PV_TYPE_INT;
+
+/// A `pv_spec` parsed into Rust-owned storage; releases what the parse
+/// and later reads attached to it when dropped.
+struct ParsedSpec(sys::_pv_spec);
+
+impl Drop for ParsedSpec {
+    fn drop(&mut self) {
+        unsafe { opensips_rs_pv_spec_release(&mut self.0) }
+    }
+}
+
+/// Decode a core `pv_value` into a [`PvValue`], following the core's own
+/// rules (`pvv_is_int()` / `pvv_is_str()` in pvar.h): booleans first,
+/// then integers whose type is integer, then strings.
+fn decode_pv_value(flags: c_int, ri: c_int, rs: Option<&[u8]>) -> PvValue {
+    if flags & PV_VAL_NULL != 0 {
+        return PvValue::Null;
+    }
+    if flags & PV_VAL_BOOL != 0 {
+        return PvValue::Bool(ri != 0);
+    }
+    let is_int = flags & (PV_VAL_INT | PV_TYPE_INT) != 0
+        && (flags & PV_TYPE_INT != 0 || flags & PV_VAL_STR == 0);
+    if is_int {
+        return PvValue::Int(ri);
+    }
+    if flags & PV_VAL_STR != 0 {
+        return PvValue::Str(String::from_utf8_lossy(rs.unwrap_or_default()).into_owned());
+    }
+    PvValue::Null
+}
 
 /// RAII guard that calls `pv_elem_free_all` on drop.
 ///
@@ -38,10 +78,12 @@ impl Drop for PvElemGuard {
 }
 
 /// The result of reading a PV value.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PvValue {
     Int(i32),
     Str(String),
+    /// A boolean value (`PV_VAL_BOOL`), e.g. a `true`/`false` `$var`.
+    Bool(bool),
     Null,
 }
 
@@ -104,17 +146,18 @@ impl SipMessage<'_> {
                 len: spec_bytes.len() as c_int,
             };
 
-            let mut pv_spec: sys::_pv_spec = std::mem::zeroed();
+            let mut spec = ParsedSpec(std::mem::zeroed());
             let result = sys::pv_parse_spec(
                 &osips_str as *const sys::__str,
-                &mut pv_spec,
+                &mut spec.0,
             );
+            let pv_spec = &mut spec.0;
             if result.is_null() {
                 return Err(PvError::ParseFailed.into());
             }
 
             // Check if writable
-            if opensips_rs_pv_is_writable(&mut pv_spec) == 0 {
+            if opensips_rs_pv_is_writable(pv_spec) == 0 {
                 return Err(PvError::NotWritable.into());
             }
 
@@ -127,7 +170,7 @@ impl SipMessage<'_> {
 
             let rc = sys::pv_set_value(
                 self.raw,
-                &mut pv_spec,
+                pv_spec,
                 0, // op = assign
                 &mut pv_val,
             );
@@ -153,26 +196,27 @@ impl SipMessage<'_> {
                 len: spec_bytes.len() as c_int,
             };
 
-            let mut pv_spec: sys::_pv_spec = std::mem::zeroed();
+            let mut spec = ParsedSpec(std::mem::zeroed());
             let result = sys::pv_parse_spec(
                 &osips_str as *const sys::__str,
-                &mut pv_spec,
+                &mut spec.0,
             );
+            let pv_spec = &mut spec.0;
             if result.is_null() {
                 return Err(PvError::ParseFailed.into());
             }
 
-            if opensips_rs_pv_is_writable(&mut pv_spec) == 0 {
+            if opensips_rs_pv_is_writable(pv_spec) == 0 {
                 return Err(PvError::NotWritable.into());
             }
 
             let mut pv_val: sys::_pv_value = std::mem::zeroed();
-            pv_val.flags = PV_VAL_INT;
+            pv_val.flags = INT_FLAGS;
             pv_val.ri = value;
 
             let rc = sys::pv_set_value(
                 self.raw,
-                &mut pv_spec,
+                pv_spec,
                 0, // op = assign
                 &mut pv_val,
             );
@@ -194,11 +238,12 @@ impl SipMessage<'_> {
                 len: spec_bytes.len() as c_int,
             };
 
-            let mut pv_spec: sys::_pv_spec = std::mem::zeroed();
+            let mut spec = ParsedSpec(std::mem::zeroed());
             let result = sys::pv_parse_spec(
                 &osips_str as *const sys::__str,
-                &mut pv_spec,
+                &mut spec.0,
             );
+            let pv_spec = &mut spec.0;
             if result.is_null() {
                 return None;
             }
@@ -206,37 +251,98 @@ impl SipMessage<'_> {
             let mut pv_val: sys::_pv_value = std::mem::zeroed();
             let rc = sys::pv_get_spec_value(
                 self.raw,
-                &mut pv_spec as *mut sys::_pv_spec,
+                pv_spec as *mut sys::_pv_spec,
                 &mut pv_val,
             );
             if rc < 0 {
                 return None;
             }
 
-            // Check flags
-            let flags = pv_val.flags;
-            if flags & PV_VAL_NULL != 0 {
-                return Some(PvValue::Null);
-            }
-
-            if flags & PV_VAL_INT != 0 {
-                return Some(PvValue::Int(pv_val.ri));
-            }
-
-            if flags & PV_VAL_STR != 0 {
-                if !pv_val.rs.s.is_null() && pv_val.rs.len > 0 {
-                    let slice = std::slice::from_raw_parts(
-                        pv_val.rs.s as *const u8,
-                        pv_val.rs.len as usize,
-                    );
-                    if let Ok(s) = std::str::from_utf8(slice) {
-                        return Some(PvValue::Str(s.to_string()));
-                    }
-                }
-                return Some(PvValue::Str(String::new()));
-            }
-
-            Some(PvValue::Null)
+            let rs = (!pv_val.rs.s.is_null() && pv_val.rs.len > 0).then(|| {
+                std::slice::from_raw_parts(pv_val.rs.s as *const u8, pv_val.rs.len as usize)
+            });
+            // decode (copying out) before `spec` drops: a $shv string
+            // lives in the shm buffer the drop frees
+            Some(decode_pv_value(pv_val.flags, pv_val.ri, rs))
         }
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    const NULL: c_int = PV_VAL_NULL;
+    const STR: c_int = PV_VAL_STR;
+    const INT: c_int = PV_VAL_INT;
+    const TINT: c_int = PV_TYPE_INT;
+    const BOOL: c_int = PV_VAL_BOOL;
+
+    #[test]
+    fn flag_values_match_core() {
+        assert_eq!(PV_VAL_NULL as u32, sys::PV_VAL_NULL);
+        assert_eq!(PV_VAL_STR as u32, sys::PV_VAL_STR);
+        assert_eq!(PV_VAL_INT as u32, sys::PV_VAL_INT);
+        assert_eq!(PV_TYPE_INT as u32, sys::PV_TYPE_INT);
+        assert_eq!(PV_VAL_BOOL as u32, sys::PV_VAL_BOOL);
+        assert_eq!(INT_FLAGS, (sys::PV_VAL_INT | sys::PV_TYPE_INT) as c_int);
+    }
+
+    #[test]
+    fn null_wins() {
+        assert_eq!(decode_pv_value(NULL | STR, 5, Some(b"x")), PvValue::Null);
+    }
+
+    #[test]
+    fn pure_int() {
+        assert_eq!(decode_pv_value(INT | TINT, -42, None), PvValue::Int(-42));
+        assert_eq!(decode_pv_value(INT, 7, None), PvValue::Int(7));
+    }
+
+    #[test]
+    fn int_typed_value_with_string_form_is_int() {
+        // e.g. $rs or an integer $var: STR|INT|TYPE_INT
+        assert_eq!(decode_pv_value(STR | INT | TINT, 200, Some(b"200")), PvValue::Int(200));
+    }
+
+    #[test]
+    fn string_with_incidental_int_is_str() {
+        // VAL_INT without TYPE_INT next to a string means "string first"
+        assert_eq!(decode_pv_value(STR | INT, 5, Some(b"5060")), PvValue::Str("5060".into()));
+    }
+
+    #[test]
+    fn bool_from_var_shv_avp_and_dlg_val_agree() {
+        // $var/$shv/{s.bool}: BOOL|STR|INT; $avp: BOOL plus its type
+        // bits; $dlg_val: BOOL|STR|INT|TYPE_INT -- all must read as Bool
+        assert_eq!(decode_pv_value(BOOL | STR | INT, 1, Some(b"true")), PvValue::Bool(true));
+        assert_eq!(decode_pv_value(BOOL, 0, Some(b"false")), PvValue::Bool(false));
+        assert_eq!(decode_pv_value(BOOL | STR | INT | TINT, 1, Some(b"true")), PvValue::Bool(true));
+        assert_eq!(decode_pv_value(BOOL | INT | TINT, 0, None), PvValue::Bool(false));
+    }
+
+    #[test]
+    fn empty_and_missing_strings() {
+        assert_eq!(decode_pv_value(STR, 0, Some(b"")), PvValue::Str(String::new()));
+        assert_eq!(decode_pv_value(STR, 0, None), PvValue::Str(String::new()));
+    }
+
+    #[test]
+    fn adversarial_strings_survive() {
+        // embedded NUL, backslashes and quotes are data, not terminators
+        assert_eq!(
+            decode_pv_value(STR, 0, Some(b"a\0b\\c\"d")),
+            PvValue::Str("a\0b\\c\"d".into())
+        );
+        // invalid UTF-8 is kept (lossily) instead of turning into ""
+        assert_eq!(
+            decode_pv_value(STR, 0, Some(b"ok\xff")),
+            PvValue::Str("ok\u{FFFD}".into())
+        );
+    }
+
+    #[test]
+    fn no_flags_is_null() {
+        assert_eq!(decode_pv_value(0, 0, None), PvValue::Null);
     }
 }

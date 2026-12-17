@@ -1181,6 +1181,7 @@ opensips_handler!(pv_manipulation, |msg, _param| {
     let input_type = match msg.pv_get("$var(pv_input)") {
         Some(PvValue::Str(_)) => "string",
         Some(PvValue::Int(_)) => "integer",
+        Some(PvValue::Bool(_))  => "boolean",
         Some(PvValue::Null)   => "null",
         None                  => "unset",
     };
@@ -2032,8 +2033,14 @@ opensips_handler!(json_parse, |msg, _param| {
 //     - Return ASYNC_DONE (-1) to signal completion
 //     - The core runs the resume_route with the updated PVs
 //
+// RESULTS ARE AVPs:
+//   OpenSIPS carries only $avp variables and message changes into the
+//   resume route; $var values are gone by then. So, unlike the sync
+//   http_query which sets $var() PVs, this handler sets $avp(http_status),
+//   $avp(http_body), $avp(http_error), $avp(http_time_ms), $avp(http_json).
+//
 // RICH RESPONSE DATA:
-//   Unlike the sync http_query which sets simple $var() PVs, this handler
+//   This handler
 //   demonstrates two patterns for returning structured data:
 //
 //   1. AVP list: Each HTTP response header is stored as a stacked AVP,
@@ -2043,7 +2050,7 @@ opensips_handler!(json_parse, |msg, _param| {
 //      The config can iterate with while($avp(http_hdr)).
 //
 //   2. JSON object: The full response metadata is packed into a JSON string
-//      in $var(http_json), which the config can parse with json module or
+//      in $avp(http_json), which the config can parse with json module or
 //      pass directly to other systems:
 //        {"status":200,"url":"...","body":"...","headers":{"Content-Type":"..."}}
 //
@@ -2071,8 +2078,8 @@ opensips_handler!(json_parse, |msg, _param| {
 // USAGE:
 //   async(rust_exec("http_query", "http://127.0.0.1:8080/api"), http_resume);
 //   route[http_resume] {
-//       xlog("status=$var(http_status) body=$var(http_body)\n");
-//       xlog("json=$var(http_json)\n");
+//       xlog("status=$avp(http_status) body=$avp(http_body)\n");
+//       xlog("json=$avp(http_json)\n");
 //       # Iterate response headers:
 //       while ($avp(http_hdr)) {
 //           xlog("  header: $avp(http_hdr)\n");
@@ -2154,11 +2161,11 @@ unsafe extern "C" fn resume_http_query(
     let elapsed_ms = state.start.elapsed().as_millis() as i32;
 
     if read_result.is_err() || response.is_empty() {
-        let _ = msg.set_pv_int("$var(http_status)", 0);
-        let _ = msg.set_pv("$var(http_body)", "");
-        let _ = msg.set_pv("$var(http_error)", "failed to read response");
-        let _ = msg.set_pv_int("$var(http_time_ms)", elapsed_ms);
-        let _ = msg.set_pv("$var(http_json)", "{}");
+        let _ = msg.set_pv_int("$avp(http_status)", 0);
+        let _ = msg.set_pv("$avp(http_body)", "");
+        let _ = msg.set_pv("$avp(http_error)", "failed to read response");
+        let _ = msg.set_pv_int("$avp(http_time_ms)", elapsed_ms);
+        let _ = msg.set_pv("$avp(http_json)", "{}");
         return async_ctx::ASYNC_DONE;
     }
 
@@ -2177,11 +2184,11 @@ unsafe extern "C" fn resume_http_query(
     };
 
     // ── Write basic PVs ──
-    let _ = msg.set_pv_int("$var(http_status)", status_code as i32);
+    let _ = msg.set_pv_int("$avp(http_status)", status_code as i32);
     let truncated_body = if body.len() > 3800 { &body[..3800] } else { &body };
-    let _ = msg.set_pv("$var(http_body)", truncated_body);
-    let _ = msg.set_pv("$var(http_error)", "");
-    let _ = msg.set_pv_int("$var(http_time_ms)", elapsed_ms);
+    let _ = msg.set_pv("$avp(http_body)", truncated_body);
+    let _ = msg.set_pv("$avp(http_error)", "");
+    let _ = msg.set_pv_int("$avp(http_time_ms)", elapsed_ms);
 
     // ── Write response headers as stacked AVPs ──
     // Each header line becomes an $avp(http_hdr) value. The config can
@@ -2241,7 +2248,7 @@ unsafe extern "C" fn resume_http_query(
     } else {
         &json_response
     };
-    let _ = msg.set_pv("$var(http_json)", json_truncated);
+    let _ = msg.set_pv("$avp(http_json)", json_truncated);
 
     opensips_log!(INFO, "rust-script",
         "async_http_query: resume {} -> {} ({}ms, {} bytes, {} headers)",
@@ -2344,12 +2351,12 @@ opensips_async_handler!(async_http_query, |msg, ctx, param| {
             _ => {
                 // No URL provided — complete synchronously with empty results.
                 // The resume route still runs (ASYNC_SYNC), giving the config
-                // a chance to check $var(http_status) == 0 and handle it.
-                let _ = msg.set_pv_int("$var(http_status)", 0);
-                let _ = msg.set_pv("$var(http_body)", "");
+                // a chance to check $avp(http_status) == 0 and handle it.
+                let _ = msg.set_pv_int("$avp(http_status)", 0);
+                let _ = msg.set_pv("$avp(http_body)", "");
                 let _ = msg.set_pv("$var(http_error)", "no URL: set param or $var(http_url)");
-                let _ = msg.set_pv_int("$var(http_time_ms)", 0);
-                let _ = msg.set_pv("$var(http_json)", "{}");
+                let _ = msg.set_pv_int("$avp(http_time_ms)", 0);
+                let _ = msg.set_pv("$avp(http_json)", "{}");
                 opensips_log!(DBG, "rust-script",
                     "async_http_query: no URL, sync completion");
                 ctx.done_sync();
@@ -2371,18 +2378,18 @@ opensips_async_handler!(async_http_query, |msg, ctx, param| {
             match async_http_connect_hostname(&url) {
                 Ok((s, _host, _path)) => s,
                 Err(e) => {
-                    let _ = msg.set_pv_int("$var(http_status)", 0);
-                    let _ = msg.set_pv("$var(http_error)", &e);
-                    let _ = msg.set_pv("$var(http_json)", "{}");
+                    let _ = msg.set_pv_int("$avp(http_status)", 0);
+                    let _ = msg.set_pv("$avp(http_error)", &e);
+                    let _ = msg.set_pv("$avp(http_json)", "{}");
                     ctx.done_sync();
                     return -1;
                 }
             }
         }
         Err(e) => {
-            let _ = msg.set_pv_int("$var(http_status)", 0);
-            let _ = msg.set_pv("$var(http_error)", &e);
-            let _ = msg.set_pv("$var(http_json)", "{}");
+            let _ = msg.set_pv_int("$avp(http_status)", 0);
+            let _ = msg.set_pv("$avp(http_error)", &e);
+            let _ = msg.set_pv("$avp(http_json)", "{}");
             ctx.done_sync();
             return -1;
         }
@@ -2404,7 +2411,7 @@ opensips_async_handler!(async_http_query, |msg, ctx, param| {
 
     // ── Tell OpenSIPS to monitor this fd ──
     ctx.set_fd(fd);
-    ctx.set_resume(resume_http_query);
+    ctx.set_resume_named(resume_http_query, c"resume_http_query");
     ctx.set_resume_param(state_ptr);
     ctx.set_timeout(5);
 
