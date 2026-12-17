@@ -1,12 +1,35 @@
-//! rust_refer_handler — REFER/NOTIFY state machine tracker for OpenSIPS.
+//! rust_refer_handler — REFER/NOTIFY transfer tracking (RFC 3515) for
+//! OpenSIPS.
 //!
-//! Rewritten to avoid Rust trait objects / dynamic dispatch which trigger a
-//! rustc 1.94 aarch64 cdylib codegen bug: R_AARCH64_RELATIVE relocations for
-//! trait vtable entries point directly to function code instead of vtable data,
-//! causing the vtable dispatch to read instruction bytes as function pointers.
+//! Every transfer is tracked by the Call-ID of its REFER, from pending
+//! through the NOTIFYs reporting it (trying, then success or failed), in
+//! shared memory (`state.rs`): any worker can handle any message of a
+//! transfer, and the MI process sees them all. A transfer with no final
+//! NOTIFY within `transfer_timeout_secs` fails; transfers are forgotten
+//! after `expire_secs`.
 //!
-//! This version uses a fixed-capacity hash table backed by libc calloc with
-//! FNV-1a hashing and linear probing. Zero std collections in any code path.
+//! The script calls `handle_refer()`/`handle_notify()`, or, with
+//! `auto_process` and the dialog module, in-dialog REFERs and NOTIFYs are
+//! tracked with no script call.
+//!
+//! # OpenSIPS config
+//!
+//! ```text
+//! loadmodule "rust_refer_handler.so"
+//! modparam("rust_refer_handler", "allowed_targets", "sip:*@example.com")
+//!
+//! route {
+//!     if (is_method("REFER")) {
+//!         if (!handle_refer($hdr(Refer-To))) {
+//!             send_reply(403, "Transfer Not Allowed");
+//!             exit;
+//!         }
+//!     } else if (is_method("NOTIFY") && $hdr(Event) =~ "^refer") {
+//!         handle_notify($ci, $rb);
+//!     }
+//!     t_relay();
+//! }
+//! ```
 
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -14,632 +37,482 @@
 #![allow(clippy::cast_possible_wrap)]
 #![allow(clippy::cast_sign_loss)]
 
+mod state;
+
+use state::{Change, Status, Sweep, TrackError, Transfers};
+
 use opensips_rs::command::CommandFunctionParam;
-use opensips_rs::param::Integer;
-use opensips_rs::sys;
-use opensips_rs::{cstr_lit, opensips_log};
+use opensips_rs::dlg;
+use opensips_rs::param::{Integer, ModString};
+use opensips_rs::{cstr_lit, opensips_log, sys, SipMessage};
+use rust_common::event;
+use rust_common::mi_resp::{mi_error, mi_ok, MiObject};
 use rust_common::stat::{StatVar, StatVarOpaque};
 
-use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::OnceLock;
 
-extern "C" {
-    fn calloc(nmemb: usize, size: usize) -> *mut c_void;
-    fn free(ptr: *mut c_void);
-    fn time(tloc: *mut i64) -> i64;
-    // OpenSIPS shared memory allocator. See rust_concurrent_calls for
-    // why this matters: per-worker thread_local state is invisible to
-    // the MI process, so `refer_show` reads a shared shm-backed table.
-    fn opensips_rs_shm_malloc(size: std::ffi::c_ulong) -> *mut c_void;
-}
+const MOD: &str = "rust_refer_handler";
 
-// SyncArray: wrapper to satisfy Rust's Sync trait requirement for
-// static arrays of C structs containing raw pointers.
 #[repr(transparent)]
 struct SyncArray<T, const N: usize>([T; N]);
 unsafe impl<T, const N: usize> Sync for SyncArray<T, N> {}
 
-// ── Native statistics ────────────────────────────────────────────
-static STAT_HANDLED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
-static STAT_SUCCEEDED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
-static STAT_FAILED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
-static STAT_EXPIRED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
-static STAT_PENDING: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
+// ── Parameters ───────────────────────────────────────────────────
 
-/// STAT_NO_RESET flag value (from OpenSIPS statistics.h).
-use opensips_rs::stat_flags::NO_RESET as STAT_NO_RESET;
-
-// ── Module parameters ────────────────────────────────────────────
-
-/// Max tracked REFER transactions per worker (default 1000).
 static MAX_PENDING: Integer = Integer::with_default(1000);
-
-/// Auto-expire stale REFER state after this many seconds (default 300).
 static EXPIRE_SECS: Integer = Integer::with_default(300);
-
-/// Auto-process REFER/NOTIFY via dialog callbacks (default 0 = disabled).
-/// Stubbed out in this vtable-safe rewrite.
 static AUTO_PROCESS: Integer = Integer::with_default(0);
-
-/// Publish transfer events via EVI/NATS (default 0 = disabled).
-/// Stubbed out in this vtable-safe rewrite.
+static ALLOWED_TARGETS: ModString = ModString::new();
 static PUBLISH_EVENTS: Integer = Integer::with_default(0);
-
-/// Timeout in seconds for pending transfers (default 30).
 static TRANSFER_TIMEOUT_SECS: Integer = Integer::with_default(30);
-
-/// Reconnect original parties on transfer failure (default 0 = disabled).
-/// Stubbed out in this vtable-safe rewrite.
 static RECONNECT_ON_FAILURE: Integer = Integer::with_default(0);
 
-// ── Fixed-capacity hash map (libc-backed, no trait objects) ──────
+// ── Statistics ───────────────────────────────────────────────────
 
-const MAP_CAPACITY: usize = 1024;
-const MAX_KEY_LEN: usize = 64;
-const MAX_URI_LEN: usize = 128;
-
-/// Status as a simple u8 — no enum with derived traits.
-const STATUS_PENDING: u8 = 1;
-const STATUS_TRYING: u8 = 2;
-const STATUS_SUCCESS: u8 = 3;
-const STATUS_FAILED: u8 = 4;
-
-fn status_str(s: u8) -> &'static str {
-    match s {
-        STATUS_PENDING => "pending",
-        STATUS_TRYING => "trying",
-        STATUS_SUCCESS => "success",
-        STATUS_FAILED => "failed",
-        _ => "unknown",
-    }
-}
-
-// Shm slot state machine: EMPTY → WRITING → READY → TOMBSTONE.
-// Workers insert by claiming EMPTY/TOMBSTONE → WRITING via
-// compare_exchange, write the payload, then publish READY. Tombstones
-// mark logical deletes; probes skip them but inserters can reclaim.
-const SLOT_EMPTY: u8 = 0;
-const SLOT_WRITING: u8 = 1;
-const SLOT_READY: u8 = 2;
-const SLOT_TOMBSTONE: u8 = 3;
-
-#[repr(C)]
-struct ReferSlot {
-    state: AtomicU8,
-    status: AtomicU8,
-    key_len: AtomicU8,
-    uri_len: AtomicU8,
-    _pad: [u8; 4],
-    notify_count: AtomicU32,
-    created: AtomicI64,
-    // Interior-mutable byte storage. Writes are gated by the slot
-    // state machine; readers obtain bytes via `.get()` after observing
-    // the Release store on `state`.
-    key: UnsafeCell<[u8; MAX_KEY_LEN]>,   // call-id
-    uri: UnsafeCell<[u8; MAX_URI_LEN]>,   // refer-to URI
-}
-
-// Safety: interior-mutable fields are synchronised by the Acquire/
-// Release ordering on `state` (and on `key_len`/`uri_len`).
-unsafe impl Sync for ReferSlot {}
-
-#[repr(C)]
-struct ReferMap {
-    slots: [ReferSlot; MAP_CAPACITY],
-}
-
-unsafe impl Send for ReferMap {}
-unsafe impl Sync for ReferMap {}
-
-static REFER_MAP: AtomicPtr<ReferMap> = AtomicPtr::new(ptr::null_mut());
-/// Approximate count of READY slots, atomically maintained by insert/sweep.
-static REFER_LEN: AtomicUsize = AtomicUsize::new(0);
-
-fn refer_map() -> Option<&'static ReferMap> {
-    let p = REFER_MAP.load(Ordering::Acquire);
-    if p.is_null() { None } else { Some(unsafe { &*p }) }
-}
-
-#[inline(always)]
-fn fnv1a(key: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in key {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-#[inline]
-unsafe fn slot_key_bytes(slot: &ReferSlot) -> &[u8] {
-    let kl = slot.key_len.load(Ordering::Acquire) as usize;
-    let p = slot.key.get() as *const u8;
-    core::slice::from_raw_parts(p, kl.min(MAX_KEY_LEN))
-}
-
-#[inline]
-unsafe fn slot_uri_bytes(slot: &ReferSlot) -> &[u8] {
-    let ul = slot.uri_len.load(Ordering::Acquire) as usize;
-    let p = slot.uri.get() as *const u8;
-    core::slice::from_raw_parts(p, ul.min(MAX_URI_LEN))
-}
-
-fn refer_find(key: &[u8]) -> Option<&'static ReferSlot> {
-    let map = refer_map()?;
-    if key.is_empty() || key.len() > MAX_KEY_LEN { return None; }
-    let cap = MAP_CAPACITY;
-    let mut idx = (fnv1a(key) as usize) % cap;
-    for _ in 0..cap {
-        let slot = &map.slots[idx];
-        let st = slot.state.load(Ordering::Acquire);
-        if st == SLOT_EMPTY { return None; }
-        if st == SLOT_READY && unsafe { slot_key_bytes(slot) } == key {
-            return Some(slot);
+macro_rules! stats {
+    ($($name:ident $(: $flags:expr)?),* $(,)?) => {
+        #[allow(non_upper_case_globals)]
+        mod stat_ptr {
+            use super::*;
+            $(pub static $name: AtomicPtr<StatVarOpaque> = AtomicPtr::new(ptr::null_mut());)*
         }
-        // SLOT_TOMBSTONE + SLOT_WRITING: keep probing.
-        idx = (idx + 1) % cap;
-    }
-    None
-}
-
-fn refer_insert(key: &[u8], uri: &[u8]) -> bool {
-    let Some(map) = refer_map() else { return false; };
-    if key.is_empty() || key.len() > MAX_KEY_LEN { return false; }
-    let uri_len = uri.len().min(MAX_URI_LEN);
-    let cap = MAP_CAPACITY;
-    let mut idx = (fnv1a(key) as usize) % cap;
-    let mut first_reusable: Option<usize> = None;
-
-    // Write the full payload into a slot we own (state == WRITING).
-    let write_slot = |slot: &ReferSlot| unsafe {
-        let kp = slot.key.get() as *mut u8;
-        ptr::copy_nonoverlapping(key.as_ptr(), kp, key.len());
-        slot.key_len.store(key.len() as u8, Ordering::Release);
-
-        let up = slot.uri.get() as *mut u8;
-        ptr::copy_nonoverlapping(uri.as_ptr(), up, uri_len);
-        slot.uri_len.store(uri_len as u8, Ordering::Release);
-
-        slot.status.store(STATUS_PENDING, Ordering::Relaxed);
-        slot.notify_count.store(0, Ordering::Relaxed);
-        slot.created.store(time(ptr::null_mut()), Ordering::Relaxed);
+        const STAT_NAMES: &[(&str, &AtomicPtr<StatVarOpaque>)] = &[$((stringify!($name), &stat_ptr::$name)),*];
+        static MOD_STATS: SyncArray<sys::stat_export_, { STAT_NAMES.len() + 1 }> = SyncArray([
+            $(sys::stat_export_ {
+                name: concat!(stringify!($name), "\0").as_ptr() as *mut _,
+                flags: 0 $(| $flags)?,
+                stat_pointer: &stat_ptr::$name as *const _ as *mut _,
+            },)*
+            sys::stat_export_ { name: ptr::null_mut(), flags: 0, stat_pointer: ptr::null_mut() },
+        ]);
     };
+}
 
-    for _ in 0..cap {
-        let slot = &map.slots[idx];
-        let st = slot.state.load(Ordering::Acquire);
-        if st == SLOT_READY && unsafe { slot_key_bytes(slot) } == key {
-            // Overwrite existing entry: briefly re-enter WRITING.
-            slot.state.store(SLOT_WRITING, Ordering::Release);
-            write_slot(slot);
-            slot.state.store(SLOT_READY, Ordering::Release);
-            return true;
-        }
-        if st == SLOT_EMPTY {
-            let target = first_reusable.unwrap_or(idx);
-            let target_slot = &map.slots[target];
-            let claim = if target == idx {
-                target_slot.state.compare_exchange(
-                    SLOT_EMPTY, SLOT_WRITING, Ordering::AcqRel, Ordering::Acquire,
-                ).is_ok()
-            } else {
-                target_slot.state.compare_exchange(
-                    SLOT_TOMBSTONE, SLOT_WRITING, Ordering::AcqRel, Ordering::Acquire,
-                ).is_ok()
-            };
-            if !claim {
-                std::hint::spin_loop();
-                continue;
+stats!(
+    handled,
+    succeeded,
+    failed,
+    timed_out,
+    expired,
+    blocked,
+    unknown_notify,
+    events_published,
+    pending: opensips_rs::stat_flags::NO_RESET,
+);
+
+fn stat(s: &AtomicPtr<StatVarOpaque>) -> Option<StatVar> {
+    StatVar::from_raw(s.load(Ordering::Relaxed))
+}
+
+fn add(s: &AtomicPtr<StatVarOpaque>, n: i64) {
+    if let (Some(v), true) = (stat(s), n != 0) {
+        v.update(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+    }
+}
+
+fn stat_values() -> Vec<(&'static str, u64)> {
+    STAT_NAMES.iter().map(|(n, p)| (*n, stat(p).map_or(0, |v| v.get()))).collect()
+}
+
+// ── Shared state ─────────────────────────────────────────────────
+
+static TRANSFERS: OnceLock<Transfers> = OnceLock::new();
+static PATTERNS: OnceLock<Vec<String>> = OnceLock::new();
+
+extern "C" {
+    fn opensips_rs_shm_malloc(size: std::ffi::c_ulong) -> *mut c_void;
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn patterns() -> &'static [String] {
+    PATTERNS.get().map_or(&[], Vec::as_slice)
+}
+
+fn publish(c: &Change) {
+    if !event::is_enabled() {
+        return;
+    }
+    let payload = event::format_payload(&[
+        ("call_id", &event::json_str(&String::from_utf8_lossy(&c.call_id))),
+        ("refer_to", &event::json_str(&String::from_utf8_lossy(&c.refer_to))),
+        ("status", &event::json_str(c.to.as_str())),
+    ]);
+    opensips_log!(NOTICE, MOD, "EVENT E_REFER_STATUS {payload}");
+    add(&stat_ptr::events_published, 1);
+}
+
+/// Count (and publish) a status change.
+fn changed(c: &Change) {
+    if c.from == c.to {
+        return;
+    }
+    match c.to {
+        Status::Success => add(&stat_ptr::succeeded, 1),
+        Status::Failed => add(&stat_ptr::failed, 1),
+        _ => {}
+    }
+    if c.to.is_final() {
+        add(&stat_ptr::pending, -1);
+    }
+    publish(c);
+}
+
+fn account(s: &Sweep) {
+    for c in &s.timed_out {
+        add(&stat_ptr::timed_out, 1);
+        opensips_log!(INFO, MOD, "transfer {:?} timed out", String::from_utf8_lossy(&c.call_id));
+        changed(c);
+    }
+    add(&stat_ptr::expired, s.removed as i64);
+    add(&stat_ptr::pending, -(s.removed_unfinished as i64));
+}
+
+/// The transfers, swept when a second has passed since the last sweep.
+fn transfers() -> Option<&'static Transfers> {
+    let t = TRANSFERS.get()?;
+    if let Some(s) = t.maybe_sweep(now()) {
+        account(&s);
+    }
+    Some(t)
+}
+
+enum Refer {
+    Tracked,
+    Blocked,
+    Error,
+}
+
+/// Track a REFER; `replaces` for an attended transfer.
+fn refer(call_id: &str, refer_to: &str, replaces: Option<&str>) -> Refer {
+    let Some(t) = transfers() else { return Refer::Error };
+    if !state::target_allowed(refer_to, patterns()) {
+        add(&stat_ptr::blocked, 1);
+        opensips_log!(INFO, MOD, "transfer {call_id:?} to {refer_to:?} refused: not in allowed_targets");
+        return Refer::Blocked;
+    }
+    let (id, to, rep) = (call_id.as_bytes(), refer_to.as_bytes(), replaces.map(str::as_bytes));
+    let mut r = t.refer(id, to, rep, now());
+    if r == Err(TrackError::Full) {
+        account(&t.sweep(now()));
+        r = t.refer(id, to, rep, now());
+    }
+    match r {
+        Ok(old) => {
+            add(&stat_ptr::handled, 1);
+            if !old.is_some_and(|s| !s.is_final()) {
+                add(&stat_ptr::pending, 1);
             }
-            write_slot(target_slot);
-            target_slot.state.store(SLOT_READY, Ordering::Release);
-            REFER_LEN.fetch_add(1, Ordering::Relaxed);
-            return true;
+            publish(&Change { call_id: id.to_vec(), refer_to: to.to_vec(), from: Status::Pending, to: Status::Pending });
+            Refer::Tracked
         }
-        if st == SLOT_TOMBSTONE && first_reusable.is_none() {
-            first_reusable = Some(idx);
+        Err(TrackError::Full) => {
+            opensips_log!(ERR, MOD, "transfer {call_id:?} not tracked: {} transfers pending (raise max_pending)", t.len());
+            Refer::Blocked
         }
-        idx = (idx + 1) % cap;
-    }
-    // Capacity exhausted; fall back to the first tombstone we saw.
-    if let Some(target) = first_reusable {
-        let slot = &map.slots[target];
-        if slot.state.compare_exchange(
-            SLOT_TOMBSTONE, SLOT_WRITING, Ordering::AcqRel, Ordering::Acquire,
-        ).is_ok() {
-            write_slot(slot);
-            slot.state.store(SLOT_READY, Ordering::Release);
-            REFER_LEN.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-    }
-    false
-}
-
-/// Sweep entries older than expire_secs; mark them TOMBSTONE.
-fn refer_sweep_expired(expire_secs: i64) -> usize {
-    let Some(map) = refer_map() else { return 0; };
-    let now = unsafe { time(ptr::null_mut()) };
-    let mut removed = 0usize;
-    for slot in map.slots.iter() {
-        if slot.state.load(Ordering::Acquire) == SLOT_READY {
-            let created = slot.created.load(Ordering::Relaxed);
-            if (now - created) >= expire_secs
-                && slot.state.compare_exchange(
-                    SLOT_READY, SLOT_TOMBSTONE, Ordering::AcqRel, Ordering::Acquire,
-                ).is_ok()
-            {
-                removed += 1;
-            }
-        }
-    }
-    if removed > 0 {
-        REFER_LEN.fetch_sub(removed, Ordering::Relaxed);
-    }
-    removed
-}
-
-fn refer_clear() {
-    let Some(map) = refer_map() else { return; };
-    for slot in map.slots.iter() {
-        slot.state.store(SLOT_EMPTY, Ordering::Release);
-    }
-    REFER_LEN.store(0, Ordering::Relaxed);
-}
-
-fn refer_len() -> usize {
-    REFER_LEN.load(Ordering::Relaxed)
-}
-
-fn refer_for_each<F: FnMut(&ReferSlot)>(mut f: F) {
-    let Some(map) = refer_map() else { return; };
-    for slot in map.slots.iter() {
-        if slot.state.load(Ordering::Acquire) == SLOT_READY {
-            f(slot);
+        Err(TrackError::BadCallId) => {
+            opensips_log!(ERR, MOD, "transfer not tracked: Call-ID empty or over {} bytes", state::CALLID_LEN);
+            Refer::Error
         }
     }
 }
 
-/// Allocate the shm-backed ReferMap. Called from mod_init (pre-fork).
-fn shm_refer_init() -> bool {
-    if !REFER_MAP.load(Ordering::Acquire).is_null() {
-        return true;
-    }
-    let sz = core::mem::size_of::<ReferMap>() as std::ffi::c_ulong;
-    let raw = unsafe { opensips_rs_shm_malloc(sz) } as *mut ReferMap;
-    if raw.is_null() {
-        opensips_log!(ERR, "rust_refer_handler",
-            "shm_malloc failed for ReferMap");
-        return false;
-    }
-    // shm_malloc does not guarantee zero on all allocators.
-    unsafe { ptr::write_bytes(raw as *mut u8, 0, sz as usize); }
-    REFER_MAP.store(raw, Ordering::Release);
-    true
-}
-
-
-// ── Per-worker state ─────────────────────────────────────────────
-
-struct WorkerState {
-    // refers moved to shm (REFER_MAP). WorkerState now carries only
-    // per-worker config + local counters (authoritative aggregates live
-    // in STAT_HANDLED / STAT_SUCCEEDED / ... StatVars).
-    max_pending: usize,
-    expire_secs: i64,
-    handled: Cell<u64>,
-    succeeded: Cell<u64>,
-    failed: Cell<u64>,
-    expired: Cell<u64>,
-    unknown_notify: Cell<u64>,
-}
-
-thread_local! {
-    static WORKER: Cell<*mut WorkerState> = const { Cell::new(ptr::null_mut()) };
-}
-
-#[inline(always)]
-fn with_worker<F: FnOnce(&mut WorkerState) -> c_int>(f: F, err: c_int) -> c_int {
-    WORKER.with(|cell| {
-        let p = cell.get();
-        if p.is_null() {
-            opensips_log!(ERR, "rust_refer_handler", "worker state not initialized");
-            return err;
+/// A NOTIFY reporting `code`: true when the transfer is tracked.
+fn notify(call_id: &str, code: u16) -> bool {
+    let Some(t) = transfers() else { return false };
+    match t.notify(call_id.as_bytes(), code, now()) {
+        Some(c) => {
+            changed(&c);
+            true
         }
-        f(unsafe { &mut *p })
-    })
-}
-
-// ── Parse u16 from byte slice without alloc ──────────────────────
-
-fn parse_u16_bytes(b: &[u8]) -> Option<u16> {
-    let trimmed = trim_bytes(b);
-    if trimmed.is_empty() { return None; }
-    let mut val: u16 = 0;
-    for &c in trimmed {
-        if c < b'0' || c > b'9' { return None; }
-        val = val.checked_mul(10)?.checked_add((c - b'0') as u16)?;
+        None => {
+            add(&stat_ptr::unknown_notify, 1);
+            false
+        }
     }
-    Some(val)
-}
-
-fn trim_bytes(b: &[u8]) -> &[u8] {
-    let start = b.iter().position(|&c| c != b' ' && c != b'\t').unwrap_or(b.len());
-    let end = b.iter().rposition(|&c| c != b' ' && c != b'\t' && c != b'\r').map_or(start, |e| e + 1);
-    if start >= end { &[] } else { &b[start..end] }
 }
 
 // ── Module lifecycle ─────────────────────────────────────────────
 
+fn positive(p: &Integer, default: i32, name: &str) -> i64 {
+    let v = p.get();
+    if v > 0 {
+        i64::from(v)
+    } else {
+        opensips_log!(WARN, MOD, "{name}={v} is not positive, using {default}");
+        i64::from(default)
+    }
+}
+
 unsafe extern "C" fn mod_init() -> c_int {
-    // Allocate shm-backed ReferMap BEFORE fork so every worker + the
-    // MI process sees the same physical pages; without this the MI
-    // process (which never serves SIP) reads its own empty per-process
-    // copy and `refer_show` returns nothing.
-    if !shm_refer_init() {
+    let cap = positive(&MAX_PENDING, 1000, "max_pending") as usize;
+    let expire = positive(&EXPIRE_SECS, 300, "expire_secs");
+    let timeout = positive(&TRANSFER_TIMEOUT_SECS, 30, "transfer_timeout_secs");
+    if timeout > expire {
+        opensips_log!(WARN, MOD, "transfer_timeout_secs ({timeout}) is over expire_secs ({expire}): transfers are forgotten before they time out");
+    }
+    let sizes = Transfers::region_bytes(cap);
+    let regions = sizes.map(|n| unsafe { opensips_rs_shm_malloc(n as std::ffi::c_ulong) }.cast::<u8>());
+    if regions.iter().any(|p| p.is_null()) {
+        opensips_log!(ERR, MOD, "out of shared memory");
         return -1;
     }
-
-    let max_p = MAX_PENDING.get();
-    let exp = EXPIRE_SECS.get();
-    let auto_p = AUTO_PROCESS.get();
-    let pub_ev = PUBLISH_EVENTS.get();
-    let timeout = TRANSFER_TIMEOUT_SECS.get();
-    let reconnect = RECONNECT_ON_FAILURE.get();
-
-    if auto_p != 0 {
-        opensips_log!(WARN, "rust_refer_handler",
-            "auto_process={} ignored in vtable-safe rewrite", auto_p);
+    let _ = TRANSFERS.set(unsafe { Transfers::init_in(regions, cap, expire, timeout) });
+    let pats = unsafe { ALLOWED_TARGETS.get_value() }.map(state::parse_patterns).unwrap_or_default();
+    let _ = PATTERNS.set(pats);
+    if PUBLISH_EVENTS.get() != 0 {
+        event::set_enabled(true);
     }
-    if pub_ev != 0 {
-        opensips_log!(WARN, "rust_refer_handler",
-            "publish_events={} ignored in vtable-safe rewrite", pub_ev);
+    if AUTO_PROCESS.get() != 0 {
+        if let Err(e) = dlg::load_api() {
+            opensips_log!(ERR, MOD, "auto_process needs the dialog module: {e}");
+            return -1;
+        }
+        if let Err(e) = unsafe { dlg::register_global_cb(dlg::DLGCB_CREATED, Some(on_created), ptr::null_mut(), None) } {
+            opensips_log!(ERR, MOD, "cannot register the dialog callback: {e}");
+            return -1;
+        }
     }
-
-    opensips_log!(INFO, "rust_refer_handler", "module initialized (vtable-safe)");
-    opensips_log!(INFO, "rust_refer_handler", "  max_pending={}", max_p);
-    opensips_log!(INFO, "rust_refer_handler", "  expire_secs={}s", exp);
-    opensips_log!(INFO, "rust_refer_handler", "  auto_process={} (stubbed)", auto_p);
-    opensips_log!(INFO, "rust_refer_handler", "  publish_events={} (stubbed)", pub_ev);
-    opensips_log!(INFO, "rust_refer_handler", "  transfer_timeout_secs={}s", timeout);
-    opensips_log!(INFO, "rust_refer_handler", "  reconnect_on_failure={} (stubbed)", reconnect);
+    opensips_log!(
+        INFO,
+        MOD,
+        "initialized: max_pending={cap} transfer_timeout={timeout}s expire={expire}s allowed_targets={} auto_process={}",
+        patterns().len(),
+        AUTO_PROCESS.get() != 0
+    );
     0
 }
 
-unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
-    if rank < 1 && rank != -2 { return 0; }
+unsafe extern "C" fn mod_destroy() {}
 
-    let max_p = MAX_PENDING.get().max(1) as usize;
-    let exp = if EXPIRE_SECS.get() > 0 { EXPIRE_SECS.get() as i64 } else { 300 };
+// ── auto_process: dialog callbacks ───────────────────────────────
 
-    let state_ptr = unsafe {
-        calloc(1, core::mem::size_of::<WorkerState>()) as *mut WorkerState
-    };
-    if state_ptr.is_null() { return -1; }
-
-    let state = unsafe { &mut *state_ptr };
-    state.max_pending = max_p;
-    state.expire_secs = exp;
-    state.handled = Cell::new(0);
-    state.succeeded = Cell::new(0);
-    state.failed = Cell::new(0);
-    state.expired = Cell::new(0);
-    state.unknown_notify = Cell::new(0);
-
-    WORKER.with(|cell| cell.set(state_ptr));
-
-    opensips_log!(DBG, "rust_refer_handler", "worker {} initialized", rank);
-    0
-}
-
-unsafe extern "C" fn mod_destroy() {
-    opensips_log!(INFO, "rust_refer_handler", "module destroyed");
-}
-
-// ── Helper: maybe sweep expired if at capacity ──────────────────
-
-fn maybe_sweep(state: &mut WorkerState) {
-    // Approximate shm-wide len; multiple workers may sweep concurrently
-    // (safe, idempotent).
-    if refer_len() >= state.max_pending {
-        let swept = refer_sweep_expired(state.expire_secs);
-        if swept > 0 {
-            state.expired.set(state.expired.get() + swept as u64);
-            if let Some(sv) = StatVar::from_raw(STAT_EXPIRED.load(Ordering::Relaxed)) {
-                for _ in 0..swept { sv.inc(); }
-            }
-            if let Some(sv) = StatVar::from_raw(STAT_PENDING.load(Ordering::Relaxed)) {
-                for _ in 0..swept { sv.update(-1); }
-            }
-        }
+unsafe extern "C" fn on_created(d: *mut sys::dlg_cell, _t: c_int, _params: *mut sys::dlg_cb_params) {
+    if let Err(e) = unsafe { dlg::register_dlg_cb(d.cast(), dlg::DLGCB_REQ_WITHIN, Some(on_request), ptr::null_mut(), None) } {
+        opensips_log!(ERR, MOD, "cannot register the in-dialog callback: {e}");
     }
 }
 
-// ── Script function: handle_refer(refer_to) ─────────────────────
+/// An in-dialog request: a REFER, or a NOTIFY of the refer event.
+unsafe extern "C" fn on_request(d: *mut sys::dlg_cell, _t: c_int, params: *mut sys::dlg_cb_params) {
+    if params.is_null() || unsafe { (*params).msg }.is_null() {
+        return;
+    }
+    let m = unsafe { SipMessage::from_raw((*params).msg) };
+    if !m.is_request() {
+        return;
+    }
+    let Some(call_id) = (unsafe { dlg::callid(d.cast()) }) else { return };
+    match m.method() {
+        Some("REFER") => {
+            let Some(refer_to) = m.header("Refer-To").or_else(|| m.header("r")) else {
+                opensips_log!(DBG, MOD, "REFER without Refer-To in dialog {call_id:?}");
+                return;
+            };
+            let replaces = state::embedded_replaces(refer_to);
+            refer(call_id, refer_to, replaces.as_deref());
+        }
+        Some("NOTIFY") => {
+            let event = m.header("Event").or_else(|| m.header("o")).unwrap_or("");
+            let package = event.split(';').next().unwrap_or("").trim();
+            if !package.eq_ignore_ascii_case("refer") {
+                return;
+            }
+            match m.pv("$rb").as_deref().and_then(state::sipfrag_code) {
+                Some(code) => {
+                    notify(call_id, code);
+                }
+                None => opensips_log!(DBG, MOD, "refer NOTIFY without a sipfrag status in dialog {call_id:?}"),
+            }
+        }
+        _ => {}
+    }
+}
 
-unsafe extern "C" fn w_handle_refer(
-    msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    let refer_to = match unsafe { <&str as CommandFunctionParam>::from_raw(p0) } {
-        Ok(s) => s,
-        Err(_) => {
-            opensips_log!(ERR, "rust_refer_handler", "handle_refer: missing refer_to parameter");
-            return -2;
+// ── Script functions ─────────────────────────────────────────────
+
+unsafe fn str_arg<'a>(p: *mut c_void) -> Option<&'a str> {
+    unsafe { <&str as CommandFunctionParam>::from_raw(p) }.ok()
+}
+
+macro_rules! script_fn {
+    ($name:ident, |$msg:ident, $p0:ident, $p1:ident| $body:block) => {
+        unsafe extern "C" fn $name(
+            $msg: *mut sys::sip_msg,
+            $p0: *mut c_void, $p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
+            _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
+        ) -> c_int {
+            #[allow(unused_unsafe)]
+            opensips_rs::ffi::catch_unwind_ffi_mut(|| unsafe { $body })
         }
     };
+}
 
-    // Extract Call-ID from the SIP message
-    let sip_msg = unsafe { opensips_rs::SipMessage::from_raw(msg) };
-    let call_id = match sip_msg.header("Call-ID") {
-        Some(cid) => cid,
-        None => {
-            opensips_log!(ERR, "rust_refer_handler", "handle_refer: no Call-ID header");
-            return -2;
-        }
+fn call_id(m: &SipMessage) -> Option<String> {
+    m.pv("$ci").filter(|c| !c.is_empty())
+}
+
+// handle_refer(refer_to): track the REFER under its Call-ID.
+script_fn!(w_handle_refer, |msg, p0, _p1| {
+    let m = SipMessage::from_raw(msg);
+    let (Some(refer_to), Some(cid)) = (str_arg(p0), call_id(&m)) else {
+        opensips_log!(ERR, MOD, "handle_refer: no Refer-To or no Call-ID");
+        return -2;
     };
+    match refer(&cid, refer_to, None) {
+        Refer::Tracked => 1,
+        Refer::Blocked => -1,
+        Refer::Error => -2,
+    }
+});
 
-    with_worker(|state| {
-        maybe_sweep(state);
-
-        if refer_insert(call_id.as_bytes(), refer_to.as_bytes()) {
-            state.handled.set(state.handled.get() + 1);
-            if let Some(sv) = StatVar::from_raw(STAT_HANDLED.load(Ordering::Relaxed)) { sv.inc(); }
-            if let Some(sv) = StatVar::from_raw(STAT_PENDING.load(Ordering::Relaxed)) { sv.update(1); }
-            opensips_log!(DBG, "rust_refer_handler",
-                "REFER tracked: call_id={} refer_to={}", call_id, refer_to);
-            1
-        } else {
-            opensips_log!(ERR, "rust_refer_handler",
-                "handle_refer: map full, cannot insert call_id={}", call_id);
+// handle_attended_refer(refer_to, replaces): track an attended transfer.
+script_fn!(w_handle_attended_refer, |msg, p0, p1| {
+    let mut m = SipMessage::from_raw(msg);
+    let (Some(refer_to), Some(replaces), Some(cid)) = (str_arg(p0), str_arg(p1), call_id(&m)) else {
+        opensips_log!(ERR, MOD, "handle_attended_refer: no Refer-To, no Replaces or no Call-ID");
+        return -2;
+    };
+    let parsed = state::parse_replaces(replaces);
+    let _ = m.set_pv("$var(refer_replaces)", replaces);
+    if let Some(r) = &parsed {
+        let _ = m.set_pv("$var(refer_replaces_callid)", &r.call_id);
+        let _ = m.set_pv("$var(refer_replaces_from_tag)", &r.from_tag);
+        let _ = m.set_pv("$var(refer_replaces_to_tag)", &r.to_tag);
+    }
+    match refer(&cid, refer_to, Some(replaces)) {
+        Refer::Tracked if parsed.is_some() => 1,
+        Refer::Tracked => {
+            opensips_log!(WARN, MOD, "transfer {cid:?}: malformed Replaces {replaces:?}");
             -1
         }
-    }, -2)
-}
+        Refer::Blocked => -1,
+        Refer::Error => -2,
+    }
+});
 
-// ── Script function: handle_notify(call_id, status_code) ────────
-
-unsafe extern "C" fn w_handle_notify(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    let call_id = match unsafe { <&str as CommandFunctionParam>::from_raw(p0) } {
-        Ok(s) => s,
-        Err(_) => {
-            opensips_log!(ERR, "rust_refer_handler", "handle_notify: missing call_id");
-            return -2;
-        }
+// handle_notify(call_id, status): status is a code or the sipfrag body.
+script_fn!(w_handle_notify, |_msg, p0, p1| {
+    let (Some(cid), Some(arg)) = (str_arg(p0), str_arg(p1)) else {
+        opensips_log!(ERR, MOD, "handle_notify: no Call-ID or no status");
+        return -2;
     };
-
-    let status_str_param = match unsafe { <&str as CommandFunctionParam>::from_raw(p1) } {
-        Ok(s) => s,
-        Err(_) => {
-            opensips_log!(ERR, "rust_refer_handler", "handle_notify: missing status_code");
-            return -2;
-        }
+    let Some(code) = state::status_arg(arg) else {
+        opensips_log!(ERR, MOD, "handle_notify: no status code in {arg:?}");
+        return -2;
     };
+    if notify(cid, code) { 1 } else { -1 }
+});
 
-    let status_code = match parse_u16_bytes(status_str_param.as_bytes()) {
-        Some(c) => c,
+// refer_status(call_id): $var(refer_status), $var(refer_to),
+// $var(refer_reconnect).
+script_fn!(w_refer_status, |msg, p0, _p1| {
+    let Some(cid) = str_arg(p0) else { return -2 };
+    let Some(t) = transfers() else { return -2 };
+    let mut m = SipMessage::from_raw(msg);
+    match t.get(cid.as_bytes()) {
+        Some(x) => {
+            let _ = m.set_pv("$var(refer_status)", x.status.as_str());
+            let _ = m.set_pv("$var(refer_to)", &String::from_utf8_lossy(x.refer_to()));
+            let reconnect = x.status == Status::Failed && RECONNECT_ON_FAILURE.get() != 0;
+            let _ = m.set_pv_int("$var(refer_reconnect)", i32::from(reconnect));
+            1
+        }
         None => {
-            opensips_log!(ERR, "rust_refer_handler",
-                "handle_notify: invalid status_code: {}", status_str_param);
-            return -2;
+            let _ = m.set_pv("$var(refer_status)", "unknown");
+            -1
         }
+    }
+});
+
+// send_refer_notify(call_id, status): what a NOTIFY reporting `status`
+// for this transfer carries.
+script_fn!(w_send_refer_notify, |msg, p0, p1| {
+    let (Some(cid), Some(arg)) = (str_arg(p0), str_arg(p1)) else { return -2 };
+    let Some(code) = state::status_arg(arg).filter(|c| (100..700).contains(c)) else {
+        opensips_log!(ERR, MOD, "send_refer_notify: bad status {arg:?}");
+        return -2;
     };
+    let Some(t) = transfers() else { return -2 };
+    let Some(cseq) = t.next_cseq(cid.as_bytes()) else { return -1 };
+    let mut m = SipMessage::from_raw(msg);
+    let _ = m.set_pv_int("$var(refer_notify_cseq)", cseq.min(i32::MAX as u32) as i32);
+    let _ = m.set_pv("$var(refer_notify_body)", &format!("SIP/2.0 {code} {}", state::reason(code)));
+    let _ = m.set_pv("$var(refer_notify_status)", &code.to_string());
+    let _ = m.set_pv("$var(refer_notify_state)", state::subscription_state(code));
+    1
+});
 
-    with_worker(|state| {
-        let slot = match refer_find(call_id.as_bytes()) {
-            Some(s) => s,
-            None => {
-                state.unknown_notify.set(state.unknown_notify.get() + 1);
-                opensips_log!(DBG, "rust_refer_handler",
-                    "NOTIFY for unknown REFER: call_id={}", call_id);
-                return -1;
-            }
-        };
+// check_transfer_target(refer_to): 1 when allowed_targets allows it.
+script_fn!(w_check_transfer_target, |_msg, p0, _p1| {
+    let Some(target) = str_arg(p0) else { return -2 };
+    if state::target_allowed(target, patterns()) { 1 } else { -1 }
+});
 
-        slot.notify_count.fetch_add(1, Ordering::Relaxed);
+script_fn!(w_refer_stats, |msg, _p0, _p1| {
+    let _ = transfers();
+    let mut o = serde_json::Map::new();
+    for (n, v) in stat_values() {
+        o.insert(n.into(), v.into());
+    }
+    let mut m = SipMessage::from_raw(msg);
+    if m.set_pv("$var(refer_stats)", &serde_json::Value::Object(o).to_string()).is_ok() { 1 } else { -2 }
+});
 
-        let old_status = slot.status.load(Ordering::Relaxed);
-        // Terminal states are sticky.
-        if old_status == STATUS_SUCCESS || old_status == STATUS_FAILED {
-            return 1;
+script_fn!(w_refer_prometheus, |msg, _p0, _p1| {
+    let _ = transfers();
+    let mut out = String::new();
+    for (n, v) in stat_values() {
+        let kind = if n == "pending" { "gauge" } else { "counter" };
+        out.push_str(&format!("# TYPE opensips_refer_{n} {kind}\nopensips_refer_{n} {v}\n"));
+    }
+    let mut m = SipMessage::from_raw(msg);
+    if m.set_pv("$var(refer_prom)", &out).is_ok() { 1 } else { -2 }
+});
+
+// ── MI ───────────────────────────────────────────────────────────
+
+unsafe extern "C" fn mi_refer_show(_params: *const sys::mi_params_t, _h: *mut sys::mi_handler) -> *mut sys::mi_response_t {
+    let Some(t) = transfers() else { return mi_error(500, "not initialized") as *mut _ };
+    let Some(resp) = MiObject::new() else { return ptr::null_mut() };
+    for (n, v) in stat_values() {
+        resp.add_num(n, v as f64);
+    }
+    let mut list = Vec::new();
+    t.for_each(|k, x| list.push((k.to_vec(), *x)));
+    if let Some(arr) = resp.add_array("transfers") {
+        for (k, x) in &list {
+            let Some(o) = arr.add_object("") else { continue };
+            o.add_str("call_id", &String::from_utf8_lossy(k));
+            o.add_str("refer_to", &String::from_utf8_lossy(x.refer_to()));
+            o.add_str("replaces", &String::from_utf8_lossy(x.replaces()));
+            o.add_str("status", x.status.as_str());
+            o.add_num("notify_count", f64::from(x.notifies));
+            o.add_num("created", x.created as f64);
+            o.add_num("updated", x.updated as f64);
+            o.add_bool("timed_out", x.timed_out);
         }
-
-        let new_status = match status_code {
-            100         => STATUS_TRYING,
-            200..=299   => STATUS_SUCCESS,
-            300..=699   => STATUS_FAILED,
-            _           => old_status,
-        };
-
-        // Only one worker wins the terminal-transition race (CAS).
-        let terminal_ok = match new_status {
-            STATUS_SUCCESS | STATUS_FAILED => slot.status.compare_exchange(
-                old_status, new_status, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok(),
-            _ => {
-                slot.status.store(new_status, Ordering::Relaxed);
-                false
-            }
-        };
-
-        if terminal_ok {
-            if new_status == STATUS_SUCCESS {
-                state.succeeded.set(state.succeeded.get() + 1);
-                if let Some(sv) = StatVar::from_raw(STAT_SUCCEEDED.load(Ordering::Relaxed)) { sv.inc(); }
-                if let Some(sv) = StatVar::from_raw(STAT_PENDING.load(Ordering::Relaxed)) { sv.update(-1); }
-            } else {
-                state.failed.set(state.failed.get() + 1);
-                if let Some(sv) = StatVar::from_raw(STAT_FAILED.load(Ordering::Relaxed)) { sv.inc(); }
-                if let Some(sv) = StatVar::from_raw(STAT_PENDING.load(Ordering::Relaxed)) { sv.update(-1); }
-            }
-        }
-
-        opensips_log!(DBG, "rust_refer_handler",
-            "NOTIFY processed: call_id={} code={}", call_id, status_code);
-        1
-    }, -2)
+    }
+    resp.into_raw() as *mut _
 }
 
-// ── Script function: refer_status(call_id) ──────────────────────
-
-unsafe extern "C" fn w_refer_status(
-    msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    let call_id = match unsafe { <&str as CommandFunctionParam>::from_raw(p0) } {
-        Ok(s) => s,
-        Err(_) => {
-            opensips_log!(ERR, "rust_refer_handler", "refer_status: missing call_id");
-            return -2;
-        }
-    };
-
-    with_worker(|_state| {
-        let mut sip_msg = unsafe { opensips_rs::SipMessage::from_raw(msg) };
-        match refer_find(call_id.as_bytes()) {
-            Some(slot) => {
-                let st = slot.status.load(Ordering::Relaxed);
-                let _ = sip_msg.set_pv("$var(refer_status)", status_str(st));
-                1
-            }
-            None => {
-                let _ = sip_msg.set_pv("$var(refer_status)", "unknown");
-                -1
-            }
-        }
-    }, -2)
+unsafe extern "C" fn mi_refer_clear(_params: *const sys::mi_params_t, _h: *mut sys::mi_handler) -> *mut sys::mi_response_t {
+    let Some(t) = TRANSFERS.get() else { return mi_error(500, "not initialized") as *mut _ };
+    add(&stat_ptr::pending, -(t.clear() as i64));
+    mi_ok() as *mut _
 }
-
-// ── Null-op stubs for removed/unused features ───────────────────
-
-unsafe extern "C" fn w_noop_str(
-    _msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int { 1 }
-
-unsafe extern "C" fn w_noop(
-    _msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int { 1 }
-
-// ── MI commands (stubs) ─────────────────────────────────────────
-
-use rust_common::mi_resp::{mi_ok, MiObject};
 
 const NULL_RECIPE: sys::mi_recipe_ = sys::mi_recipe_ { cmd: None, params: [ptr::null_mut(); 20] };
 
 macro_rules! mi_entry {
-    ($name:expr, $help:expr, $handler:expr) => {
+    ($name:literal, $help:literal, $handler:expr) => {
         sys::mi_export_ {
             name: cstr_lit!($name) as *mut _,
             help: cstr_lit!($help) as *mut _,
@@ -655,168 +528,71 @@ macro_rules! mi_entry {
     };
 }
 
-const NULL_MI: sys::mi_export_ = sys::mi_export_ {
-    name: ptr::null_mut(), help: ptr::null_mut(), flags: 0, init_f: None,
-    recipes: [NULL_RECIPE; 48], aliases: [ptr::null(); 4],
-};
+static MI_CMDS: SyncArray<sys::mi_export_, 3> = SyncArray([
+    mi_entry!("refer_show", "List the tracked transfers", mi_refer_show),
+    mi_entry!("refer_clear", "Forget every tracked transfer", mi_refer_clear),
+    sys::mi_export_ {
+        name: ptr::null_mut(), help: ptr::null_mut(), flags: 0, init_f: None,
+        recipes: [NULL_RECIPE; 48], aliases: [ptr::null(); 4],
+    },
+]);
 
-unsafe extern "C" fn mi_refer_show(
-    _params: *const sys::mi_params_t,
-    _async_hdl: *mut sys::mi_handler,
-) -> *mut sys::mi_response_t {
-    // Reads from the shm-backed ReferMap so the MI process (which
-    // never serves SIP traffic) still sees live REFER state written by
-    // UDP workers. Previously this handler was a no-op stub returning
-    // empty — per-worker thread_local state would have been invisible
-    // to MI anyway.
-    let Some(resp) = MiObject::new() else { return mi_ok() as *mut _; };
+// ── Export tables ────────────────────────────────────────────────
 
-    // Aggregate counters from the shared StatVars (not per-worker Cells).
-    fn sv_get(ptr: *mut StatVarOpaque) -> u64 {
-        StatVar::from_raw(ptr).map(|s| s.get()).unwrap_or(0)
+const NO_PARAM: sys::cmd_param = sys::cmd_param { flags: 0, fixup: None, free_fixup: None };
+const EMPTY_PARAMS: [sys::cmd_param; 9] = [NO_PARAM; 9];
+const fn str_params(n: usize) -> [sys::cmd_param; 9] {
+    let mut p = EMPTY_PARAMS;
+    let mut i = 0;
+    while i < n {
+        p[i].flags = opensips_rs::command::CMD_PARAM_STR;
+        i += 1;
     }
-    resp.add_num("handled",   sv_get(STAT_HANDLED.load(Ordering::Relaxed))   as f64);
-    resp.add_num("succeeded", sv_get(STAT_SUCCEEDED.load(Ordering::Relaxed)) as f64);
-    resp.add_num("failed",    sv_get(STAT_FAILED.load(Ordering::Relaxed))    as f64);
-    resp.add_num("pending",   sv_get(STAT_PENDING.load(Ordering::Relaxed))   as f64);
-    resp.add_num("expired",   sv_get(STAT_EXPIRED.load(Ordering::Relaxed))   as f64);
-
-    if let Some(arr) = resp.add_array("transfers") {
-        refer_for_each(|slot| {
-            let k_bytes = unsafe { slot_key_bytes(slot) };
-            let u_bytes = unsafe { slot_uri_bytes(slot) };
-            let call_id = core::str::from_utf8(k_bytes).unwrap_or("?");
-            let uri     = core::str::from_utf8(u_bytes).unwrap_or("?");
-            let status  = status_str(slot.status.load(Ordering::Relaxed));
-            let nc      = slot.notify_count.load(Ordering::Relaxed);
-            let created = slot.created.load(Ordering::Relaxed);
-            if let Some(o) = arr.add_object("") {
-                o.add_str("call_id", call_id);
-                o.add_str("refer_to", uri);
-                o.add_str("status", status);
-                o.add_num("notify_count", nc as f64);
-                o.add_num("created", created as f64);
-            }
-        });
-    }
-
-    resp.into_raw() as *mut _
+    p
 }
 
-unsafe extern "C" fn mi_refer_clear(
-    _params: *const sys::mi_params_t,
-    _async_hdl: *mut sys::mi_handler,
-) -> *mut sys::mi_response_t {
-    // Shm-backed clear — visible to every worker immediately.
-    refer_clear();
-    mi_ok() as *mut _
+const ANY_ROUTE: c_int = opensips_rs::route::REQ_FAIL_ONREPLY;
+
+macro_rules! cmd {
+    ($name:literal, $f:ident, $params:expr) => {
+        sys::cmd_export_ { name: cstr_lit!($name), function: Some($f), params: $params, flags: ANY_ROUTE }
+    };
 }
-
-// ── Static export arrays ─────────────────────────────────────────
-
-const EMPTY_PARAMS: [sys::cmd_param; 9] = [sys::cmd_param { flags: 0, fixup: None, free_fixup: None }; 9];
-
-const ONE_STR_PARAM: [sys::cmd_param; 9] = {
-    let mut p = [sys::cmd_param { flags: 0, fixup: None, free_fixup: None }; 9];
-    p[0].flags = opensips_rs::command::CMD_PARAM_STR;
-    p
-};
-
-const TWO_STR_PARAMS: [sys::cmd_param; 9] = {
-    let mut p = [sys::cmd_param { flags: 0, fixup: None, free_fixup: None }; 9];
-    p[0].flags = opensips_rs::command::CMD_PARAM_STR;
-    p[1].flags = opensips_rs::command::CMD_PARAM_STR;
-    p
-};
 
 static CMDS: SyncArray<sys::cmd_export_, 9> = SyncArray([
-    sys::cmd_export_ {
-        name: cstr_lit!("handle_refer"),
-        function: Some(w_handle_refer),
-        params: ONE_STR_PARAM,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    sys::cmd_export_ {
-        name: cstr_lit!("handle_notify"),
-        function: Some(w_handle_notify),
-        params: TWO_STR_PARAMS,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    sys::cmd_export_ {
-        name: cstr_lit!("refer_status"),
-        function: Some(w_refer_status),
-        params: ONE_STR_PARAM,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    sys::cmd_export_ {
-        name: cstr_lit!("send_refer_notify"),
-        function: Some(w_noop_str),
-        params: TWO_STR_PARAMS,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    sys::cmd_export_ {
-        name: cstr_lit!("check_transfer_target"),
-        function: Some(w_noop_str),
-        params: ONE_STR_PARAM,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    sys::cmd_export_ {
-        name: cstr_lit!("refer_stats"),
-        function: Some(w_noop),
-        params: EMPTY_PARAMS,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    sys::cmd_export_ {
-        name: cstr_lit!("refer_prometheus"),
-        function: Some(w_noop),
-        params: EMPTY_PARAMS,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    sys::cmd_export_ {
-        name: cstr_lit!("handle_attended_refer"),
-        function: Some(w_noop_str),
-        params: TWO_STR_PARAMS,
-        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
-    },
-    // Null terminator
-    sys::cmd_export_ {
-        name: ptr::null(),
-        function: None,
-        params: EMPTY_PARAMS,
-        flags: 0,
-    },
+    cmd!("handle_refer", w_handle_refer, str_params(1)),
+    cmd!("handle_attended_refer", w_handle_attended_refer, str_params(2)),
+    cmd!("handle_notify", w_handle_notify, str_params(2)),
+    cmd!("refer_status", w_refer_status, str_params(1)),
+    cmd!("send_refer_notify", w_send_refer_notify, str_params(2)),
+    cmd!("check_transfer_target", w_check_transfer_target, str_params(1)),
+    cmd!("refer_stats", w_refer_stats, EMPTY_PARAMS),
+    cmd!("refer_prometheus", w_refer_prometheus, EMPTY_PARAMS),
+    sys::cmd_export_ { name: ptr::null(), function: None, params: EMPTY_PARAMS, flags: 0 },
 ]);
 
 static ACMDS: SyncArray<sys::acmd_export_, 1> = SyncArray([
     sys::acmd_export_ { name: ptr::null(), function: None, params: EMPTY_PARAMS },
 ]);
 
+macro_rules! param {
+    ($name:literal, STR, $p:ident) => {
+        sys::param_export_ { name: cstr_lit!($name), type_: opensips_rs::param_type::STR, param_pointer: $p.as_ptr() }
+    };
+    ($name:literal, INT, $p:ident) => {
+        sys::param_export_ { name: cstr_lit!($name), type_: opensips_rs::param_type::INT, param_pointer: $p.as_ptr() }
+    };
+}
+
 static PARAMS: SyncArray<sys::param_export_, 8> = SyncArray([
-    sys::param_export_ { name: cstr_lit!("max_pending"), type_: opensips_rs::param_type::INT, param_pointer: MAX_PENDING.as_ptr() },
-    sys::param_export_ { name: cstr_lit!("expire_secs"), type_: opensips_rs::param_type::INT, param_pointer: EXPIRE_SECS.as_ptr() },
-    sys::param_export_ { name: cstr_lit!("auto_process"), type_: opensips_rs::param_type::INT, param_pointer: AUTO_PROCESS.as_ptr() },
-    sys::param_export_ { name: cstr_lit!("publish_events"), type_: opensips_rs::param_type::INT, param_pointer: PUBLISH_EVENTS.as_ptr() },
-    sys::param_export_ { name: cstr_lit!("transfer_timeout_secs"), type_: opensips_rs::param_type::INT, param_pointer: TRANSFER_TIMEOUT_SECS.as_ptr() },
-    sys::param_export_ { name: cstr_lit!("reconnect_on_failure"), type_: opensips_rs::param_type::INT, param_pointer: RECONNECT_ON_FAILURE.as_ptr() },
-    // Note: allowed_targets param removed (was STR_PARAM, used Vec<String> internally)
-    // Null terminator
+    param!("max_pending", INT, MAX_PENDING),
+    param!("expire_secs", INT, EXPIRE_SECS),
+    param!("auto_process", INT, AUTO_PROCESS),
+    param!("allowed_targets", STR, ALLOWED_TARGETS),
+    param!("publish_events", INT, PUBLISH_EVENTS),
+    param!("transfer_timeout_secs", INT, TRANSFER_TIMEOUT_SECS),
+    param!("reconnect_on_failure", INT, RECONNECT_ON_FAILURE),
     sys::param_export_ { name: ptr::null(), type_: 0, param_pointer: ptr::null_mut() },
-    sys::param_export_ { name: ptr::null(), type_: 0, param_pointer: ptr::null_mut() },
-]);
-
-static MI_CMDS: SyncArray<sys::mi_export_, 3> = SyncArray([
-    mi_entry!("refer_show", "Show pending REFER transfers", mi_refer_show),
-    mi_entry!("refer_clear", "Clear all REFER state", mi_refer_clear),
-    NULL_MI,
-]);
-
-static MOD_STATS: SyncArray<sys::stat_export_, 6> = SyncArray([
-    sys::stat_export_ { name: cstr_lit!("handled") as *mut _, flags: 0, stat_pointer: &STAT_HANDLED as *const _ as *mut _ },
-    sys::stat_export_ { name: cstr_lit!("succeeded") as *mut _, flags: 0, stat_pointer: &STAT_SUCCEEDED as *const _ as *mut _ },
-    sys::stat_export_ { name: cstr_lit!("failed") as *mut _, flags: 0, stat_pointer: &STAT_FAILED as *const _ as *mut _ },
-    sys::stat_export_ { name: cstr_lit!("expired") as *mut _, flags: 0, stat_pointer: &STAT_EXPIRED as *const _ as *mut _ },
-    sys::stat_export_ { name: cstr_lit!("pending") as *mut _, flags: STAT_NO_RESET, stat_pointer: &STAT_PENDING as *const _ as *mut _ },
-    sys::stat_export_ { name: ptr::null_mut(), flags: 0, stat_pointer: ptr::null_mut() },
 ]);
 
 static DEPS: opensips_rs::ffi::DepExportConcrete<1> = opensips_rs::ffi::DepExportConcrete {
@@ -851,6 +627,6 @@ pub static exports: sys::module_exports = sys::module_exports {
     init_f: Some(mod_init),
     response_f: None,
     destroy_f: Some(mod_destroy),
-    init_child_f: Some(mod_child_init),
+    init_child_f: None,
     reload_ack_f: None,
 };
