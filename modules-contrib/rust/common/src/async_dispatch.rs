@@ -1,12 +1,24 @@
-//! Non-blocking async HTTP dispatch queue.
+//! Non-blocking HTTP dispatch: fire and forget.
 //!
-//! SIP worker pushes payload, tokio task sends HTTP POST in background.
-//! If queue is full, message is dropped. Supports custom headers, multiple
-//! URLs (fanout), retry with exponential backoff, and message batching.
+//! The caller (a SIP worker) hands over a payload and returns at once; a
+//! one-thread tokio runtime owned by the dispatcher POSTs it to every
+//! configured URL, with retries and optional batching.
+//!
+//! `max_queue` bounds the payloads a dispatcher holds, queued and in
+//! flight together: a payload keeps its place until every URL has
+//! succeeded or given up, retries included, so a dead endpoint cannot
+//! pile up work. Past the bound `send()` drops the payload.
+//!
+//! Everything that happens is reported to an optional [`Observer`].  It
+//! runs on the dispatcher thread (and, for `Accepted`/`Dropped`, on the
+//! caller's), so it must be thread-safe and must not call into code that
+//! is not.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use std::time::Duration;
 use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 /// Configuration for retry behavior.
 #[derive(Clone, Debug)]
@@ -40,16 +52,6 @@ impl Default for BatchConfig {
             batch_timeout_ms: 100,
         }
     }
-}
-
-pub struct FireAndForget {
-    tx: mpsc::Sender<String>,
-    _runtime: Runtime,
-    pub sent: std::cell::Cell<u64>,
-    pub dropped: std::cell::Cell<u64>,
-    pub failed: std::cell::Cell<u64>,
-    pub retried: std::cell::Cell<u64>,
-    pub retry_exhausted: std::cell::Cell<u64>,
 }
 
 /// Parse a pipe-separated header string into (name, value) pairs.
@@ -106,77 +108,382 @@ pub fn build_batch_payload(messages: &[String]) -> String {
     format!("[{}]", parts.join(","))
 }
 
-/// Send a (possibly batched) payload to all URLs with retry.
-async fn send_payload(
-    client: &reqwest::Client,
-    urls: &[String],
-    content_type: &str,
-    headers: &[(String, String)],
-    retry: &RetryConfig,
+/// Outcome of one HTTP attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttemptResult {
+    Status(u16),
+    /// The request timed out.
+    Timeout,
+    /// No HTTP answer: connection, TLS or request-building error.
+    Network(String),
+}
+
+/// What to do after an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Delivered,
+    Retry,
+    GiveUp,
+}
+
+/// Dispatcher events.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// `send()` took a payload.
+    Accepted,
+    /// `send()` dropped a payload: `max_queue` reached.
+    Dropped,
+    /// This many payloads are done with (delivered or not) and have left
+    /// the queue.
+    Finished(u64),
+    /// One HTTP attempt to `url` ended.
+    Attempt { url: &'a str, result: &'a AttemptResult },
+    /// A retry to `url` is scheduled.
+    Retried { url: &'a str },
+    /// `url` accepted the payload.
+    Delivered { url: &'a str },
+    /// `url` never accepted it; `exhausted` when retries were configured
+    /// and all were used.
+    Failed { url: &'a str, exhausted: bool },
+}
+
+pub type Observer = Arc<dyn Fn(&Event) + Send + Sync>;
+
+/// The longest wait between two retries.
+pub const MAX_BACKOFF_MS: u64 = 60_000;
+
+/// 2xx delivers.  5xx, 408, 429, timeouts and network errors may pass:
+/// retry.  Anything else (other 4xx, unfollowed 3xx, odd codes) will not
+/// get better by sending it again.
+pub fn verdict(r: &AttemptResult) -> Verdict {
+    match r {
+        AttemptResult::Status(200..=299) => Verdict::Delivered,
+        AttemptResult::Status(408 | 429 | 500..=599) => Verdict::Retry,
+        AttemptResult::Status(_) => Verdict::GiveUp,
+        AttemptResult::Timeout | AttemptResult::Network(_) => Verdict::Retry,
+    }
+}
+
+/// Wait before retry `attempt` (1 = first retry): `base`, doubling each
+/// time, at most [`MAX_BACKOFF_MS`].
+pub fn backoff_ms(base: u64, attempt: u32) -> u64 {
+    let shift = attempt.saturating_sub(1).min(63);
+    base.saturating_mul(1u64 << shift).min(MAX_BACKOFF_MS)
+}
+
+/// Read the CA certificates (PEM, one or more) of `tls_ca_file`.
+pub fn load_ca_file(path: &str) -> Result<Vec<reqwest::Certificate>, String> {
+    let pem = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|e| format!("'{path}': bad PEM certificate: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("'{path}': no PEM certificate in it"));
+    }
+    // reqwest parses lazily: build a client to have each one checked
+    let mut b = reqwest::Client::builder().use_rustls_tls();
+    for c in &certs {
+        b = b.add_root_certificate(c.clone());
+    }
+    b.build().map_err(|e| format!("'{path}': unusable certificate: {e}"))?;
+    Ok(certs)
+}
+
+/// Check custom headers the way the HTTP client will.
+pub fn check_headers(headers: &[(String, String)]) -> Result<(), String> {
+    for (n, v) in headers {
+        reqwest::header::HeaderName::from_bytes(n.as_bytes())
+            .map_err(|_| format!("bad header name '{}'", n.escape_debug()))?;
+        reqwest::header::HeaderValue::from_str(v)
+            .map_err(|_| format!("bad value for header '{}'", n.escape_debug()))?;
+    }
+    Ok(())
+}
+
+/// Everything a dispatcher needs.
+pub struct DispatchConfig {
+    pub urls: Vec<String>,
+    /// Payloads held at once, queued and in flight.
+    pub max_queue: usize,
+    /// Per attempt.
+    pub timeout: Duration,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub retry: RetryConfig,
+    pub batch: BatchConfig,
+    /// Trusted in addition to the built-in roots.
+    pub ca_certs: Vec<reqwest::Certificate>,
+    pub observer: Option<Observer>,
+}
+
+/// A counter the dispatcher thread updates.
+#[derive(Clone, Debug, Default)]
+pub struct Counter(Arc<AtomicU64>);
+
+impl Counter {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn inc(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A running dispatcher.  Dropping it stops the runtime: what is still
+/// queued is lost.
+pub struct FireAndForget {
+    tx: mpsc::Sender<Item>,
+    room: Arc<Semaphore>,
+    max_queue: usize,
+    observer: Option<Observer>,
+    _runtime: Runtime,
+    /// Payloads taken.
+    pub sent: Counter,
+    /// Payloads refused: `max_queue` reached.
+    pub dropped: Counter,
+    /// Deliveries (payload x URL) that never succeeded.
+    pub failed: Counter,
+    /// Retry attempts.
+    pub retried: Counter,
+    /// Failed deliveries that used every configured retry.
+    pub retry_exhausted: Counter,
+    /// Deliveries (payload x URL) that succeeded.
+    pub delivered: Counter,
+    /// Attempts answered 4xx.
+    pub errors_4xx: Counter,
+    /// Attempts answered 5xx.
+    pub errors_5xx: Counter,
+    /// Attempts that timed out or got no HTTP answer.
+    pub errors_timeout: Counter,
+}
+
+struct Item {
     payload: String,
-) {
-    for url in urls.iter() {
-        let url = url.clone();
-        let ct = content_type.to_string();
-        let client = client.clone();
-        let headers: Vec<(String, String)> = headers.to_vec();
-        let retry = retry.clone();
-        let payload = payload.clone();
+    permit: OwnedSemaphorePermit,
+}
 
-        tokio::spawn(async move {
-            let mut attempts = 0u32;
-            loop {
-                let mut req = client
-                    .post(&url)
-                    .header("Content-Type", ct.as_str())
-                    .body(payload.clone());
+#[derive(Clone, Default)]
+struct Counters {
+    failed: Counter,
+    retried: Counter,
+    retry_exhausted: Counter,
+    delivered: Counter,
+    errors_4xx: Counter,
+    errors_5xx: Counter,
+    errors_timeout: Counter,
+}
 
-                for (name, value) in headers.iter() {
-                    req = req.header(name.as_str(), value.as_str());
-                }
+struct Ctx {
+    client: reqwest::Client,
+    urls: Vec<String>,
+    content_type: String,
+    headers: Vec<(String, String)>,
+    retry: RetryConfig,
+    observer: Option<Observer>,
+    n: Counters,
+}
 
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => break,
-                    Ok(_) | Err(_) => {
-                        attempts += 1;
-                        if attempts > retry.max_retries {
-                            break;
-                        }
-                        let delay =
-                            retry.retry_delay_ms * 2u64.saturating_pow(attempts - 1);
-                        tokio::time::sleep(std::time::Duration::from_millis(delay))
-                            .await;
-                    }
-                }
+impl Ctx {
+    fn emit(&self, e: &Event) {
+        if let Some(o) = &self.observer {
+            o(e);
+        }
+    }
+}
+
+/// The places of the payloads one request carries; given back, and
+/// reported, once the last URL is done with it.
+struct Lease {
+    permits: Vec<OwnedSemaphorePermit>,
+    ctx: Arc<Ctx>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let n = self.permits.len() as u64;
+        self.permits.clear();
+        if n > 0 {
+            self.ctx.emit(&Event::Finished(n));
+        }
+    }
+}
+
+async fn post(ctx: &Ctx, url: &str, body: &str) -> AttemptResult {
+    let mut req = ctx.client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, ctx.content_type.as_str())
+        .body(body.to_owned());
+    for (n, v) in &ctx.headers {
+        req = req.header(n.as_str(), v.as_str());
+    }
+    match req.send().await {
+        Ok(r) => AttemptResult::Status(r.status().as_u16()),
+        Err(e) if e.is_timeout() => AttemptResult::Timeout,
+        Err(e) => {
+            let mut msg = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                msg.push_str(": ");
+                msg.push_str(&s.to_string());
+                src = s.source();
             }
+            AttemptResult::Network(msg)
+        }
+    }
+}
+
+async fn deliver_to(ctx: &Ctx, url: &str, body: &str) {
+    let mut retries = 0u32;
+    loop {
+        let result = post(ctx, url, body).await;
+        match &result {
+            AttemptResult::Status(400..=499) => ctx.n.errors_4xx.inc(),
+            AttemptResult::Status(500..=599) => ctx.n.errors_5xx.inc(),
+            AttemptResult::Status(_) => {}
+            AttemptResult::Timeout | AttemptResult::Network(_) => ctx.n.errors_timeout.inc(),
+        }
+        ctx.emit(&Event::Attempt { url, result: &result });
+        match verdict(&result) {
+            Verdict::Delivered => {
+                ctx.n.delivered.inc();
+                ctx.emit(&Event::Delivered { url });
+                return;
+            }
+            Verdict::Retry if retries < ctx.retry.max_retries => {
+                retries += 1;
+                ctx.n.retried.inc();
+                ctx.emit(&Event::Retried { url });
+                let ms = backoff_ms(ctx.retry.retry_delay_ms, retries);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            v => {
+                let exhausted = v == Verdict::Retry && ctx.retry.max_retries > 0;
+                ctx.n.failed.inc();
+                if exhausted {
+                    ctx.n.retry_exhausted.inc();
+                }
+                ctx.emit(&Event::Failed { url, exhausted });
+                return;
+            }
+        }
+    }
+}
+
+/// Send `body` to every URL, each on its own task.
+fn deliver(ctx: &Arc<Ctx>, body: String, permits: Vec<OwnedSemaphorePermit>) {
+    let lease = Arc::new(Lease { permits, ctx: ctx.clone() });
+    let body = Arc::new(body);
+    for i in 0..ctx.urls.len() {
+        let (ctx, lease, body) = (ctx.clone(), lease.clone(), body.clone());
+        tokio::spawn(async move {
+            deliver_to(&ctx, &ctx.urls[i], &body).await;
+            drop(lease);
         });
     }
 }
 
+fn flush(ctx: &Arc<Ctx>, buf: &mut Vec<Item>) {
+    if buf.is_empty() {
+        return;
+    }
+    let (payloads, permits): (Vec<String>, Vec<OwnedSemaphorePermit>) =
+        buf.drain(..).map(|it| (it.payload, it.permit)).unzip();
+    deliver(ctx, build_batch_payload(&payloads), permits);
+}
+
+async fn run(ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Item>, batch: BatchConfig) {
+    let size = batch.batch_size.max(1);
+    if size == 1 {
+        while let Some(it) = rx.recv().await {
+            deliver(&ctx, it.payload, vec![it.permit]);
+        }
+        return;
+    }
+    // a batch goes out when full, or batch_timeout_ms after its first payload
+    let wait = Duration::from_millis(batch.batch_timeout_ms.max(1));
+    let mut buf: Vec<Item> = Vec::with_capacity(size);
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let due = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            m = rx.recv() => match m {
+                Some(it) => {
+                    if buf.is_empty() {
+                        deadline = Some(tokio::time::Instant::now() + wait);
+                    }
+                    buf.push(it);
+                    if buf.len() >= size {
+                        flush(&ctx, &mut buf);
+                        deadline = None;
+                    }
+                }
+                None => {
+                    flush(&ctx, &mut buf);
+                    return;
+                }
+            },
+            _ = due => {
+                flush(&ctx, &mut buf);
+                deadline = None;
+            }
+        }
+    }
+}
+
 impl FireAndForget {
-    /// Create a new fire-and-forget dispatcher.
-    /// Spawns a tokio runtime with a background task that drains the queue.
-    ///
-    /// # Panics
-    /// Panics if the tokio runtime cannot be created.
-    pub fn new(
-        url: String,
-        max_queue: usize,
-        timeout_secs: u64,
-        content_type: String,
-    ) -> Self {
-        Self::with_options(
-            vec![url],
+    /// Start a dispatcher: its runtime thread and HTTP client.
+    pub fn start(cfg: DispatchConfig) -> Result<Self, String> {
+        let max_queue = cfg.max_queue.clamp(1, Semaphore::MAX_PERMITS);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("http-dispatch")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start the dispatcher runtime: {e}"))?;
+        let mut b = reqwest::Client::builder().use_rustls_tls().timeout(cfg.timeout);
+        for c in cfg.ca_certs {
+            b = b.add_root_certificate(c);
+        }
+        let client = b.build().map_err(|e| format!("cannot build the HTTP client: {e}"))?;
+        let n = Counters::default();
+        let ctx = Arc::new(Ctx {
+            client,
+            urls: cfg.urls,
+            content_type: cfg.content_type,
+            headers: cfg.headers,
+            retry: cfg.retry,
+            observer: cfg.observer.clone(),
+            n: n.clone(),
+        });
+        let (tx, rx) = mpsc::channel(max_queue);
+        runtime.spawn(run(ctx, rx, cfg.batch));
+        Ok(FireAndForget {
+            tx,
+            room: Arc::new(Semaphore::new(max_queue)),
             max_queue,
-            timeout_secs,
-            content_type,
-            Vec::new(),
-            RetryConfig::default(),
-        )
+            observer: cfg.observer,
+            _runtime: runtime,
+            sent: Counter::default(),
+            dropped: Counter::default(),
+            failed: n.failed,
+            retried: n.retried,
+            retry_exhausted: n.retry_exhausted,
+            delivered: n.delivered,
+            errors_4xx: n.errors_4xx,
+            errors_5xx: n.errors_5xx,
+            errors_timeout: n.errors_timeout,
+        })
     }
 
-    /// Full-featured constructor with headers, multiple URLs, and retry.
-    /// Batching defaults to off (batch_size=1).
+    pub fn new(url: String, max_queue: usize, timeout_secs: u64, content_type: String) -> Self {
+        Self::with_options(vec![url], max_queue, timeout_secs, content_type,
+            Vec::new(), RetryConfig::default())
+    }
+
     pub fn with_options(
         urls: Vec<String>,
         max_queue: usize,
@@ -185,18 +492,10 @@ impl FireAndForget {
         custom_headers: Vec<(String, String)>,
         retry: RetryConfig,
     ) -> Self {
-        Self::with_all_options(
-            urls,
-            max_queue,
-            timeout_secs,
-            content_type,
-            custom_headers,
-            retry,
-            BatchConfig::default(),
-        )
+        Self::with_all_options(urls, max_queue, timeout_secs, content_type,
+            custom_headers, retry, BatchConfig::default())
     }
 
-    /// Full constructor with headers, multiple URLs, retry, and batching.
     pub fn with_all_options(
         urls: Vec<String>,
         max_queue: usize,
@@ -206,116 +505,46 @@ impl FireAndForget {
         retry: RetryConfig,
         batch: BatchConfig,
     ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<String>(max_queue);
-
-        let runtime = Runtime::new().expect("failed to create tokio runtime");
-
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let urls: Arc<Vec<String>> = Arc::new(urls);
-        let ct = Arc::new(content_type);
-        let headers: Arc<Vec<(String, String)>> = Arc::new(custom_headers);
-        let retry = Arc::new(retry);
-
-        let batch_size = batch.batch_size.max(1);
-        let batch_timeout =
-            std::time::Duration::from_millis(batch.batch_timeout_ms.max(1));
-
-        runtime.spawn(async move {
-            if batch_size <= 1 {
-                // No batching: original behavior
-                while let Some(payload) = rx.recv().await {
-                    send_payload(&client, &urls, &ct, &headers, &retry, payload).await;
-                }
-            } else {
-                // Batching enabled
-                let mut buf: Vec<String> = Vec::with_capacity(batch_size);
-                let mut interval = tokio::time::interval(batch_timeout);
-                interval.set_missed_tick_behavior(
-                    tokio::time::MissedTickBehavior::Delay,
-                );
-                // Consume the first immediate tick
-                interval.tick().await;
-
-                loop {
-                    tokio::select! {
-                        msg = rx.recv() => {
-                            match msg {
-                                Some(payload) => {
-                                    buf.push(payload);
-                                    if buf.len() >= batch_size {
-                                        let batch_payload =
-                                            build_batch_payload(&buf);
-                                        buf.clear();
-                                        send_payload(
-                                            &client, &urls, &ct, &headers,
-                                            &retry, batch_payload,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                None => {
-                                    // Channel closed -- flush remainder
-                                    if !buf.is_empty() {
-                                        let batch_payload =
-                                            build_batch_payload(&buf);
-                                        buf.clear();
-                                        send_payload(
-                                            &client, &urls, &ct, &headers,
-                                            &retry, batch_payload,
-                                        )
-                                        .await;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        _ = interval.tick() => {
-                            if !buf.is_empty() {
-                                let batch_payload = build_batch_payload(&buf);
-                                buf.clear();
-                                send_payload(
-                                    &client, &urls, &ct, &headers,
-                                    &retry, batch_payload,
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        FireAndForget {
-            tx,
-            _runtime: runtime,
-            sent: std::cell::Cell::new(0),
-            dropped: std::cell::Cell::new(0),
-            failed: std::cell::Cell::new(0),
-            retried: std::cell::Cell::new(0),
-            retry_exhausted: std::cell::Cell::new(0),
-        }
+        Self::start(DispatchConfig {
+            urls,
+            max_queue,
+            timeout: Duration::from_secs(timeout_secs),
+            content_type,
+            headers: custom_headers,
+            retry,
+            batch,
+            ca_certs: Vec::new(),
+            observer: None,
+        })
+        .expect("failed to start the dispatcher")
     }
 
-    /// Enqueue a payload for background delivery. Never blocks.
-    /// Returns true if enqueued, false if dropped (queue full).
+    /// Hand `payload` over; false (and counted as dropped) when the
+    /// dispatcher already holds `max_queue` payloads.
     pub fn send(&self, payload: String) -> bool {
-        match self.tx.try_send(payload) {
-            Ok(()) => {
-                self.sent.set(self.sent.get() + 1);
-                true
-            }
-            Err(_) => {
-                self.dropped.set(self.dropped.get() + 1);
-                false
-            }
+        let taken = self.room.clone().try_acquire_owned().ok()
+            .map(|permit| self.tx.try_send(Item { payload, permit }).is_ok())
+            .unwrap_or(false);
+        if taken {
+            self.sent.inc();
+        } else {
+            self.dropped.inc();
         }
+        if let Some(o) = &self.observer {
+            o(if taken { &Event::Accepted } else { &Event::Dropped });
+        }
+        taken
+    }
+
+    /// Payloads held now, queued and in flight.
+    pub fn outstanding(&self) -> u64 {
+        (self.max_queue - self.room.available_permits()) as u64
     }
 }
+
+#[cfg(test)]
+#[path = "async_dispatch_delivery_tests.rs"]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {

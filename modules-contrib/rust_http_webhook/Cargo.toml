@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 opensips-rs = { path = "../rust/sdk" }
 rust-common = { path = "../rust/common" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [build-dependencies]
 opensips-build = { path = "../rust/build-utils" }

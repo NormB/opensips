@@ -1622,6 +1622,7 @@ dependencies = [
  "cc",
  "opensips-build",
  "opensips-rs",
+ "reqwest",
  "rust-common",
 ]
 

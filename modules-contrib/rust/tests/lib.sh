@@ -68,7 +68,8 @@ EOF
 	"$BIN" -F -f "$cfg" -m 64 -M 8 -w "$WORK" > "$WORK/opensips.log" 2>&1 &
 	OPENSIPS_PID=$!
 	local i=0
-	until [ -p "$WORK/mi.fifo" ] && grep -q 'udp_init_listener' "$WORK/opensips.log"; do
+	# ready once MI answers and lists a SIP receiver (any worker count)
+	until [ -p "$WORK/mi.fifo" ] && mi ps 2>/dev/null | grep -q 'SIP receiver'; do
 		kill -0 "$OPENSIPS_PID" 2>/dev/null || { echo "opensips died:"; tail -20 "$WORK/opensips.log"; return 1; }
 		[ $i -ge 100 ] && { echo "opensips did not start"; return 1; }
 		sleep 0.1; i=$((i+1))
