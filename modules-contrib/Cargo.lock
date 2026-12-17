@@ -1594,6 +1594,7 @@ name = "rust-concurrent-calls"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "libc",
  "opensips-build",
  "opensips-rs",
  "rust-common",
