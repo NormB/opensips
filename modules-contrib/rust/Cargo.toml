@@ -15,3 +15,6 @@ reqwest = { version = "0.12", features = ["blocking"] }
 [build-dependencies]
 opensips-build = { path = "build-utils" }
 cc = "1"
+
+[dev-dependencies]
+rust-common = { path = "common" }

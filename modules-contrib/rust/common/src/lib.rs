@@ -35,6 +35,7 @@
 #![allow(clippy::redundant_guards)]
 #![allow(clippy::or_fun_call)]
 
+pub mod docs;
 pub mod http;
 pub mod reload;
 pub mod mi;

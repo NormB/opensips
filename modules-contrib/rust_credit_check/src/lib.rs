@@ -1369,3 +1369,10 @@ mod tests {
         assert!(payload.contains(r#""amount":2.50"#));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn readme_matches_exports() {
+    let d = unsafe { rust_common::docs::readme_drift(&exports, env!("CARGO_MANIFEST_DIR")) };
+    assert!(d.is_empty(), "README.md is out of step with the exports:\n{}", d.join("\n"));
+}

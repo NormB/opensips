@@ -130,3 +130,36 @@ int parse_headers_aux(void *msg, unsigned long long flags, int next) {
     return -1;
 }
 
+
+/* ── MI, PV and command-table stubs ───────────────────────────────────
+ * Reached only when a test links a module's `exports` table (the
+ * README drift tests), which keeps its MI and script handlers alive.
+ * The tests walk the table; they never call a handler. */
+#define STUB_NULL(f) __attribute__((weak)) void *f(void) { return NULL; }
+#define STUB_FAIL(f) __attribute__((weak)) int f(void) { return -1; }
+#define STUB_VOID(f) __attribute__((weak)) void f(void) { }
+STUB_NULL(init_mi_result_object)
+STUB_NULL(init_mi_result_string)
+STUB_NULL(init_mi_error_extra)
+STUB_NULL(add_mi_object)
+STUB_NULL(add_mi_array)
+STUB_FAIL(add_mi_number)
+STUB_FAIL(add_mi_string)
+STUB_FAIL(add_mi_bool)
+STUB_NULL(find_cmd_export_t)
+STUB_FAIL(fix_cmd)
+STUB_FAIL(get_cmd_fixups)
+STUB_FAIL(free_cmd_fixups)
+STUB_VOID(free_transformation)
+STUB_FAIL(parse_headers)
+STUB_VOID(pv_elem_free_all)
+STUB_FAIL(pv_parse_format)
+STUB_NULL(pv_parse_spec)
+STUB_FAIL(pv_printf)
+STUB_FAIL(pv_set_value)
+STUB_NULL(anchor_lump)
+STUB_FAIL(del_lump)
+STUB_NULL(find_param_export)
+STUB_NULL(insert_new_lump_before)
+STUB_FAIL(parse_supported_body)
+STUB_FAIL(try_get_mi_string_param)
