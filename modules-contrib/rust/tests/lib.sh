@@ -5,7 +5,8 @@
 #     mi <command> [json-params]    # prints the JSON-RPC result
 #     stop_opensips
 # The cfg header (listener, mpath, mi_fifo, core modules) is added here.
-# Everything lives in a private work directory, removed on exit.
+# Everything lives in a private work directory, removed on exit (kept
+# with KEEP_WORK=1, for a look at the logs).
 
 TOP=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 BIN="$TOP/opensips"
@@ -20,7 +21,7 @@ cleanup() {
 	[ -n "$OPENSIPS_PID" ] && kill "$OPENSIPS_PID" 2>/dev/null
 	for p in "${BG_PIDS[@]}"; do kill "$p" 2>/dev/null; done
 	wait 2>/dev/null
-	rm -rf "$WORK"
+	if [ -n "${KEEP_WORK:-}" ]; then echo "work dir kept: $WORK"; else rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
 
