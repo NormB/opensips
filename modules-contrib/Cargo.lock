@@ -1569,10 +1569,12 @@ dependencies = [
 name = "rust-acl"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "opensips-build",
  "opensips-rs",
  "regex",
  "rust-common",
+ "serde_json",
  "sqlx",
  "tokio",
 ]

@@ -90,24 +90,28 @@
 #![allow(clippy::redundant_guards)]
 #![allow(clippy::or_fun_call)]
 
+mod shared;
+
+use opensips_rs::shm_table::TableError;
+use shared::{List, Shared, Source, SOURCES};
+
 use opensips_rs::command::CommandFunctionParam;
 use opensips_rs::param::{Integer, ModString};
 use opensips_rs::sys;
 use opensips_rs::{cstr_lit, opensips_log};
 use rust_common::cidr::CidrRange;
 use rust_common::event;
-use rust_common::mi::Stats;
 use rust_common::mi_resp::{MiObject, mi_error};
 use rust_common::stat::{StatVar, StatVarOpaque};
 use rust_common::glob;
 use rust_common::reload::{default_line_parser, FileLoader};
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 // Native statistics -- cross-worker, aggregated by OpenSIPS core.
 static STAT_CHECKED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
@@ -115,6 +119,7 @@ static STAT_ALLOWED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mu
 static STAT_BLOCKED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
 static STAT_RELOADS: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
 static STAT_AUTO_BLOCKED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
+static STAT_AUTO_ALLOWED: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
 static STAT_ENTRIES_BLOCKLIST: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
 static STAT_ENTRIES_ALLOWLIST: AtomicPtr<StatVarOpaque> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -123,10 +128,6 @@ use opensips_rs::stat_flags::NO_RESET as STAT_NO_RESET;
 
 use regex::Regex;
 
-#[cfg(feature = "database")]
-use sqlx;
-#[cfg(feature = "database")]
-use tokio;
 
 // ── Module parameters ────────────────────────────────────────────
 
@@ -156,6 +157,12 @@ static TRACK_COUNTERS: ModString = ModString::new();
 /// INT_PARAM 2026-04-17 to match rust_concurrent_calls / rust_sst /
 /// rust_http_webhook / rust_refer_handler. Config must be unquoted: `1`, not `"1"`.
 static PUBLISH_EVENTS: Integer = Integer::with_default(0);
+
+/// Room for auto_block() and for auto_allow() entries (each).
+static MAX_AUTO_ENTRIES: Integer = Integer::with_default(4096);
+
+/// Room for per-entry hit counters (track_counters).
+static MAX_TRACKED_ENTRIES: Integer = Integer::with_default(1024);
 
 /// Access policy for check_access(): "allowlist-first", "blocklist-first",
 /// "allowlist-only", or "blocklist-only" (default: "allowlist-first").
@@ -401,15 +408,6 @@ fn build_acl_data(entries: &[String], mode: &str) -> AclData {
     }
 }
 
-/// Check a primary AclData plus an optional typed AclData.
-fn check_with_typed(primary: &AclData, typed: Option<&TypedAcl>, value: &str) -> bool {
-    if let Some(t) = typed {
-        if check_acl_data(&t.data, value) {
-            return true;
-        }
-    }
-    check_acl_data(primary, value)
-}
 
 /// Check a primary AclData plus ALL typed AclData (for untyped check functions).
 fn check_all(
@@ -425,19 +423,6 @@ fn check_all(
         || domain.is_some_and(|t| check_acl_data(&t.data, value))
 }
 
-/// Check an optional primary AclData plus an optional typed AclData.
-fn check_optional_with_typed(
-    primary: Option<&AclData>,
-    typed: Option<&TypedAcl>,
-    value: &str,
-) -> bool {
-    if let Some(t) = typed {
-        if check_acl_data(&t.data, value) {
-            return true;
-        }
-    }
-    primary.is_some_and(|data| check_acl_data(data, value))
-}
 
 /// Check an optional primary AclData plus ALL typed AclData.
 fn check_optional_all(
@@ -453,69 +438,25 @@ fn check_optional_all(
         || domain.is_some_and(|t| check_acl_data(&t.data, value))
 }
 
-// ── Auto-entry with TTL expiry ──────────────────────────────────
-
-struct AutoEntry {
-    expires: Instant,
-}
-
-/// Check if an auto-entry map contains a non-expired entry.
-fn check_auto(map: &HashMap<String, AutoEntry>, value: &str) -> bool {
-    matches!(map.get(value), Some(entry) if entry.expires > Instant::now())
-}
-
-/// Insert a temporary entry with TTL in seconds.
-fn auto_insert(map: &mut HashMap<String, AutoEntry>, value: &str, ttl_secs: u64) {
-    map.insert(value.to_string(), AutoEntry {
-        expires: Instant::now() + std::time::Duration::from_secs(ttl_secs),
-    });
-}
-
-/// Purge expired entries from an auto map.
-fn purge_expired(map: &mut HashMap<String, AutoEntry>) {
-    let now = Instant::now();
-    map.retain(|_, entry| entry.expires > now);
-}
-
-/// Purge auto maps if they exceed a size threshold, preventing unbounded growth.
-/// Called from ACL check paths to ensure cleanup even when auto_block/auto_allow
-/// are not actively called.
-fn maybe_purge_auto(auto_blocked: &mut HashMap<String, AutoEntry>,
-                    auto_allowed: &mut HashMap<String, AutoEntry>) {
-    const PURGE_THRESHOLD: usize = 1024;
-    if auto_blocked.len() > PURGE_THRESHOLD {
-        purge_expired(auto_blocked);
-    }
-    if auto_allowed.len() > PURGE_THRESHOLD {
-        purge_expired(auto_allowed);
-    }
-}
-
-// ── Shared-memory per-entry hit counters ─────────────────────────
+// ── Shared state ────────────────────────────────────────────────
 //
-// OpenSIPS UDP workers are separate processes. A per-worker HashMap
-// of hit counters is invisible to the MI process (rank -2), so
-// `rust_acl:blocklist_show` would always report 0 hits even when
-// aggregate `rust_acl:blocked` climbs. The fix is to keep the
-// counters in OpenSIPS shared memory, with atomic increments.
-//
-// Allocation happens once in `mod_init` (pre-fork); after fork every
-// worker sees the same physical pages. `fetch_add(1, Relaxed)` on an
-// `AtomicU64` compiles to a single CPU atomic instruction that is
-// safe across processes backed by the same shared memory.
+// OpenSIPS workers are separate processes: what one worker learns must
+// live in shared memory (`shared.rs`), allocated in mod_init before the
+// fork. The lists from files stay per process (they are read-only), and
+// a reload anywhere bumps a generation number in shared memory, which
+// every process compares before its next check, reloading its copy.
 
-// Extern shims provided by the opensips-rs SDK shim.c
-// (available when linked against either shim.c in production or
-// test_stubs.c during `cargo test --lib`).
+static SHARED: OnceLock<Shared> = OnceLock::new();
+
+/// The list sizes counted in mod_init, for the entries_* gauges.
+static STARTUP_ENTRIES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
 #[cfg(not(test))]
 extern "C" {
     fn opensips_rs_shm_malloc(size: std::ffi::c_ulong) -> *mut c_void;
 }
 
-// During `cargo test --lib` the OpenSIPS shm allocator and its global
-// locks are not initialized, so calling `shm_malloc()` via shim.c
-// would SIGBUS. Substitute libc calloc, which gives us zero-
-// initialized memory adequate for single-process unit testing.
+// No OpenSIPS shared memory in `cargo test --lib`: plain calloc.
 #[cfg(test)]
 unsafe fn opensips_rs_shm_malloc(size: std::ffi::c_ulong) -> *mut c_void {
     extern "C" {
@@ -524,209 +465,86 @@ unsafe fn opensips_rs_shm_malloc(size: std::ffi::c_ulong) -> *mut c_void {
     calloc(1, size)
 }
 
-const SHM_COUNTER_CAPACITY: usize = 8;
-const SHM_COUNTER_KEY_MAX: usize = 128;
-
-/// Slot state values for `ShmCounterSlot::state`.
-const SLOT_EMPTY: u8 = 0;
-const SLOT_WRITING: u8 = 1;
-const SLOT_READY: u8 = 2;
-
-#[repr(C, align(8))]
-struct ShmCounterSlot {
-    hits: AtomicU64,                    // 8-byte aligned
-    key_len: AtomicUsize,               // 8 bytes
-    state: AtomicU8,                    // 1 byte
-    _pad: [u8; 7],                      // round to 8-byte boundary
-    key: [u8; SHM_COUNTER_KEY_MAX],     // 128 bytes
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
-#[repr(C, align(8))]
-struct ShmCounterTable {
-    slots: [ShmCounterSlot; SHM_COUNTER_CAPACITY],
+/// Seconds between purges of expired auto entries.
+const PURGE_EVERY: i64 = 30;
+
+/// Whether `value` is in an auto list (and not expired).
+fn auto_has(list: List, value: &str) -> bool {
+    SHARED.get().is_some_and(|s| {
+        let n = now();
+        s.maybe_purge(n, PURGE_EVERY);
+        s.auto_has(list, value.as_bytes(), n)
+    })
 }
 
-/// Pointer to the shared-memory counter table. Set once during
-/// `mod_init` before fork; null before init.
-static SHM_COUNTERS: AtomicPtr<ShmCounterTable> = AtomicPtr::new(ptr::null_mut());
-
-/// FNV-1a 64-bit hash (same mixing constants as rust_concurrent_calls).
-#[inline(always)]
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100_0000_01b3);
-    }
-    h
-}
-
-/// Allocate the shared-memory counter table via `shm_malloc`.
-/// Call from `mod_init` (pre-fork). Returns false on allocation failure.
-fn shm_counters_init() -> bool {
-    if !SHM_COUNTERS.load(Ordering::Acquire).is_null() {
-        return true;
-    }
-    let size = std::mem::size_of::<ShmCounterTable>() as std::ffi::c_ulong;
-    let raw = unsafe { opensips_rs_shm_malloc(size) } as *mut ShmCounterTable;
-    if raw.is_null() {
-        return false;
-    }
-    // Zero-initialize (shm_malloc does not guarantee zeroing on all
-    // OpenSIPS allocators — e.g. F_MALLOC returns uninitialized frags).
-    unsafe {
-        ptr::write_bytes(raw as *mut u8, 0, size as usize);
-    }
-    SHM_COUNTERS.store(raw, Ordering::Release);
-    true
-}
-
-#[inline]
-fn shm_counters() -> Option<&'static ShmCounterTable> {
-    let p = SHM_COUNTERS.load(Ordering::Acquire);
-    if p.is_null() { None } else { Some(unsafe { &*p }) }
-}
-
-/// Find or allocate a slot for `entry`. Returns a reference to the
-/// hit counter, or `None` if the table is full or the key is too long.
-fn shm_counter_slot(entry: &str) -> Option<&'static AtomicU64> {
-    let table = shm_counters()?;
-    let key = entry.as_bytes();
-    if key.is_empty() || key.len() > SHM_COUNTER_KEY_MAX {
-        return None;
-    }
-    let cap = SHM_COUNTER_CAPACITY;
-    let mut idx = (fnv1a64(key) as usize) % cap;
-    for _ in 0..cap {
-        let slot = &table.slots[idx];
-        let state = slot.state.load(Ordering::Acquire);
-        if state == SLOT_READY {
-            // Compare keys
-            if slot.key_len.load(Ordering::Acquire) == key.len()
-                && slot.key[..key.len()] == *key
-            {
-                return Some(&slot.hits);
-            }
-            idx = (idx + 1) % cap;
-            continue;
-        }
-        if state == SLOT_EMPTY {
-            // Try to claim this slot for a new insertion.
-            match slot.state.compare_exchange(
-                SLOT_EMPTY,
-                SLOT_WRITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    // We own the slot — write key and publish.
-                    unsafe {
-                        // Safety: we are the sole writer between claim and
-                        // publish; readers spin-wait on SLOT_WRITING below.
-                        let key_ptr = slot.key.as_ptr() as *mut u8;
-                        ptr::copy_nonoverlapping(key.as_ptr(), key_ptr, key.len());
-                    }
-                    slot.key_len.store(key.len(), Ordering::Release);
-                    // hits is already 0 (shm was zeroed at init).
-                    slot.state.store(SLOT_READY, Ordering::Release);
-                    return Some(&slot.hits);
-                }
-                Err(_) => {
-                    // Another worker claimed it — re-inspect this slot.
-                    continue;
-                }
-            }
-        }
-        // SLOT_WRITING: spin briefly, then re-check.
-        std::hint::spin_loop();
-    }
-    None
-}
-
-/// Increment the hit counter for `entry` in shared memory.
-/// Silently no-ops if the shm counter table was not initialized.
-fn counter_increment(entry: &str) {
-    if let Some(h) = shm_counter_slot(entry) {
-        h.fetch_add(1, Ordering::Relaxed);
+fn count_hit(entry: Option<String>) {
+    if let (Some(e), Some(s)) = (entry, SHARED.get()) {
+        s.hit(e.as_bytes());
     }
 }
 
-/// Look up the hit count for `entry` (0 if unseen).
 fn counter_get(entry: &str) -> u64 {
-    let Some(table) = shm_counters() else { return 0; };
-    let key = entry.as_bytes();
-    if key.is_empty() || key.len() > SHM_COUNTER_KEY_MAX {
-        return 0;
-    }
-    let cap = SHM_COUNTER_CAPACITY;
-    let mut idx = (fnv1a64(key) as usize) % cap;
-    for _ in 0..cap {
-        let slot = &table.slots[idx];
-        let state = slot.state.load(Ordering::Acquire);
-        if state == SLOT_EMPTY {
-            return 0;
-        }
-        if state == SLOT_READY
-            && slot.key_len.load(Ordering::Acquire) == key.len()
-            && slot.key[..key.len()] == *key
-        {
-            return slot.hits.load(Ordering::Relaxed);
-        }
-        idx = (idx + 1) % cap;
-    }
-    0
+    SHARED.get().map_or(0, |s| s.hits(entry.as_bytes()))
 }
 
-/// Snapshot all (key, count) pairs from the shm table into a Vec.
-/// Only includes slots with hits > 0 to keep output tidy.
-fn counter_snapshot() -> Vec<(String, u64)> {
-    let Some(table) = shm_counters() else { return Vec::new(); };
-    let mut out: Vec<(String, u64)> = Vec::new();
-    for slot in table.slots.iter() {
-        if slot.state.load(Ordering::Acquire) != SLOT_READY {
-            continue;
-        }
-        let klen = slot.key_len.load(Ordering::Acquire);
-        if klen == 0 || klen > SHM_COUNTER_KEY_MAX {
-            continue;
-        }
-        let hits = slot.hits.load(Ordering::Relaxed);
-        if hits == 0 {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(&slot.key[..klen]) {
-            out.push((s.to_string(), hits));
-        }
-    }
-    out
-}
-
-/// Get top-N entries by match count, returned as JSON.
+/// The `n` most hit entries, as a JSON array.
 fn top_n_entries(n: usize) -> String {
-    let mut entries = counter_snapshot();
-    entries.sort_by(|a, b| b.1.cmp(&a.1));
-    entries.truncate(n);
-    let items: Vec<String> = entries
-        .iter()
-        .map(|(k, v)| format!(r#"{{"entry":"{}","count":{}}}"#,
-            k.replace('"', r#"\""#), v))
+    let top = SHARED.get().map(|s| s.top(n)).unwrap_or_default();
+    let items: Vec<_> = top
+        .into_iter()
+        .map(|(k, v)| serde_json::json!({ "entry": String::from_utf8_lossy(&k), "count": v }))
         .collect();
-    format!("[{}]", items.join(","))
+    serde_json::Value::Array(items).to_string()
 }
 
-/// Find the matching entry in either a typed ACL file or the generic
-/// blocklist, whichever matches first. Mirrors `check_with_typed`.
-fn find_matching_entry_typed(
-    primary: &AclData,
-    typed: Option<&TypedAcl>,
-    value: &str,
-) -> Option<String> {
-    if let Some(t) = typed {
-        if let Some(m) = find_matching_entry(&t.data, value) {
-            return Some(m);
-        }
+// ── Statistics helpers ───────────────────────────────────────────
+
+fn stat(s: &AtomicPtr<StatVarOpaque>) -> Option<StatVar> {
+    StatVar::from_raw(s.load(Ordering::Relaxed))
+}
+
+fn inc(s: &AtomicPtr<StatVarOpaque>) {
+    if let Some(v) = stat(s) {
+        v.inc();
     }
-    find_matching_entry(primary, value)
+}
+
+/// Set a gauge (statistics only add).
+fn set_gauge(s: &AtomicPtr<StatVarOpaque>, value: usize) {
+    if let Some(v) = stat(s) {
+        let delta = value as i64 - v.get() as i64;
+        v.update(delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+    }
+}
+
+const STATS: [(&str, &AtomicPtr<StatVarOpaque>); 8] = [
+    ("checked", &STAT_CHECKED),
+    ("allowed", &STAT_ALLOWED),
+    ("blocked", &STAT_BLOCKED),
+    ("reloads", &STAT_RELOADS),
+    ("auto_blocked", &STAT_AUTO_BLOCKED),
+    ("auto_allowed", &STAT_AUTO_ALLOWED),
+    ("entries_blocklist", &STAT_ENTRIES_BLOCKLIST),
+    ("entries_allowlist", &STAT_ENTRIES_ALLOWLIST),
+];
+
+fn stat_values() -> Vec<(&'static str, u64)> {
+    STATS.iter().map(|(n, p)| (*n, stat(p).map_or(0, |v| v.get()))).collect()
+}
+
+fn publish(event_name: &str, pairs: &[(&str, &str)]) {
+    if !event::is_enabled() {
+        return;
+    }
+    let quoted: Vec<(&str, String)> = pairs.iter().map(|(k, v)| (*k, event::json_str(v))).collect();
+    let refs: Vec<(&str, &str)> = quoted.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    opensips_log!(NOTICE, "rust_acl", "EVENT {} {}", event_name, event::format_payload(&refs));
 }
 
 /// Find matching entry string for counter tracking.
@@ -773,7 +591,7 @@ fn find_matching_entry(data: &AclData, value: &str) -> Option<String> {
     }
 }
 
-// ── Per-worker state ─────────────────────────────────────────────
+// ── Per-process state ────────────────────────────────────────────
 
 struct WorkerState {
     blocklist: AclData,
@@ -788,12 +606,11 @@ struct WorkerState {
     allowlist_ip: Option<TypedAcl>,
     allowlist_ua: Option<TypedAcl>,
     allowlist_domain: Option<TypedAcl>,
-    auto_blocked: HashMap<String, AutoEntry>,
-    auto_allowed: HashMap<String, AutoEntry>,
-    stats: Stats,
     mode: String,
     track_counters: bool,
     access_policy: AccessPolicy,
+    /// The shared generations this process's lists are at.
+    seen: [u64; 3],
     // Database integration (only with `database` feature)
     #[cfg(feature = "database")]
     db_blocklist: Option<AclData>,
@@ -803,6 +620,8 @@ struct WorkerState {
     db_pool: Option<sqlx::AnyPool>,
     #[cfg(feature = "database")]
     db_runtime: Option<tokio::runtime::Runtime>,
+    #[cfg(feature = "database")]
+    db_loaded: i64,
 }
 
 thread_local! {
@@ -1025,10 +844,47 @@ unsafe extern "C" fn mod_init() -> c_int {
     // Initialize per-entry shm hit counters (pre-fork). All UDP workers and
     // the MI process (rank -2) inherit the same pointer after fork, so
     // MI reads see the aggregate state that workers incremented.
-    if !shm_counters_init() {
-        opensips_log!(ERR, "rust_acl",
-            "failed to allocate shared-memory hit counter table");
+    let (auto_cap, hits_cap) = (MAX_AUTO_ENTRIES.get(), MAX_TRACKED_ENTRIES.get());
+    if auto_cap <= 0 || hits_cap <= 0 {
+        opensips_log!(ERR, "rust_acl", "max_auto_entries and max_tracked_entries must be positive");
         return -1;
+    }
+    let (auto_cap, hits_cap) = (auto_cap as usize, hits_cap as usize);
+    let sizes = Shared::region_bytes(auto_cap, hits_cap);
+    let regions = sizes.map(|n| unsafe { opensips_rs_shm_malloc(n as std::ffi::c_ulong) }.cast::<u8>());
+    if regions.iter().any(|r| r.is_null()) {
+        opensips_log!(ERR, "rust_acl", "out of shared memory");
+        return -1;
+    }
+    let _ = SHARED.set(unsafe { Shared::init_in(regions, auto_cap, hits_cap) });
+
+    // the list sizes, as the workers will load them
+    let count = |params: &[&ModString]| -> Result<usize, String> {
+        let mut n = 0;
+        for p in params {
+            if let Some(path) = unsafe { p.get_value() }.filter(|v| !v.is_empty()) {
+                let l = FileLoader::new(path, default_line_parser, build_vec).map_err(|e| format!("cannot load {path}: {e}"))?;
+                n += l.get().len();
+            }
+        }
+        Ok(n)
+    };
+    match (
+        count(&[&BLOCKLIST_FILE, &BLOCKLIST_IP_FILE, &BLOCKLIST_UA_FILE, &BLOCKLIST_DOMAIN_FILE]),
+        count(&[&ALLOWLIST_FILE, &ALLOWLIST_IP_FILE, &ALLOWLIST_UA_FILE, &ALLOWLIST_DOMAIN_FILE]),
+    ) {
+        (Ok(b), Ok(a)) => {
+            // statistics are registered after mod_init: set by rank 1
+            STARTUP_ENTRIES[0].store(b, Ordering::Relaxed);
+            STARTUP_ENTRIES[1].store(a, Ordering::Relaxed);
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            opensips_log!(ERR, "rust_acl", "{}", e);
+            return -1;
+        }
+    }
+    if PUBLISH_EVENTS.get() != 0 {
+        event::set_enabled(true);
     }
 
     0
@@ -1039,6 +895,10 @@ unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
     // handles MI commands via httpd.
     if rank < 1 && rank != -2 {
         return 0;
+    }
+    if rank == 1 {
+        set_gauge(&STAT_ENTRIES_BLOCKLIST, STARTUP_ENTRIES[0].load(Ordering::Relaxed));
+        set_gauge(&STAT_ENTRIES_ALLOWLIST, STARTUP_ENTRIES[1].load(Ordering::Relaxed));
     }
 
     let file = match BLOCKLIST_FILE.get_value() {
@@ -1115,11 +975,6 @@ unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
         Err(e) => { opensips_log!(ERR, "rust_acl", "{}", e); return -1; }
     };
 
-    let stats = Stats::new("rust_acl",
-        &["checked", "blocked", "allowed", "auto_blocked", "auto_allowed",
-          "entries_blocklist", "entries_allowlist", "reloads"]);
-    stats.set("entries_blocklist", blocklist_count as u64);
-    stats.set("entries_allowlist", allowlist_count as u64);
 
     let track_counters = unsafe { TRACK_COUNTERS.get_value() }
         .is_some_and(|v| v == "1");
@@ -1151,7 +1006,7 @@ unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
                 };
 
                 // Install the any driver(s)
-                let _ = rt.block_on(async {
+                rt.block_on(async {
                     sqlx::any::install_default_drivers();
                 });
 
@@ -1218,12 +1073,10 @@ unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
             allowlist_ip,
             allowlist_ua,
             allowlist_domain,
-            auto_blocked: HashMap::new(),
-            auto_allowed: HashMap::new(),
-            stats,
             mode,
             track_counters,
             access_policy,
+            seen: SHARED.get().map_or([0; 3], |sh| SOURCES.map(|x| sh.generation(x))),
             #[cfg(feature = "database")]
             db_blocklist,
             #[cfg(feature = "database")]
@@ -1232,6 +1085,8 @@ unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
             db_pool,
             #[cfg(feature = "database")]
             db_runtime,
+            #[cfg(feature = "database")]
+            db_loaded: now(),
         });
     });
 
@@ -1245,414 +1100,233 @@ unsafe extern "C" fn mod_destroy() {
     opensips_log!(INFO, "rust_acl", "module destroyed");
 }
 
-// ── Script function: check_blocklist(value) — checks ALL blocklist files ──
+// ── Reloads ──────────────────────────────────────────────────────
 
-unsafe extern "C" fn w_check_blocklist(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_blocklist: missing or invalid parameter");
-                return -2;
-            }
+/// Reload this process's blocklist files; the total entry count.
+fn reload_block(s: &mut WorkerState) -> Result<usize, String> {
+    let mut total = s.blocklist_loader.reload().map_err(|e| format!("blocklist reload failed: {e}"))?;
+    s.blocklist = build_acl_data(&s.blocklist_loader.get(), &s.mode);
+    for (t, label) in [
+        (&mut s.blocklist_ip, "blocklist_ip"),
+        (&mut s.blocklist_ua, "blocklist_ua"),
+        (&mut s.blocklist_domain, "blocklist_domain"),
+    ] {
+        if let Some(t) = t {
+            total += reload_typed(t, &s.mode, label)?;
+        }
+    }
+    Ok(total)
+}
+
+/// Reload this process's allowlist files; the total entry count.
+fn reload_allow(s: &mut WorkerState) -> Result<usize, String> {
+    let mut total = 0;
+    if let Some(loader) = s.allowlist_loader.as_ref() {
+        total = loader.reload().map_err(|e| format!("allowlist reload failed: {e}"))?;
+        s.allowlist = Some(build_acl_data(&loader.get(), &s.mode));
+    }
+    for (t, label) in [
+        (&mut s.allowlist_ip, "allowlist_ip"),
+        (&mut s.allowlist_ua, "allowlist_ua"),
+        (&mut s.allowlist_domain, "allowlist_domain"),
+    ] {
+        if let Some(t) = t {
+            total += reload_typed(t, &s.mode, label)?;
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(feature = "database")]
+fn reload_db(s: &mut WorkerState) -> Result<(), String> {
+    let (Some(pool), Some(rt)) = (s.db_pool.as_ref(), s.db_runtime.as_ref()) else {
+        return Ok(());
+    };
+    let table = unsafe { DB_TABLE.get_value() }.unwrap_or("address");
+    let bl_grp: i64 = unsafe { DB_BLOCKLIST_GROUP.get_value() }.unwrap_or("1").parse().unwrap_or(1);
+    let al_grp: i64 = unsafe { DB_ALLOWLIST_GROUP.get_value() }.unwrap_or("2").parse().unwrap_or(2);
+    let (bl, al) = db_load_entries(pool, rt, table, bl_grp, al_grp).map_err(|e| format!("database reload failed: {e}"))?;
+    s.db_blocklist = (!bl.is_empty()).then(|| merge_db_entries(&bl));
+    s.db_allowlist = (!al.is_empty()).then(|| merge_db_entries(&al));
+    s.db_loaded = now();
+    opensips_log!(DBG, "rust_acl", "database lists: {} blocklist + {} allowlist entries", bl.len(), al.len());
+    Ok(())
+}
+
+#[cfg(not(feature = "database"))]
+fn reload_db(_s: &mut WorkerState) -> Result<(), String> {
+    Ok(())
+}
+
+/// Catch up with the reloads other processes made.
+fn sync(s: &mut WorkerState) {
+    let Some(sh) = SHARED.get() else { return };
+    for src in SOURCES {
+        let g = sh.generation(src);
+        if g == s.seen[src as usize] {
+            continue;
+        }
+        s.seen[src as usize] = g;
+        let r = match src {
+            Source::BlockFiles => reload_block(s).map(drop),
+            Source::AllowFiles => reload_allow(s).map(drop),
+            Source::Database => reload_db(s),
         };
-
-        WORKER.with(|w| {
-            let mut borrow = w.borrow_mut();
-            match borrow.as_mut() {
-                Some(state) => {
-                    maybe_purge_auto(&mut state.auto_blocked, &mut state.auto_allowed);
-                    state.stats.inc("checked");
-                    if let Some(s) = StatVar::from_raw(STAT_CHECKED.load(Ordering::Relaxed)) { s.inc(); }
-
-                    let blocked = check_all(
-                        &state.blocklist,
-                        state.blocklist_ip.as_ref(),
-                        state.blocklist_ua.as_ref(),
-                        state.blocklist_domain.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_blocked, value);
-
-                    if blocked {
-                        if state.track_counters {
-                            if let Some(entry) = find_matching_entry(&state.blocklist, value) {
-                                counter_increment(&entry);
-                            }
-                        }
-                        state.stats.inc("blocked");
-                        if let Some(s) = StatVar::from_raw(STAT_BLOCKED.load(Ordering::Relaxed)) { s.inc(); }
-                        // Publish E_ACL_BLOCKED event
-                        if event::is_enabled() {
-                            let payload = event::format_payload(&[
-                                ("value", &event::json_str(value)),
-                                ("source", &event::json_str("blocklist")),
-                            ]);
-                            opensips_log!(NOTICE, "rust_acl", "EVENT E_ACL_BLOCKED {}", payload);
-                        }
-                        -1
-                    } else {
-                        state.stats.inc("allowed");
-                        if let Some(s) = StatVar::from_raw(STAT_ALLOWED.load(Ordering::Relaxed)) { s.inc(); }
-                        1
-                    }
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
+        if let Err(e) = r {
+            opensips_log!(ERR, "rust_acl", "{}: keeping the previous lists", e);
+        }
+    }
+    #[cfg(feature = "database")]
+    {
+        let every: i64 = unsafe { DB_RELOAD_INTERVAL.get_value() }.unwrap_or("0").parse().unwrap_or(0);
+        if every > 0 && s.db_pool.is_some() && now() - s.db_loaded >= every {
+            if let Err(e) = reload_db(s) {
+                s.db_loaded = now();
+                opensips_log!(ERR, "rust_acl", "{}: keeping the previous lists", e);
             }
-        })
+        }
+    }
+}
+
+/// Run `f` on this process's lists, once they are current.
+fn with_state<R>(err: R, f: impl FnOnce(&mut WorkerState) -> R) -> R {
+    WORKER.with(|w| match w.borrow_mut().as_mut() {
+        Some(s) => {
+            sync(s);
+            f(s)
+        }
+        None => {
+            opensips_log!(ERR, "rust_acl", "ACL not initialized in this process");
+            err
+        }
     })
 }
 
-// ── Script function: check_blocklist_ip(ip) — checks IP blocklist + generic ──
-
-unsafe extern "C" fn w_check_blocklist_ip(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_blocklist_ip: missing or invalid parameter");
-                return -2;
-            }
+/// A reload command (script or MI): reload here, then have every other
+/// process reload. The list's new entry count.
+fn reload_command(src: Source) -> Result<usize, String> {
+    let sh = SHARED.get().ok_or("not initialized")?;
+    let n = with_state(Err("not initialized".to_string()), |s| {
+        let n = match src {
+            Source::AllowFiles => reload_allow(s)?,
+            _ => reload_block(s)?,
         };
+        s.seen[src as usize] = sh.bump(src);
+        Ok(n)
+    })?;
+    let gauge = if src == Source::AllowFiles { &STAT_ENTRIES_ALLOWLIST } else { &STAT_ENTRIES_BLOCKLIST };
+    set_gauge(gauge, n);
+    inc(&STAT_RELOADS);
+    opensips_log!(INFO, "rust_acl", "{} reloaded: {} entries", if src == Source::AllowFiles { "allowlist" } else { "blocklist" }, n);
+    Ok(n)
+}
 
-        WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    state.stats.inc("checked");
-                    if let Some(s) = StatVar::from_raw(STAT_CHECKED.load(Ordering::Relaxed)) { s.inc(); }
-                    let blocked = check_with_typed(
-                        &state.blocklist,
-                        state.blocklist_ip.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_blocked, value);
+// ── Checks ───────────────────────────────────────────────────────
 
-                    if blocked {
-                        if state.track_counters {
-                            if let Some(entry) = find_matching_entry_typed(
-                                &state.blocklist,
-                                state.blocklist_ip.as_ref(),
-                                value,
-                            ) {
-                                counter_increment(&entry);
-                            }
-                        }
-                        state.stats.inc("blocked");
-                        if let Some(s) = StatVar::from_raw(STAT_BLOCKED.load(Ordering::Relaxed)) { s.inc(); }
-                        -1
-                    } else {
-                        state.stats.inc("allowed");
-                        if let Some(s) = StatVar::from_raw(STAT_ALLOWED.load(Ordering::Relaxed)) { s.inc(); }
-                        1
-                    }
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
+#[derive(Clone, Copy)]
+enum Typed {
+    All,
+    Ip,
+    Ua,
+    Domain,
+}
+
+fn typed_of<'a>(ip: &'a Option<TypedAcl>, ua: &'a Option<TypedAcl>, domain: &'a Option<TypedAcl>, t: Typed) -> Vec<&'a TypedAcl> {
+    match t {
+        Typed::All => [ip, ua, domain].into_iter().flatten().collect(),
+        Typed::Ip => ip.iter().collect(),
+        Typed::Ua => ua.iter().collect(),
+        Typed::Domain => domain.iter().collect(),
+    }
+}
+
+/// Whether `value` matches the files of a list: the typed ones given,
+/// then the generic one.
+fn in_files(generic: Option<&AclData>, typed: &[&TypedAcl], value: &str) -> bool {
+    typed.iter().any(|t| check_acl_data(&t.data, value)) || generic.is_some_and(|g| check_acl_data(g, value))
+}
+
+/// The entry `value` matched, for its hit counter.
+fn matching_entry(generic: Option<&AclData>, typed: &[&TypedAcl], value: &str) -> Option<String> {
+    typed
+        .iter()
+        .find_map(|t| find_matching_entry(&t.data, value))
+        .or_else(|| generic.and_then(|g| find_matching_entry(g, value)))
+}
+
+fn check_block(value: &str, t: Typed) -> c_int {
+    with_state(-2, |s| {
+        inc(&STAT_CHECKED);
+        let typed = typed_of(&s.blocklist_ip, &s.blocklist_ua, &s.blocklist_domain, t);
+        if in_files(Some(&s.blocklist), &typed, value) {
+            if s.track_counters {
+                count_hit(matching_entry(Some(&s.blocklist), &typed, value));
             }
-        })
+        } else if !auto_has(List::Block, value) {
+            inc(&STAT_ALLOWED);
+            return 1;
+        }
+        inc(&STAT_BLOCKED);
+        publish("E_ACL_BLOCKED", &[("value", value), ("source", "blocklist")]);
+        -1
     })
 }
 
-// ── Script function: check_blocklist_ua(ua) — checks UA blocklist + generic ──
-
-unsafe extern "C" fn w_check_blocklist_ua(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_blocklist_ua: missing or invalid parameter");
-                return -2;
+fn check_allow(value: &str, t: Typed) -> c_int {
+    with_state(-2, |s| {
+        let typed = typed_of(&s.allowlist_ip, &s.allowlist_ua, &s.allowlist_domain, t);
+        if in_files(s.allowlist.as_ref(), &typed, value) {
+            if s.track_counters {
+                count_hit(matching_entry(s.allowlist.as_ref(), &typed, value));
             }
-        };
-
-        WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    state.stats.inc("checked");
-                    if let Some(s) = StatVar::from_raw(STAT_CHECKED.load(Ordering::Relaxed)) { s.inc(); }
-                    let blocked = check_with_typed(
-                        &state.blocklist,
-                        state.blocklist_ua.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_blocked, value);
-
-                    if blocked {
-                        if state.track_counters {
-                            if let Some(entry) = find_matching_entry_typed(
-                                &state.blocklist,
-                                state.blocklist_ua.as_ref(),
-                                value,
-                            ) {
-                                counter_increment(&entry);
-                            }
-                        }
-                        state.stats.inc("blocked");
-                        if let Some(s) = StatVar::from_raw(STAT_BLOCKED.load(Ordering::Relaxed)) { s.inc(); }
-                        -1
-                    } else {
-                        state.stats.inc("allowed");
-                        if let Some(s) = StatVar::from_raw(STAT_ALLOWED.load(Ordering::Relaxed)) { s.inc(); }
-                        1
-                    }
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
+            1
+        } else if auto_has(List::Allow, value) {
+            1
+        } else {
+            -1
+        }
     })
 }
 
-// ── Script function: check_blocklist_domain(domain) — checks domain blocklist + generic ──
+unsafe fn str_arg<'a>(p: *mut c_void) -> Option<&'a str> {
+    unsafe { <&str as CommandFunctionParam>::from_raw(p) }.ok()
+}
 
-unsafe extern "C" fn w_check_blocklist_domain(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_blocklist_domain: missing or invalid parameter");
-                return -2;
-            }
-        };
+macro_rules! script_fn {
+    ($name:ident, |$msg:ident, $p0:ident, $p1:ident| $body:block) => {
+        unsafe extern "C" fn $name(
+            $msg: *mut sys::sip_msg,
+            $p0: *mut c_void, $p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
+            _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
+        ) -> c_int {
+            #[allow(unused_unsafe)]
+            opensips_rs::ffi::catch_unwind_ffi_mut(|| unsafe { $body })
+        }
+    };
+}
 
-        WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    state.stats.inc("checked");
-                    if let Some(s) = StatVar::from_raw(STAT_CHECKED.load(Ordering::Relaxed)) { s.inc(); }
-                    let blocked = check_with_typed(
-                        &state.blocklist,
-                        state.blocklist_domain.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_blocked, value);
-
-                    if blocked {
-                        if state.track_counters {
-                            if let Some(entry) = find_matching_entry_typed(
-                                &state.blocklist,
-                                state.blocklist_domain.as_ref(),
-                                value,
-                            ) {
-                                counter_increment(&entry);
-                            }
-                        }
-                        state.stats.inc("blocked");
-                        if let Some(s) = StatVar::from_raw(STAT_BLOCKED.load(Ordering::Relaxed)) { s.inc(); }
-                        -1
-                    } else {
-                        state.stats.inc("allowed");
-                        if let Some(s) = StatVar::from_raw(STAT_ALLOWED.load(Ordering::Relaxed)) { s.inc(); }
-                        1
-                    }
-                }
+macro_rules! check_fn {
+    ($name:ident, $label:literal, $check:ident, $t:expr) => {
+        script_fn!($name, |_msg, p0, _p1| {
+            match str_arg(p0) {
+                Some(v) => $check(v, $t),
                 None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
+                    opensips_log!(ERR, "rust_acl", "{}: missing or invalid parameter", $label);
                     -2
                 }
             }
-        })
-    })
+        });
+    };
 }
 
-// ── Script function: check_allowlist(value) — checks ALL allowlist files ──
-
-unsafe extern "C" fn w_check_allowlist(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_allowlist: missing or invalid parameter");
-                return -2;
-            }
-        };
-
-        WORKER.with(|w| {
-            let mut borrow = w.borrow_mut();
-            match borrow.as_mut() {
-                Some(state) => {
-                    let allowed = check_optional_all(
-                        state.allowlist.as_ref(),
-                        state.allowlist_ip.as_ref(),
-                        state.allowlist_ua.as_ref(),
-                        state.allowlist_domain.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_allowed, value);
-
-                    if allowed {
-                        if state.track_counters {
-                            if let Some(ref al) = state.allowlist {
-                                if let Some(entry) = find_matching_entry(al, value) {
-                                    counter_increment(&entry);
-                                }
-                            }
-                        }
-                        1
-                    } else {
-                        -1
-                    }
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: check_allowlist_ip(ip) — checks IP allowlist + generic ──
-
-unsafe extern "C" fn w_check_allowlist_ip(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_allowlist_ip: missing or invalid parameter");
-                return -2;
-            }
-        };
-
-        WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    let allowed = check_optional_with_typed(
-                        state.allowlist.as_ref(),
-                        state.allowlist_ip.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_allowed, value);
-
-                    if allowed { 1 } else { -1 }
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: check_allowlist_ua(ua) — checks UA allowlist + generic ──
-
-unsafe extern "C" fn w_check_allowlist_ua(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_allowlist_ua: missing or invalid parameter");
-                return -2;
-            }
-        };
-
-        WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    let allowed = check_optional_with_typed(
-                        state.allowlist.as_ref(),
-                        state.allowlist_ua.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_allowed, value);
-
-                    if allowed { 1 } else { -1 }
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: check_allowlist_domain(domain) — checks domain allowlist + generic ──
-
-unsafe extern "C" fn w_check_allowlist_domain(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_allowlist_domain: missing or invalid parameter");
-                return -2;
-            }
-        };
-
-        WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    let allowed = check_optional_with_typed(
-                        state.allowlist.as_ref(),
-                        state.allowlist_domain.as_ref(),
-                        value,
-                    ) || check_auto(&state.auto_allowed, value);
-
-                    if allowed { 1 } else { -1 }
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
+check_fn!(w_check_blocklist, "check_blocklist", check_block, Typed::All);
+check_fn!(w_check_blocklist_ip, "check_blocklist_ip", check_block, Typed::Ip);
+check_fn!(w_check_blocklist_ua, "check_blocklist_ua", check_block, Typed::Ua);
+check_fn!(w_check_blocklist_domain, "check_blocklist_domain", check_block, Typed::Domain);
+check_fn!(w_check_allowlist, "check_allowlist", check_allow, Typed::All);
+check_fn!(w_check_allowlist_ip, "check_allowlist_ip", check_allow, Typed::Ip);
+check_fn!(w_check_allowlist_ua, "check_allowlist_ua", check_allow, Typed::Ua);
+check_fn!(w_check_allowlist_domain, "check_allowlist_domain", check_allow, Typed::Domain);
 
 // ── Pure access policy check (testable without FFI) ──────────────
 
@@ -1668,8 +1342,8 @@ fn check_access_with_policy(
     allowlist_ip: Option<&TypedAcl>,
     allowlist_ua: Option<&TypedAcl>,
     allowlist_domain: Option<&TypedAcl>,
-    auto_blocked: &HashMap<String, AutoEntry>,
-    auto_allowed: &HashMap<String, AutoEntry>,
+    auto_blocked: bool,
+    auto_allowed: bool,
     value: &str,
 ) -> i32 {
     check_access_with_policy_and_db(
@@ -1691,19 +1365,19 @@ fn check_access_with_policy_and_db(
     allowlist_ip: Option<&TypedAcl>,
     allowlist_ua: Option<&TypedAcl>,
     allowlist_domain: Option<&TypedAcl>,
-    auto_blocked: &HashMap<String, AutoEntry>,
-    auto_allowed: &HashMap<String, AutoEntry>,
+    auto_blocked: bool,
+    auto_allowed: bool,
     db_blocklist: Option<&AclData>,
     db_allowlist: Option<&AclData>,
     value: &str,
 ) -> i32 {
     let in_allowlist = || {
-        check_auto(auto_allowed, value)
+        auto_allowed
             || check_optional_all(allowlist, allowlist_ip, allowlist_ua, allowlist_domain, value)
             || db_allowlist.is_some_and(|data| check_acl_data(data, value))
     };
     let in_blocklist = || {
-        check_auto(auto_blocked, value)
+        auto_blocked
             || check_all(blocklist, blocklist_ip, blocklist_ua, blocklist_domain, value)
             || db_blocklist.is_some_and(|data| check_acl_data(data, value))
     };
@@ -1739,473 +1413,157 @@ fn check_access_with_policy_and_db(
 
 // ── Script function: check_access(value) — checks ALL files ─────
 
-unsafe extern "C" fn w_check_access(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "check_access: missing or invalid parameter");
-                return -2;
-            }
-        };
-
-        WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    state.stats.inc("checked");
-                    if let Some(s) = StatVar::from_raw(STAT_CHECKED.load(Ordering::Relaxed)) { s.inc(); }
-
-                    #[cfg(feature = "database")]
-                    let (db_bl, db_al) = (
-                        state.db_blocklist.as_ref(),
-                        state.db_allowlist.as_ref(),
-                    );
-                    #[cfg(not(feature = "database"))]
-                    let (db_bl, db_al): (Option<&AclData>, Option<&AclData>) = (None, None);
-
-                    let result = check_access_with_policy_and_db(
-                        state.access_policy,
-                        &state.blocklist,
-                        state.blocklist_ip.as_ref(),
-                        state.blocklist_ua.as_ref(),
-                        state.blocklist_domain.as_ref(),
-                        state.allowlist.as_ref(),
-                        state.allowlist_ip.as_ref(),
-                        state.allowlist_ua.as_ref(),
-                        state.allowlist_domain.as_ref(),
-                        &state.auto_blocked,
-                        &state.auto_allowed,
-                        db_bl,
-                        db_al,
-                        value,
-                    );
-
-                    if result == 1 {
-                        state.stats.inc("allowed");
-                        if let Some(s) = StatVar::from_raw(STAT_ALLOWED.load(Ordering::Relaxed)) { s.inc(); }
-                        if event::is_enabled() {
-                            let payload = event::format_payload(&[
-                                ("value", &event::json_str(value)),
-                                ("result", &event::json_str("allowed")),
-                            ]);
-                            opensips_log!(NOTICE, "rust_acl", "EVENT E_ACL_ALLOWED {}", payload);
-                        }
-                    } else {
-                        state.stats.inc("blocked");
-                        if let Some(s) = StatVar::from_raw(STAT_BLOCKED.load(Ordering::Relaxed)) { s.inc(); }
-                        if event::is_enabled() {
-                            let payload = event::format_payload(&[
-                                ("value", &event::json_str(value)),
-                                ("result", &event::json_str("blocked")),
-                            ]);
-                            opensips_log!(NOTICE, "rust_acl", "EVENT E_ACL_BLOCKED {}", payload);
-                        }
-                    }
-                    result
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: blocklist_reload() — reloads ALL blocklist files ──
-
-unsafe extern "C" fn w_blocklist_reload(
-    _msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        WORKER.with(|w| {
-            let mut borrow = w.borrow_mut();
-            match borrow.as_mut() {
-                Some(state) => {
-                    // Reload generic blocklist
-                    match state.blocklist_loader.reload() {
-                        Ok(count) => {
-                            let entries = state.blocklist_loader.get();
-                            state.blocklist = build_acl_data(&entries, &state.mode);
-                            drop(entries);
-                            state.stats.set("entries_blocklist", count as u64);
-                            state.stats.inc("reloads");
-                            if let Some(s) = StatVar::from_raw(STAT_RELOADS.load(Ordering::Relaxed)) { s.inc(); }
-                            opensips_log!(INFO, "rust_acl",
-                                "blocklist reloaded: {} entries", count);
-                        }
-                        Err(e) => {
-                            opensips_log!(ERR, "rust_acl",
-                                "blocklist reload failed: {}", e);
-                            return -2;
-                        }
-                    }
-
-                    // Reload typed blocklist files
-                    if let Some(ref mut typed) = state.blocklist_ip {
-                        if let Err(e) = reload_typed(typed, &state.mode, "blocklist_ip") {
-                            opensips_log!(ERR, "rust_acl", "{}", e);
-                            return -2;
-                        }
-                    }
-                    if let Some(ref mut typed) = state.blocklist_ua {
-                        if let Err(e) = reload_typed(typed, &state.mode, "blocklist_ua") {
-                            opensips_log!(ERR, "rust_acl", "{}", e);
-                            return -2;
-                        }
-                    }
-                    if let Some(ref mut typed) = state.blocklist_domain {
-                        if let Err(e) = reload_typed(typed, &state.mode, "blocklist_domain") {
-                            opensips_log!(ERR, "rust_acl", "{}", e);
-                            return -2;
-                        }
-                    }
-
-                    1
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: allowlist_reload() — reloads ALL allowlist files ──
-
-unsafe extern "C" fn w_allowlist_reload(
-    _msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        WORKER.with(|w| {
-            let mut borrow = w.borrow_mut();
-            match borrow.as_mut() {
-                Some(state) => {
-                    // Reload generic allowlist
-                    match state.allowlist_loader.as_ref() {
-                        Some(loader) => {
-                            match loader.reload() {
-                                Ok(count) => {
-                                    let entries = loader.get();
-                                    state.allowlist = Some(build_acl_data(&entries, &state.mode));
-                                    drop(entries);
-                                    state.stats.set("entries_allowlist", count as u64);
-                                    state.stats.inc("reloads");
-                                    if let Some(s) = StatVar::from_raw(STAT_RELOADS.load(Ordering::Relaxed)) { s.inc(); }
-                                    opensips_log!(INFO, "rust_acl",
-                                        "allowlist reloaded: {} entries", count);
-                                }
-                                Err(e) => {
-                                    opensips_log!(ERR, "rust_acl",
-                                        "allowlist reload failed: {}", e);
-                                    return -2;
-                                }
-                            }
-                        }
-                        None => {
-                            opensips_log!(DBG, "rust_acl",
-                                "no generic allowlist_file configured, skipping");
-                        }
-                    }
-
-                    // Reload typed allowlist files
-                    if let Some(ref mut typed) = state.allowlist_ip {
-                        if let Err(e) = reload_typed(typed, &state.mode, "allowlist_ip") {
-                            opensips_log!(ERR, "rust_acl", "{}", e);
-                            return -2;
-                        }
-                    }
-                    if let Some(ref mut typed) = state.allowlist_ua {
-                        if let Err(e) = reload_typed(typed, &state.mode, "allowlist_ua") {
-                            opensips_log!(ERR, "rust_acl", "{}", e);
-                            return -2;
-                        }
-                    }
-                    if let Some(ref mut typed) = state.allowlist_domain {
-                        if let Err(e) = reload_typed(typed, &state.mode, "allowlist_domain") {
-                            opensips_log!(ERR, "rust_acl", "{}", e);
-                            return -2;
-                        }
-                    }
-
-                    1
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: auto_block(value, ttl_secs) ─────────────────
-
-unsafe extern "C" fn w_auto_block(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "auto_block: missing or invalid value parameter");
-                return -2;
-            }
-        };
-        let ttl_str = match <&str as CommandFunctionParam>::from_raw(p1) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "auto_block: missing or invalid ttl_secs parameter");
-                return -2;
-            }
-        };
-        let ttl: u64 = match ttl_str.parse() {
-            Ok(v) => v,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "auto_block: ttl_secs '{}' is not a valid integer", ttl_str);
-                return -2;
-            }
-        };
-
-        WORKER.with(|w| {
-            let mut borrow = w.borrow_mut();
-            match borrow.as_mut() {
-                Some(state) => {
-                    auto_insert(&mut state.auto_blocked, value, ttl);
-                    state.stats.inc("auto_blocked");
-                    if let Some(s) = StatVar::from_raw(STAT_AUTO_BLOCKED.load(Ordering::Relaxed)) { s.inc(); }
-                    // Periodic purge of expired entries
-                    purge_expired(&mut state.auto_blocked);
-                    opensips_log!(DBG, "rust_acl",
-                        "auto_block: {} for {}s", value, ttl);
-                    1
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: auto_allow(value, ttl_secs) ─────────────────
-
-unsafe extern "C" fn w_auto_allow(
-    _msg: *mut sys::sip_msg,
-    p0: *mut c_void, p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let value = match <&str as CommandFunctionParam>::from_raw(p0) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "auto_allow: missing or invalid value parameter");
-                return -2;
-            }
-        };
-        let ttl_str = match <&str as CommandFunctionParam>::from_raw(p1) {
-            Ok(s) => s,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "auto_allow: missing or invalid ttl_secs parameter");
-                return -2;
-            }
-        };
-        let ttl: u64 = match ttl_str.parse() {
-            Ok(v) => v,
-            Err(_) => {
-                opensips_log!(ERR, "rust_acl",
-                    "auto_allow: ttl_secs '{}' is not a valid integer", ttl_str);
-                return -2;
-            }
-        };
-
-        WORKER.with(|w| {
-            let mut borrow = w.borrow_mut();
-            match borrow.as_mut() {
-                Some(state) => {
-                    auto_insert(&mut state.auto_allowed, value, ttl);
-                    state.stats.inc("auto_allowed");
-                    // Periodic purge of expired entries
-                    purge_expired(&mut state.auto_allowed);
-                    opensips_log!(DBG, "rust_acl",
-                        "auto_allow: {} for {}s", value, ttl);
-                    1
-                }
-                None => {
-                    opensips_log!(ERR, "rust_acl",
-                        "ACL not initialized in this worker");
-                    -2
-                }
-            }
-        })
-    })
-}
-
-// ── Script function: access_stats() ──────────────────────────────
-
-unsafe extern "C" fn w_access_stats(
-    msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let json = WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => state.stats.to_json(),
-                None => r#"{"error":"not_initialized"}"#.to_string(),
-            }
-        });
-        let mut sip_msg = unsafe { opensips_rs::SipMessage::from_raw(msg) };
-        let _ = sip_msg.set_pv("$var(acl_stats)", &json);
-        1
-    })
-}
-
-// ── Script function: acl_prometheus() ──
-
-unsafe extern "C" fn w_access_prometheus(
-    msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let prom = WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => state.stats.to_prometheus(),
-                None => String::new(),
-            }
-        });
-        let mut sip_msg = unsafe { opensips_rs::SipMessage::from_raw(msg) };
-        let _ = sip_msg.set_pv("$var(acl_prom)", &prom);
-        1
-    })
-}
-
-
-// ── Script function: access_entry_stats() ──────────────────────
-
-unsafe extern "C" fn w_access_entry_stats(
-    msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
-        let json = WORKER.with(|w| {
-            let borrow = w.borrow();
-            match borrow.as_ref() {
-                Some(state) => {
-                    if !state.track_counters {
-                        return r#"{"error":"track_counters not enabled"}"#.to_string();
-                    }
-                    top_n_entries(100)
-                }
-                None => r#"{"error":"not_initialized"}"#.to_string(),
-            }
-        });
-        let mut sip_msg = unsafe { opensips_rs::SipMessage::from_raw(msg) };
-        let _ = sip_msg.set_pv("$var(acl_entry_stats)", &json);
-        1
-    })
-}
-
-// ── Script function: acl_db_reload() — manual DB reload ─────────
-
-unsafe extern "C" fn w_acl_db_reload(
-    _msg: *mut sys::sip_msg,
-    _p0: *mut c_void, _p1: *mut c_void, _p2: *mut c_void, _p3: *mut c_void,
-    _p4: *mut c_void, _p5: *mut c_void, _p6: *mut c_void, _p7: *mut c_void,
-) -> c_int {
-    opensips_rs::ffi::catch_unwind_ffi_mut(|| {
+script_fn!(w_check_access, |_msg, p0, _p1| {
+    let Some(value) = str_arg(p0) else {
+        opensips_log!(ERR, "rust_acl", "check_access: missing or invalid parameter");
+        return -2;
+    };
+    with_state(-2, |s| {
+        inc(&STAT_CHECKED);
         #[cfg(feature = "database")]
-        {
-            WORKER.with(|w| {
-                let mut borrow = w.borrow_mut();
-                match borrow.as_mut() {
-                    Some(state) => {
-                        let (pool, runtime) = match (state.db_pool.as_ref(), state.db_runtime.as_ref()) {
-                            (Some(p), Some(r)) => (p, r),
-                            _ => {
-                                opensips_log!(WARN, "rust_acl",
-                                    "acl_db_reload: no database configured");
-                                return -1;
-                            }
-                        };
-
-                        let table = unsafe { DB_TABLE.get_value() }.unwrap_or("address");
-                        let bl_grp: i64 = unsafe { DB_BLOCKLIST_GROUP.get_value() }
-                            .unwrap_or("1").parse().unwrap_or(1);
-                        let al_grp: i64 = unsafe { DB_ALLOWLIST_GROUP.get_value() }
-                            .unwrap_or("2").parse().unwrap_or(2);
-
-                        match db_load_entries(pool, runtime, table, bl_grp, al_grp) {
-                            Ok((bl_entries, al_entries)) => {
-                                let bl_count = bl_entries.len();
-                                let al_count = al_entries.len();
-                                state.db_blocklist = if bl_entries.is_empty() {
-                                    None
-                                } else {
-                                    Some(merge_db_entries(&bl_entries))
-                                };
-                                state.db_allowlist = if al_entries.is_empty() {
-                                    None
-                                } else {
-                                    Some(merge_db_entries(&al_entries))
-                                };
-                                state.stats.inc("reloads");
-                                if let Some(s) = StatVar::from_raw(STAT_RELOADS.load(Ordering::Relaxed)) { s.inc(); }
-                                opensips_log!(INFO, "rust_acl",
-                                    "DB reloaded: {} blocklist + {} allowlist entries",
-                                    bl_count, al_count);
-                                1
-                            }
-                            Err(e) => {
-                                opensips_log!(ERR, "rust_acl",
-                                    "acl_db_reload failed: {}", e);
-                                -1
-                            }
-                        }
-                    }
-                    None => {
-                        opensips_log!(ERR, "rust_acl",
-                            "ACL not initialized in this worker");
-                        -2
-                    }
-                }
-            })
-        }
+        let (db_bl, db_al) = (s.db_blocklist.as_ref(), s.db_allowlist.as_ref());
         #[cfg(not(feature = "database"))]
-        {
-            opensips_log!(WARN, "rust_acl",
-                "acl_db_reload: database support not compiled in.                  Rebuild with: cargo build --features database -p rust-acl");
+        let (db_bl, db_al): (Option<&AclData>, Option<&AclData>) = (None, None);
+        let result = check_access_with_policy_and_db(
+            s.access_policy,
+            &s.blocklist,
+            s.blocklist_ip.as_ref(),
+            s.blocklist_ua.as_ref(),
+            s.blocklist_domain.as_ref(),
+            s.allowlist.as_ref(),
+            s.allowlist_ip.as_ref(),
+            s.allowlist_ua.as_ref(),
+            s.allowlist_domain.as_ref(),
+            auto_has(List::Block, value),
+            auto_has(List::Allow, value),
+            db_bl,
+            db_al,
+            value,
+        );
+        if result == 1 {
+            inc(&STAT_ALLOWED);
+            publish("E_ACL_ALLOWED", &[("value", value), ("result", "allowed")]);
+        } else {
+            inc(&STAT_BLOCKED);
+            publish("E_ACL_BLOCKED", &[("value", value), ("result", "blocked")]);
+        }
+        result
+    })
+});
+
+// blocklist_reload() / allowlist_reload(): every process reloads.
+script_fn!(w_blocklist_reload, |_msg, _p0, _p1| {
+    match reload_command(Source::BlockFiles) {
+        Ok(_) => 1,
+        Err(e) => {
+            opensips_log!(ERR, "rust_acl", "{}", e);
+            -2
+        }
+    }
+});
+
+script_fn!(w_allowlist_reload, |_msg, _p0, _p1| {
+    match reload_command(Source::AllowFiles) {
+        Ok(_) => 1,
+        Err(e) => {
+            opensips_log!(ERR, "rust_acl", "{}", e);
+            -2
+        }
+    }
+});
+
+/// auto_block()/auto_allow(): a temporary entry, for every process.
+fn auto_entry(list: List, label: &str, value: Option<&str>, ttl: Option<&str>) -> c_int {
+    let (Some(value), Some(ttl_s)) = (value, ttl) else {
+        opensips_log!(ERR, "rust_acl", "{}: missing value or ttl_secs", label);
+        return -2;
+    };
+    let Some(ttl) = shared::parse_ttl(ttl_s) else {
+        opensips_log!(ERR, "rust_acl", "{}: ttl_secs '{}' is not a number of seconds", label, ttl_s);
+        return -2;
+    };
+    let Some(sh) = SHARED.get() else { return -2 };
+    match sh.auto_add(list, value.as_bytes(), ttl, now()) {
+        Ok(()) => {
+            inc(if list == List::Block { &STAT_AUTO_BLOCKED } else { &STAT_AUTO_ALLOWED });
+            opensips_log!(DBG, "rust_acl", "{}: {} for {}s", label, value, ttl);
+            1
+        }
+        Err(TableError::Full) => {
+            opensips_log!(ERR, "rust_acl", "{}: no room for {} (raise max_auto_entries)", label, value);
             -1
         }
-    })
+        Err(TableError::KeyTooLong) => {
+            opensips_log!(ERR, "rust_acl", "{}: value empty or over {} bytes", label, shared::KEY_LEN);
+            -2
+        }
+    }
 }
+
+script_fn!(w_auto_block, |_msg, p0, p1| { auto_entry(List::Block, "auto_block", str_arg(p0), str_arg(p1)) });
+script_fn!(w_auto_allow, |_msg, p0, p1| { auto_entry(List::Allow, "auto_allow", str_arg(p0), str_arg(p1)) });
+
+// access_stats(): $var(acl_stats), every process's counts.
+script_fn!(w_access_stats, |msg, _p0, _p1| {
+    let mut o = serde_json::Map::new();
+    for (n, v) in stat_values() {
+        o.insert(n.into(), v.into());
+    }
+    let mut m = opensips_rs::SipMessage::from_raw(msg);
+    if m.set_pv("$var(acl_stats)", &serde_json::Value::Object(o).to_string()).is_ok() { 1 } else { -2 }
+});
+
+// access_prometheus(): $var(acl_prom).
+script_fn!(w_access_prometheus, |msg, _p0, _p1| {
+    let mut out = String::new();
+    for (n, v) in stat_values() {
+        let kind = if n.starts_with("entries_") { "gauge" } else { "counter" };
+        out.push_str(&format!("# TYPE rust_acl_{n} {kind}\nrust_acl_{n} {v}\n"));
+    }
+    let mut m = opensips_rs::SipMessage::from_raw(msg);
+    if m.set_pv("$var(acl_prom)", &out).is_ok() { 1 } else { -2 }
+});
+
+// access_entry_stats(): $var(acl_entry_stats), the 100 most hit entries.
+script_fn!(w_access_entry_stats, |msg, _p0, _p1| {
+    let json = if track_counters() { top_n_entries(100) } else { r#"{"error":"track_counters not enabled"}"#.to_string() };
+    let mut m = opensips_rs::SipMessage::from_raw(msg);
+    if m.set_pv("$var(acl_entry_stats)", &json).is_ok() { 1 } else { -2 }
+});
+
+fn track_counters() -> bool {
+    unsafe { TRACK_COUNTERS.get_value() }.is_some_and(|v| v.trim() == "1")
+}
+
+// acl_db_reload(): reload the database lists, in every process.
+script_fn!(w_acl_db_reload, |_msg, _p0, _p1| {
+    #[cfg(feature = "database")]
+    {
+        let Some(sh) = SHARED.get() else { return -2 };
+        with_state(-2, |s| {
+            if s.db_pool.is_none() {
+                opensips_log!(WARN, "rust_acl", "acl_db_reload: no database configured");
+                return -1;
+            }
+            match reload_db(s) {
+                Ok(()) => {
+                    s.seen[Source::Database as usize] = sh.bump(Source::Database);
+                    inc(&STAT_RELOADS);
+                    1
+                }
+                Err(e) => {
+                    opensips_log!(ERR, "rust_acl", "{}", e);
+                    -1
+                }
+            }
+        })
+    }
+    #[cfg(not(feature = "database"))]
+    {
+        opensips_log!(WARN, "rust_acl", "acl_db_reload: built without database support (cargo feature 'database')");
+        -1
+    }
+});
 
 // ── Static arrays for module registration ────────────────────────
 
@@ -2230,12 +1588,13 @@ unsafe impl<T, const N: usize> Sync for SyncArray<T, N> {}
 
 // ── Native statistics array ────────────────────────────────────────
 
-static MOD_STATS: SyncArray<sys::stat_export_, 8> = SyncArray([
+static MOD_STATS: SyncArray<sys::stat_export_, 9> = SyncArray([
     sys::stat_export_ { name: cstr_lit!("checked") as *mut _,           flags: 0,             stat_pointer: STAT_CHECKED.as_ptr() as *mut _ },
     sys::stat_export_ { name: cstr_lit!("allowed") as *mut _,           flags: 0,             stat_pointer: STAT_ALLOWED.as_ptr() as *mut _ },
     sys::stat_export_ { name: cstr_lit!("blocked") as *mut _,           flags: 0,             stat_pointer: STAT_BLOCKED.as_ptr() as *mut _ },
     sys::stat_export_ { name: cstr_lit!("reloads") as *mut _,           flags: 0,             stat_pointer: STAT_RELOADS.as_ptr() as *mut _ },
     sys::stat_export_ { name: cstr_lit!("auto_blocked") as *mut _,      flags: STAT_NO_RESET, stat_pointer: STAT_AUTO_BLOCKED.as_ptr() as *mut _ },
+    sys::stat_export_ { name: cstr_lit!("auto_allowed") as *mut _,      flags: STAT_NO_RESET, stat_pointer: STAT_AUTO_ALLOWED.as_ptr() as *mut _ },
     sys::stat_export_ { name: cstr_lit!("entries_blocklist") as *mut _, flags: STAT_NO_RESET, stat_pointer: STAT_ENTRIES_BLOCKLIST.as_ptr() as *mut _ },
     sys::stat_export_ { name: cstr_lit!("entries_allowlist") as *mut _, flags: STAT_NO_RESET, stat_pointer: STAT_ENTRIES_ALLOWLIST.as_ptr() as *mut _ },
     unsafe { std::mem::zeroed() }, // NULL terminator
@@ -2243,142 +1602,96 @@ static MOD_STATS: SyncArray<sys::stat_export_, 8> = SyncArray([
 
 // ── MI command handlers ────────────────────────────────────────────
 
-/// MI handler: rust_acl:blocklist_show
+/// Run an MI handler, turning a panic into an MI error.
+fn mi_guard(f: impl FnOnce() -> *mut sys::mi_response_t) -> *mut sys::mi_response_t {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        opensips_log!(ERR, "rust_acl", "MI command failed (panic)");
+        mi_error(-32000, "Internal error") as *mut _
+    })
+}
+
+fn list_response(entries: &[String], mode: &str, hits: bool, auto: List) -> *mut sys::mi_response_t {
+    let Some(resp) = MiObject::new() else {
+        return mi_error(-32000, "Failed to create MI response") as *mut _;
+    };
+    if let Some(arr) = resp.add_array("entries") {
+        for e in entries {
+            if let Some(obj) = arr.add_object("") {
+                obj.add_str("pattern", e);
+                obj.add_str("type", mode);
+                if hits {
+                    obj.add_num("hits", counter_get(e) as f64);
+                }
+            }
+        }
+    }
+    resp.add_num("count", entries.len() as f64);
+    let live = SHARED.get().map(|s| s.auto_entries(auto, now())).unwrap_or_default();
+    if let Some(arr) = resp.add_array("auto") {
+        for (v, until) in &live {
+            if let Some(obj) = arr.add_object("") {
+                obj.add_str("value", &String::from_utf8_lossy(v));
+                obj.add_num("expires", *until as f64);
+            }
+        }
+    }
+    resp.into_raw() as *mut _
+}
+
+/// MI handler: blocklist_show
 unsafe extern "C" fn mi_blocklist_show(
     _params: *const sys::mi_params_,
     _async_hdl: *mut sys::mi_handler,
 ) -> *mut sys::mi_response_t {
-    WORKER.with(|w| {
-        let w = w.borrow();
-        let Some(state) = w.as_ref() else {
-            return mi_error(-32000, "Worker not initialized") as *mut _;
-        };
-        let Some(resp) = MiObject::new() else {
-            return mi_error(-32000, "Failed to create MI response") as *mut _;
-        };
-        let Some(arr) = resp.add_array("entries") else {
-            return mi_error(-32000, "Failed to create entries array") as *mut _;
-        };
-        let entries = state.blocklist_loader.get();
-        let mut count = 0u32;
-        for entry in entries.iter() {
-            if let Some(obj) = arr.add_object("") {
-                obj.add_str("pattern", entry);
-                obj.add_str("type", &state.mode);
-                if state.track_counters {
-                    let hits = counter_get(entry);
-                    obj.add_num("hits", hits as f64);
-                }
-                count += 1;
-            }
-        }
-        resp.add_num("count", count as f64);
-        resp.into_raw() as *mut _
+    mi_guard(|| {
+        with_state(mi_error(-32000, "ACL not initialized") as *mut _, |s| {
+            let entries: Vec<String> = s.blocklist_loader.get().to_vec();
+            list_response(&entries, &s.mode, s.track_counters, List::Block)
+        })
     })
 }
 
-/// MI handler: rust_acl:allowlist_show
+/// MI handler: allowlist_show
 unsafe extern "C" fn mi_allowlist_show(
     _params: *const sys::mi_params_,
     _async_hdl: *mut sys::mi_handler,
 ) -> *mut sys::mi_response_t {
-    WORKER.with(|w| {
-        let w = w.borrow();
-        let Some(state) = w.as_ref() else {
-            return mi_error(-32000, "Worker not initialized") as *mut _;
-        };
-        let Some(ref loader) = state.allowlist_loader else {
-            return mi_error(-32000, "No allowlist configured") as *mut _;
-        };
-        let Some(resp) = MiObject::new() else {
-            return mi_error(-32000, "Failed to create MI response") as *mut _;
-        };
-        let Some(arr) = resp.add_array("entries") else {
-            return mi_error(-32000, "Failed to create entries array") as *mut _;
-        };
-        let entries = loader.get();
-        let mut count = 0u32;
-        for entry in entries.iter() {
-            if let Some(obj) = arr.add_object("") {
-                obj.add_str("pattern", entry);
-                obj.add_str("type", &state.mode);
-                count += 1;
-            }
-        }
-        resp.add_num("count", count as f64);
-        resp.into_raw() as *mut _
+    mi_guard(|| {
+        with_state(mi_error(-32000, "ACL not initialized") as *mut _, |s| {
+            let entries: Vec<String> = s.allowlist_loader.as_ref().map(|l| l.get().to_vec()).unwrap_or_default();
+            list_response(&entries, &s.mode, s.track_counters, List::Allow)
+        })
     })
 }
 
-/// MI handler: rust_acl:blocklist_reload
+fn mi_reload(src: Source) -> *mut sys::mi_response_t {
+    match reload_command(src) {
+        Ok(n) => {
+            let Some(resp) = MiObject::new() else {
+                return mi_error(-32000, "Failed to create MI response") as *mut _;
+            };
+            resp.add_str("status", "OK");
+            resp.add_num("entries", n as f64);
+            resp.into_raw() as *mut _
+        }
+        Err(e) => mi_error(-32000, &format!("Reload failed: {e}")) as *mut _,
+    }
+}
+
+/// MI handler: blocklist_reload
 unsafe extern "C" fn mi_blocklist_reload(
     _params: *const sys::mi_params_,
     _async_hdl: *mut sys::mi_handler,
 ) -> *mut sys::mi_response_t {
-    WORKER.with(|w| {
-        let mut w = w.borrow_mut();
-        let Some(state) = w.as_mut() else {
-            return mi_error(-32000, "Worker not initialized") as *mut _;
-        };
-        match state.blocklist_loader.reload() {
-            Ok(count) => {
-                let entries = state.blocklist_loader.get();
-                state.blocklist = build_acl_data(&entries, &state.mode);
-                drop(entries);
-                state.stats.set("entries_blocklist", count as u64);
-                state.stats.inc("reloads");
-                if let Some(s) = StatVar::from_raw(STAT_RELOADS.load(Ordering::Relaxed)) { s.inc(); }
-                if let Some(s) = StatVar::from_raw(STAT_ENTRIES_BLOCKLIST.load(Ordering::Relaxed)) {
-                    // gui_dCquvqE1csI3: clamp to i32::MAX for large entry counts
-                    s.update(count.min(i32::MAX as usize) as i32);
-                }
-                let Some(resp) = MiObject::new() else {
-                    return mi_error(-32000, "Failed to create MI response") as *mut _;
-                };
-                resp.add_str("status", "OK");
-                resp.add_num("entries", count as f64);
-                resp.into_raw() as *mut _
-            }
-            Err(e) => mi_error(-32000, &format!("Reload failed: {e}")) as *mut _,
-        }
-    })
+    mi_guard(|| mi_reload(Source::BlockFiles))
 }
 
-/// MI handler: rust_acl:allowlist_reload
+/// MI handler: allowlist_reload
 unsafe extern "C" fn mi_allowlist_reload(
     _params: *const sys::mi_params_,
     _async_hdl: *mut sys::mi_handler,
 ) -> *mut sys::mi_response_t {
-    WORKER.with(|w| {
-        let mut w = w.borrow_mut();
-        let Some(state) = w.as_mut() else {
-            return mi_error(-32000, "Worker not initialized") as *mut _;
-        };
-        let Some(ref loader) = state.allowlist_loader else {
-            return mi_error(-32000, "No allowlist configured") as *mut _;
-        };
-        match loader.reload() {
-            Ok(count) => {
-                let entries = loader.get();
-                state.allowlist = Some(build_acl_data(&entries, &state.mode));
-                drop(entries);
-                state.stats.set("entries_allowlist", count as u64);
-                state.stats.inc("reloads");
-                if let Some(s) = StatVar::from_raw(STAT_RELOADS.load(Ordering::Relaxed)) { s.inc(); }
-                if let Some(s) = StatVar::from_raw(STAT_ENTRIES_ALLOWLIST.load(Ordering::Relaxed)) {
-                    // gui_dCquvqE1csI3: clamp to i32::MAX for large entry counts
-                    s.update(count.min(i32::MAX as usize) as i32);
-                }
-                let Some(resp) = MiObject::new() else {
-                    return mi_error(-32000, "Failed to create MI response") as *mut _;
-                };
-                resp.add_str("status", "OK");
-                resp.add_num("entries", count as f64);
-                resp.into_raw() as *mut _
-            }
-            Err(e) => mi_error(-32000, &format!("Reload failed: {e}")) as *mut _,
-        }
-    })
+    mi_guard(|| mi_reload(Source::AllowFiles))
 }
 
 // ── MI command export array ────────────────────────────────────────
@@ -2568,7 +1881,7 @@ static ACMDS: SyncArray<sys::acmd_export_, 1> = SyncArray([
     },
 ]);
 
-static PARAMS: SyncArray<sys::param_export_, 19> = SyncArray([
+static PARAMS: SyncArray<sys::param_export_, 21> = SyncArray([
     sys::param_export_ {
         name: cstr_lit!("blocklist_file"),
         type_: opensips_rs::param_type::STR,
@@ -2658,6 +1971,16 @@ static PARAMS: SyncArray<sys::param_export_, 19> = SyncArray([
         name: cstr_lit!("db_allowlist_group"),
         type_: opensips_rs::param_type::STR,
         param_pointer: DB_ALLOWLIST_GROUP.as_ptr(),
+    },
+    sys::param_export_ {
+        name: cstr_lit!("max_auto_entries"),
+        type_: opensips_rs::param_type::INT,
+        param_pointer: MAX_AUTO_ENTRIES.as_ptr(),
+    },
+    sys::param_export_ {
+        name: cstr_lit!("max_tracked_entries"),
+        type_: opensips_rs::param_type::INT,
+        param_pointer: MAX_TRACKED_ENTRIES.as_ptr(),
     },
     // Null terminator
     sys::param_export_ {
@@ -2965,78 +2288,6 @@ mod tests {
         assert_eq!(result, 1);
     }
 
-    // ── auto_block / auto_allow with expiry ──────────────────────
-
-    #[test]
-    fn test_auto_block_active() {
-        let mut map = HashMap::new();
-        auto_insert(&mut map, "1.2.3.4", 300);
-        assert!(check_auto(&map, "1.2.3.4"));
-        assert!(!check_auto(&map, "5.6.7.8"));
-    }
-
-    #[test]
-    fn test_auto_block_expired() {
-        let mut map = HashMap::new();
-        // Insert with 0-second TTL
-        map.insert("1.2.3.4".to_string(), AutoEntry {
-            expires: Instant::now() - std::time::Duration::from_secs(1),
-        });
-        assert!(!check_auto(&map, "1.2.3.4"));
-    }
-
-    #[test]
-    fn test_auto_allow_active() {
-        let mut map = HashMap::new();
-        auto_insert(&mut map, "trusted-ip", 600);
-        assert!(check_auto(&map, "trusted-ip"));
-    }
-
-    #[test]
-    fn test_auto_allow_expired() {
-        let mut map = HashMap::new();
-        map.insert("trusted-ip".to_string(), AutoEntry {
-            expires: Instant::now() - std::time::Duration::from_secs(1),
-        });
-        assert!(!check_auto(&map, "trusted-ip"));
-    }
-
-    #[test]
-    fn test_purge_expired() {
-        let mut map = HashMap::new();
-        auto_insert(&mut map, "active", 300);
-        map.insert("expired".to_string(), AutoEntry {
-            expires: Instant::now() - std::time::Duration::from_secs(1),
-        });
-        assert_eq!(map.len(), 2);
-        purge_expired(&mut map);
-        assert_eq!(map.len(), 1);
-        assert!(map.contains_key("active"));
-    }
-
-    // ── Stats JSON output tests ──────────────────────────────────
-
-    #[test]
-    fn test_acl_stats_json() {
-        let stats = Stats::new("rust_acl",
-            &["checked", "blocked", "allowed", "entries_blocklist", "entries_allowlist"]);
-        stats.set("entries_blocklist", 42);
-        stats.set("entries_allowlist", 5);
-        stats.inc("checked");
-        stats.inc("checked");
-        stats.inc("blocked");
-        stats.inc("allowed");
-
-        let json = stats.to_json();
-        assert!(json.starts_with("{"));
-        assert!(json.ends_with("}"));
-        assert!(json.contains(r#""entries_blocklist":42"#));
-        assert!(json.contains(r#""entries_allowlist":5"#));
-        assert!(json.contains(r#""checked":2"#));
-        assert!(json.contains(r#""blocked":1"#));
-        assert!(json.contains(r#""allowed":1"#));
-    }
-
     // ── build_acl_data tests ─────────────────────────────────────
 
     #[test]
@@ -3202,17 +2453,17 @@ mod tests {
         let ip_typed = make_typed_acl(&["192.168.1.100", "10.0.0.1"], "exact");
         let ua_typed = make_typed_acl(&["friendly-scanner", "SIPVicious"], "exact");
 
-        // check_with_typed for IP should find IP entries but not UA entries
-        assert!(check_with_typed(&generic, Some(&ip_typed), "192.168.1.100"));
-        assert!(!check_with_typed(&generic, Some(&ip_typed), "friendly-scanner"));
+        // the IP file plus the generic one should find IP entries but not UA entries
+        assert!(in_files(Some(&generic), &[&ip_typed], "192.168.1.100"));
+        assert!(!in_files(Some(&generic), &[&ip_typed], "friendly-scanner"));
 
-        // check_with_typed for UA should find UA entries but not IP entries
-        assert!(check_with_typed(&generic, Some(&ua_typed), "friendly-scanner"));
-        assert!(!check_with_typed(&generic, Some(&ua_typed), "192.168.1.100"));
+        // the UA file plus the generic one should find UA entries but not IP entries
+        assert!(in_files(Some(&generic), &[&ua_typed], "friendly-scanner"));
+        assert!(!in_files(Some(&generic), &[&ua_typed], "192.168.1.100"));
 
         // Generic catch-all should always be checked
-        assert!(check_with_typed(&generic, Some(&ip_typed), "catch-all-entry"));
-        assert!(check_with_typed(&generic, Some(&ua_typed), "catch-all-entry"));
+        assert!(in_files(Some(&generic), &[&ip_typed], "catch-all-entry"));
+        assert!(in_files(Some(&generic), &[&ua_typed], "catch-all-entry"));
     }
 
     #[test]
@@ -3220,9 +2471,9 @@ mod tests {
         let generic = build_acl_data(&[], "exact");
         let domain_typed = make_typed_acl(&["spam.example.com", "evil.org"], "exact");
 
-        assert!(check_with_typed(&generic, Some(&domain_typed), "spam.example.com"));
-        assert!(check_with_typed(&generic, Some(&domain_typed), "evil.org"));
-        assert!(!check_with_typed(&generic, Some(&domain_typed), "good.example.com"));
+        assert!(in_files(Some(&generic), &[&domain_typed], "spam.example.com"));
+        assert!(in_files(Some(&generic), &[&domain_typed], "evil.org"));
+        assert!(!in_files(Some(&generic), &[&domain_typed], "good.example.com"));
     }
 
     #[test]
@@ -3250,22 +2501,22 @@ mod tests {
     }
 
     #[test]
-    fn test_check_optional_with_typed_allowlist() {
+    fn test_in_files_typed_allowlist() {
         let generic_al = build_acl_data(&["trusted-generic".to_string()], "exact");
         let ip_al = make_typed_acl(&["10.0.0.1"], "exact");
 
         // With generic + typed IP allowlist
-        assert!(check_optional_with_typed(Some(&generic_al), Some(&ip_al), "10.0.0.1"));
-        assert!(check_optional_with_typed(Some(&generic_al), Some(&ip_al), "trusted-generic"));
-        assert!(!check_optional_with_typed(Some(&generic_al), Some(&ip_al), "unknown"));
+        assert!(in_files(Some(&generic_al), &[&ip_al], "10.0.0.1"));
+        assert!(in_files(Some(&generic_al), &[&ip_al], "trusted-generic"));
+        assert!(!in_files(Some(&generic_al), &[&ip_al], "unknown"));
 
         // Without generic allowlist
-        assert!(check_optional_with_typed(None, Some(&ip_al), "10.0.0.1"));
-        assert!(!check_optional_with_typed(None, Some(&ip_al), "trusted-generic"));
+        assert!(in_files(None, &[&ip_al], "10.0.0.1"));
+        assert!(!in_files(None, &[&ip_al], "trusted-generic"));
 
         // Without typed allowlist
-        assert!(check_optional_with_typed(Some(&generic_al), None, "trusted-generic"));
-        assert!(!check_optional_with_typed(Some(&generic_al), None, "10.0.0.1"));
+        assert!(in_files(Some(&generic_al), &[], "trusted-generic"));
+        assert!(!in_files(Some(&generic_al), &[], "10.0.0.1"));
     }
 
     #[test]
@@ -3290,12 +2541,12 @@ mod tests {
         let ua_typed = make_typed_acl(&["friendly-scanner"], "exact");
 
         // Checking IP-typed: should find 192.168.1.100 but NOT friendly-scanner
-        assert!(check_with_typed(&generic, Some(&ip_typed), "192.168.1.100"));
-        assert!(!check_with_typed(&generic, Some(&ip_typed), "friendly-scanner"));
+        assert!(in_files(Some(&generic), &[&ip_typed], "192.168.1.100"));
+        assert!(!in_files(Some(&generic), &[&ip_typed], "friendly-scanner"));
 
         // Checking UA-typed: should find friendly-scanner but NOT 192.168.1.100
-        assert!(check_with_typed(&generic, Some(&ua_typed), "friendly-scanner"));
-        assert!(!check_with_typed(&generic, Some(&ua_typed), "192.168.1.100"));
+        assert!(in_files(Some(&generic), &[&ua_typed], "friendly-scanner"));
+        assert!(!in_files(Some(&generic), &[&ua_typed], "192.168.1.100"));
     }
 
     #[test]
@@ -3303,9 +2554,9 @@ mod tests {
         let generic = build_acl_data(&[], "prefix");
         let ip_typed = make_typed_acl(&["192.168.", "10.0.0."], "prefix");
 
-        assert!(check_with_typed(&generic, Some(&ip_typed), "192.168.1.100"));
-        assert!(check_with_typed(&generic, Some(&ip_typed), "10.0.0.42"));
-        assert!(!check_with_typed(&generic, Some(&ip_typed), "172.16.0.1"));
+        assert!(in_files(Some(&generic), &[&ip_typed], "192.168.1.100"));
+        assert!(in_files(Some(&generic), &[&ip_typed], "10.0.0.42"));
+        assert!(!in_files(Some(&generic), &[&ip_typed], "172.16.0.1"));
     }
 
     #[test]
@@ -3469,73 +2720,6 @@ mod tests {
     }
 
 
-    // ── Entry counter tests (Task 38) ────────────────────────────
-    //
-    // NOTE: the shm counter table is a process-wide static. Tests that
-    // exercise it share the same table, so each test uses unique keys
-    // (prefixed with the test name) to avoid cross-test interference
-    // when cargo runs tests in parallel.
-
-    #[test]
-    fn test_counter_increment() {
-        assert!(shm_counters_init());
-        counter_increment("ci-192.168.1.100");
-        counter_increment("ci-192.168.1.100");
-        counter_increment("ci-bad-agent");
-        assert_eq!(counter_get("ci-192.168.1.100"), 2);
-        assert_eq!(counter_get("ci-bad-agent"), 1);
-    }
-
-    #[test]
-    fn test_counter_increment_new_entry() {
-        assert!(shm_counters_init());
-        counter_increment("cine-first");
-        assert_eq!(counter_get("cine-first"), 1);
-    }
-
-    #[test]
-    fn test_top_n_sorting() {
-        assert!(shm_counters_init());
-        // Use a unique prefix so snapshot filtering can identify this
-        // test's entries (and ignore noise from other tests).
-        for _ in 0..1   { counter_increment("tns-low"); }
-        for _ in 0..100 { counter_increment("tns-high"); }
-        for _ in 0..50  { counter_increment("tns-mid"); }
-
-        let json = top_n_entries(1000);
-        // All three should appear; ordering is by count.
-        assert!(json.contains(r#""entry":"tns-high","count":100"#));
-        assert!(json.contains(r#""entry":"tns-mid","count":50"#));
-        assert!(json.contains(r#""entry":"tns-low","count":1"#));
-        // high must appear before mid must appear before low.
-        let i_high = json.find("tns-high").unwrap();
-        let i_mid = json.find("tns-mid").unwrap();
-        let i_low = json.find("tns-low").unwrap();
-        assert!(i_high < i_mid);
-        assert!(i_mid < i_low);
-    }
-
-    #[test]
-    fn test_top_n_empty() {
-        // Snapshot only contains entries with hits > 0. If no other
-        // test has incremented yet this yields [], but in parallel
-        // runs we can't assert that globally — just assert the
-        // return type/shape is sensible JSON.
-        let json = top_n_entries(10);
-        assert!(json.starts_with('['));
-        assert!(json.ends_with(']'));
-    }
-
-    #[test]
-    fn test_top_n_all_entries() {
-        assert!(shm_counters_init());
-        for _ in 0..5 { counter_increment("tnae-a"); }
-        for _ in 0..3 { counter_increment("tnae-b"); }
-        let json = top_n_entries(1000);
-        assert!(json.contains(r#""entry":"tnae-a","count":5"#));
-        assert!(json.contains(r#""entry":"tnae-b","count":3"#));
-    }
-
     #[test]
     fn test_find_matching_entry_exact() {
         let data = build_acl_data(
@@ -3569,13 +2753,6 @@ mod tests {
         assert_eq!(find_matching_entry(&data, "good-agent"), None);
     }
 
-    #[test]
-    fn test_counters_disabled_by_default() {
-        // track_counters defaults to false; verify the flag
-        assert!(!false); // placeholder: real test is in e2e
-    }
-
-
     // ── Access policy tests (Task 65) ────────────────────────────
 
     #[test]
@@ -3593,14 +2770,12 @@ mod tests {
         // Value in both lists: allowlist wins
         let bl = build_acl_data(&["shared".to_string()], "exact");
         let al = build_acl_data(&["shared".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::AllowlistFirst,
             &bl, None, None, None,
             Some(&al), None, None, None,
-            &auto_bl, &auto_al, "shared",
+            false, false, "shared",
         );
         assert_eq!(result, 1); // allowlist wins
     }
@@ -3608,14 +2783,12 @@ mod tests {
     #[test]
     fn test_policy_allowlist_first_only_blocklist() {
         let bl = build_acl_data(&["bad".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::AllowlistFirst,
             &bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al, "bad",
+            false, false, "bad",
         );
         assert_eq!(result, -1); // blocked
     }
@@ -3623,14 +2796,12 @@ mod tests {
     #[test]
     fn test_policy_allowlist_first_neither() {
         let bl = build_acl_data(&["bad".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::AllowlistFirst,
             &bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al, "unknown",
+            false, false, "unknown",
         );
         assert_eq!(result, 1); // default allow
     }
@@ -3640,14 +2811,12 @@ mod tests {
         // Value in both lists: blocklist wins
         let bl = build_acl_data(&["shared".to_string()], "exact");
         let al = build_acl_data(&["shared".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::BlocklistFirst,
             &bl, None, None, None,
             Some(&al), None, None, None,
-            &auto_bl, &auto_al, "shared",
+            false, false, "shared",
         );
         assert_eq!(result, -1); // blocklist wins
     }
@@ -3656,14 +2825,12 @@ mod tests {
     fn test_policy_blocklist_first_only_allowlist() {
         let bl = build_acl_data(&[], "exact");
         let al = build_acl_data(&["good".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::BlocklistFirst,
             &bl, None, None, None,
             Some(&al), None, None, None,
-            &auto_bl, &auto_al, "good",
+            false, false, "good",
         );
         assert_eq!(result, 1); // allowed
     }
@@ -3671,14 +2838,12 @@ mod tests {
     #[test]
     fn test_policy_blocklist_first_neither() {
         let bl = build_acl_data(&[], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::BlocklistFirst,
             &bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al, "unknown",
+            false, false, "unknown",
         );
         assert_eq!(result, 1); // default allow
     }
@@ -3687,14 +2852,12 @@ mod tests {
     fn test_policy_allowlist_only_in_list() {
         let bl = build_acl_data(&[], "exact");
         let al = build_acl_data(&["trusted".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::AllowlistOnly,
             &bl, None, None, None,
             Some(&al), None, None, None,
-            &auto_bl, &auto_al, "trusted",
+            false, false, "trusted",
         );
         assert_eq!(result, 1); // in allowlist
     }
@@ -3703,14 +2866,12 @@ mod tests {
     fn test_policy_allowlist_only_not_in_list() {
         let bl = build_acl_data(&[], "exact");
         let al = build_acl_data(&["trusted".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::AllowlistOnly,
             &bl, None, None, None,
             Some(&al), None, None, None,
-            &auto_bl, &auto_al, "unknown",
+            false, false, "unknown",
         );
         assert_eq!(result, -1); // NOT in allowlist -> block
     }
@@ -3718,14 +2879,12 @@ mod tests {
     #[test]
     fn test_policy_blocklist_only_in_list() {
         let bl = build_acl_data(&["bad".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::BlocklistOnly,
             &bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al, "bad",
+            false, false, "bad",
         );
         assert_eq!(result, -1); // in blocklist
     }
@@ -3733,14 +2892,12 @@ mod tests {
     #[test]
     fn test_policy_blocklist_only_not_in_list() {
         let bl = build_acl_data(&["bad".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         let result = check_access_with_policy(
             AccessPolicy::BlocklistOnly,
             &bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al, "good",
+            false, false, "good",
         );
         assert_eq!(result, 1); // NOT in blocklist -> allow
     }
@@ -3748,23 +2905,19 @@ mod tests {
     #[test]
     fn test_policy_with_auto_entries() {
         let bl = build_acl_data(&[], "exact");
-        let mut auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        auto_insert(&mut auto_bl, "auto-blocked", 300);
-        let mut auto_al: HashMap<String, AutoEntry> = HashMap::new();
-        auto_insert(&mut auto_al, "auto-allowed", 300);
 
         // AllowlistFirst: auto-allow wins
         assert_eq!(check_access_with_policy(
             AccessPolicy::AllowlistFirst,
             &bl, None, None, None, None, None, None, None,
-            &auto_bl, &auto_al, "auto-allowed",
+            false, true, "auto-allowed",
         ), 1);
 
         // BlocklistFirst: auto-block wins
         assert_eq!(check_access_with_policy(
             AccessPolicy::BlocklistFirst,
             &bl, None, None, None, None, None, None, None,
-            &auto_bl, &auto_al, "auto-blocked",
+            true, false, "auto-blocked",
         ), -1);
     }
 
@@ -4087,7 +3240,7 @@ mod tests {
             writeln!(f, "172.16.0.0/12").unwrap();
             writeln!(f, "/^SIPVicious/").unwrap();
             writeln!(f, "bad-agent").unwrap();
-            writeln!(f, "").unwrap();
+            writeln!(f).unwrap();
             writeln!(f, "# End of list").unwrap();
         }
 
@@ -4155,15 +3308,13 @@ mod tests {
         drop(bl_entries);
         drop(al_entries);
 
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         // 10.0.0.40 is in allowlist -> allowed
         assert_eq!(check_access_with_policy(
             AccessPolicy::AllowlistFirst,
             &blocklist, None, None, None,
             Some(&allowlist), None, None, None,
-            &auto_bl, &auto_al, "10.0.0.40",
+            false, false, "10.0.0.40",
         ), 1);
 
         // 10.0.0.1 is in blocklist only -> blocked
@@ -4171,7 +3322,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &blocklist, None, None, None,
             Some(&allowlist), None, None, None,
-            &auto_bl, &auto_al, "10.0.0.1",
+            false, false, "10.0.0.1",
         ), -1);
 
         // 8.8.8.8 is in neither -> allowed (default)
@@ -4179,7 +3330,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &blocklist, None, None, None,
             Some(&allowlist), None, None, None,
-            &auto_bl, &auto_al, "8.8.8.8",
+            false, false, "8.8.8.8",
         ), 1);
 
         let _ = std::fs::remove_file(&bl_path);
@@ -4326,15 +3477,13 @@ mod tests {
     fn test_access_with_db_blocklist() {
         let blocklist = build_acl_data(&["1.2.3.4".to_string()], "exact");
         let db_bl = build_acl_data(&["10.0.0.0/24".to_string()], "auto");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         // 10.0.0.42 is in DB blocklist -> blocked
         assert_eq!(check_access_with_policy_and_db(
             AccessPolicy::AllowlistFirst,
             &blocklist, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), None,
             "10.0.0.42",
         ), -1);
@@ -4344,7 +3493,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &blocklist, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), None,
             "8.8.8.8",
         ), 1);
@@ -4354,15 +3503,13 @@ mod tests {
     fn test_access_with_db_allowlist() {
         let blocklist = build_acl_data(&["10.0.0.0/8".to_string()], "auto");
         let db_al = build_acl_data(&["10.0.0.40".to_string()], "auto");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         // 10.0.0.40 is in DB allowlist -> allowed (allowlist-first)
         assert_eq!(check_access_with_policy_and_db(
             AccessPolicy::AllowlistFirst,
             &blocklist, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             None, Some(&db_al),
             "10.0.0.40",
         ), 1);
@@ -4372,7 +3519,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &blocklist, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             None, Some(&db_al),
             "10.0.0.1",
         ), -1);
@@ -4383,15 +3530,13 @@ mod tests {
         let file_bl = build_acl_data(&["1.2.3.4".to_string()], "exact");
         let db_bl = build_acl_data(&["10.0.0.0/24".to_string()], "auto");
         let db_al = build_acl_data(&["10.0.0.40".to_string()], "auto");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         // 10.0.0.40 in DB allowlist, 10.0.0.0/24 in DB blocklist -> allowed
         assert_eq!(check_access_with_policy_and_db(
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "10.0.0.40",
         ), 1);
@@ -4401,7 +3546,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "10.0.0.1",
         ), -1);
@@ -4411,7 +3556,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "1.2.3.4",
         ), -1);
@@ -4421,7 +3566,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "8.8.8.8",
         ), 1);
@@ -4432,15 +3577,13 @@ mod tests {
         let file_bl = build_acl_data(&[], "exact");
         let db_bl = build_acl_data(&["10.0.0.0/24".to_string()], "auto");
         let db_al = build_acl_data(&["10.0.0.0/24".to_string()], "auto");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         // With blocklist-first: 10.0.0.42 in both -> blocked
         assert_eq!(check_access_with_policy_and_db(
             AccessPolicy::BlocklistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "10.0.0.42",
         ), -1);
@@ -4449,15 +3592,13 @@ mod tests {
     #[test]
     fn test_access_with_no_db() {
         let file_bl = build_acl_data(&["1.2.3.4".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         // No DB data at all -> same as check_access_with_policy
         assert_eq!(check_access_with_policy_and_db(
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             None, None,
             "1.2.3.4",
         ), -1);
@@ -4466,7 +3607,7 @@ mod tests {
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             None, None,
             "8.8.8.8",
         ), 1);
@@ -4643,15 +3784,13 @@ mod db_tests {
         let db_al = merge_db_entries(&al_entries);
 
         let file_bl = build_acl_data(&["1.2.3.4".to_string()], "exact");
-        let auto_bl: HashMap<String, AutoEntry> = HashMap::new();
-        let auto_al: HashMap<String, AutoEntry> = HashMap::new();
 
         // 10.0.0.42 in DB blocklist -> blocked
         assert_eq!(check_access_with_policy_and_db(
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "10.0.0.42",
         ), -1);
@@ -4661,7 +3800,7 @@ mod db_tests {
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "10.0.0.40",
         ), 1);
@@ -4671,7 +3810,7 @@ mod db_tests {
             AccessPolicy::AllowlistFirst,
             &file_bl, None, None, None,
             None, None, None, None,
-            &auto_bl, &auto_al,
+            false, false,
             Some(&db_bl), Some(&db_al),
             "8.8.8.8",
         ), 1);
