@@ -89,6 +89,10 @@ STANDALONE_CONTRIB_MODULES := http_health
 # (DEB_BUILD_PROFILES=nats), and are never part of opensips-modules-contrib.
 NATS_CONTRIB_MODULES := nats event_nats cachedb_nats cachedb_nats_fts nats_consumer
 
+# The Rust modules need a Rust toolchain and fetch their crates from
+# crates.io at build time, so they are not packaged.
+RUST_CONTRIB_MODULES := rust rust_acl rust_concurrent_calls rust_credit_check rust_http_webhook rust_refer_handler rust_sst
+
 
 MAJOR_RELEASE=$(shell lsb_release -rs | cut -d "." -f 1)
 # debian unstable (sid) doesn't output a version number, so emulate one
@@ -171,7 +175,7 @@ CONTRIB_PKGNAME = opensips-modules-contrib
 CONTRIB_ALL_MOD_PATHS = $(patsubst %/Makefile,%,$(wildcard modules-contrib/*/Makefile))
 STANDALONE_CONTRIB_MOD_PATHS = $(addprefix modules-contrib/,$(STANDALONE_CONTRIB_MODULES))
 CONTRIB_MOD_PATHS = $(filter-out $(STANDALONE_CONTRIB_MOD_PATHS) \
-	$(addprefix modules-contrib/,$(NATS_CONTRIB_MODULES)),$(CONTRIB_ALL_MOD_PATHS))
+	$(addprefix modules-contrib/,$(NATS_CONTRIB_MODULES) $(RUST_CONTRIB_MODULES)),$(CONTRIB_ALL_MOD_PATHS))
 CONTRIB_BUILD_MOD_PATHS = $(CONTRIB_MOD_PATHS) $(STANDALONE_CONTRIB_MOD_PATHS)
 
 ## modules not in the "main" package or unstable modules that we never want to build

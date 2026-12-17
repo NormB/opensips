@@ -1,16 +1,26 @@
-# Makefile for rust_credit_check.so — thin wrapper around Cargo build.
+# Makefile for rust_credit_check.so, a Rust contrib module.
 #
-# Build:
-#   cd /usr/local/src/opensips && make modules modules=modules-contrib/rust_credit_check
+# Cargo builds the module as a cdylib in the shared workspace target dir
+# (modules-contrib/target); the .so is copied here for the install targets.
 #
-# The .so is built by Cargo (cdylib) and copied to this directory
-# so the OpenSIPS install targets can find it.
+# Build, from the top of the source tree:
+#   make modules=modules-contrib/rust_credit_check modules-contrib
+#
+# Without a Rust toolchain the module is skipped, like the NATS modules
+# without libnats.
 
 include ../../Makefile.defs
 auto_gen=
 NAME=rust_credit_check.so
 
 CARGO := $(shell command -v cargo 2>/dev/null)
+
+ifeq ($(CARGO),)
+$(info [skip] $(NAME) — Rust toolchain (cargo) not found, see modules-contrib/rust/README.md)
+.PHONY: all clean proper install install_module_custom modules
+all clean proper install install_module_custom modules: ; @true
+else
+
 OPENSIPS_ROOT=$(shell cd ../.. && pwd)
 RUST_TARGET=$(CURDIR)/../target/release
 
@@ -18,14 +28,12 @@ RUST_TARGET=$(CURDIR)/../target/release
 
 all: $(NAME)
 
+# cargo tracks the sources itself, so always hand off to it
 $(NAME): FORCE
-ifndef CARGO
-	$(error Rust toolchain not found. Install from https://rustup.rs or add rust_credit_check to exclude_modules)
-endif
 	@echo "Building Rust module $(NAME)..."
 	@cd $(CURDIR)/.. && \
 		OPENSIPS_SRC_DIR=$(OPENSIPS_ROOT) \
-		cargo build --release -p $(subst _,-,$(basename $(NAME)))
+		$(CARGO) build --release -p $(subst _,-,$(basename $(NAME)))
 	@cp $(RUST_TARGET)/librust_credit_check.so $(CURDIR)/$(NAME)
 	@echo "$(NAME) built successfully"
 
@@ -36,3 +44,5 @@ proper: clean
 
 install_module_custom:
 	@true
+
+endif

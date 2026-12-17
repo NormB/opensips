@@ -56,7 +56,11 @@
 # of opensips-modules-contrib.
 %global NATS_CONTRIB_MODULES nats event_nats cachedb_nats cachedb_nats_fts nats_consumer
 %global STANDALONE_CONTRIB_MODULES http_health %{?_with_nats:%{NATS_CONTRIB_MODULES}}
-%global SKIP_CONTRIB_MODULES %{!?_with_nats:%{NATS_CONTRIB_MODULES}}
+# The Rust modules need a Rust toolchain and fetch their crates from
+# crates.io at build time, so they are not packaged (target/ is their
+# cargo build output, not a module).
+%global RUST_CONTRIB_MODULES rust rust_acl rust_concurrent_calls rust_credit_check rust_http_webhook rust_refer_handler rust_sst
+%global SKIP_CONTRIB_MODULES %{RUST_CONTRIB_MODULES} target %{!?_with_nats:%{NATS_CONTRIB_MODULES}}
 
 # Database backends shipped as opensips-dbschema-<backend> packages.
 %global DBSCHEMA_MODULES berkeley mysql postgres sqlite
