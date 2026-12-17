@@ -434,7 +434,7 @@ cmd_fn!(w_concurrent_prometheus, |msg, _p0, _p1| {
 // ── MI commands ─────────────────────────────────────────────────────
 
 unsafe fn mi_str(params: *const sys::mi_params_t, name_nul: &str) -> Option<String> {
-    rust_common::mi_resp::mi_try_get_string_param(params.cast(), name_nul)
+    unsafe { rust_common::mi_resp::mi_try_get_string_param(params.cast(), name_nul) }
 }
 
 unsafe extern "C" fn mi_show(

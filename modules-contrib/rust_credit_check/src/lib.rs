@@ -250,7 +250,7 @@ impl RateTable {
             }
         }
         // Sort by prefix length descending (longest match first)
-        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        entries.sort_by_key(|e| std::cmp::Reverse(e.0.len()));
         RateTable { entries, default_rate }
     }
 
@@ -646,10 +646,7 @@ script_fn!(w_rust_credit_recheck, |msg, p0, _p1| {
 fn send_debit(account: &str, duration: i64, rate: f64) -> c_int {
     let cost = compute_debit_cost(duration.min(i64::from(i32::MAX)) as i32, rate);
     let payload = debit_payload(account, duration, cost);
-    let sent = WORKER.with(|w| match w.borrow().as_ref().and_then(|w| w.debits.as_ref()) {
-        Some(d) => Some(d.send(payload)),
-        None => None,
-    });
+    let sent = WORKER.with(|w| w.borrow().as_ref().and_then(|w| w.debits.as_ref()).map(|d| d.send(payload)));
     match sent {
         None => {
             opensips_log!(ERR, MOD, "debit for {account:?} not sent: debit_url is not set");

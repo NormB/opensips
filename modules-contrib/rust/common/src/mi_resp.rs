@@ -235,7 +235,10 @@ pub fn mi_param_error() -> MiResponsePtr {
 
 /// Try to extract a named string parameter from MI params.
 /// Returns `Some(String)` if present, `None` if missing.
-pub fn mi_try_get_string_param(
+///
+/// # Safety
+/// `params` must be the MI handler's params, and `name` must end in NUL.
+pub unsafe fn mi_try_get_string_param(
     params: *const mi_params_t,
     name: &str,
 ) -> Option<String> {
