@@ -125,21 +125,62 @@ fn cache_is_shared_between_processes() {
 #[test]
 fn call_start_end_gives_duration_and_account() {
     let s = shared(8, 8, 60);
-    s.call_start(b"cid-1@host", b"alice", 1000).unwrap();
+    s.call_start(b"cid-1@host", b"alice", 1.0, 1000).unwrap();
     assert_eq!(s.active_calls(), 1);
     assert_eq!(
         s.call_end(b"cid-1@host", 1180),
-        Some(Ended { account: b"alice".to_vec(), duration: 180 })
+        Some(Ended { account: b"alice".to_vec(), duration: 180, rate: 1.0 })
     );
     assert_eq!(s.active_calls(), 0);
     assert_eq!(s.call_end(b"cid-1@host", 1200), None, "ends once");
 }
 
 #[test]
+fn debit_rate_is_the_rate_the_call_was_checked_at() {
+    let s = shared(8, 8, 60);
+    s.call_start(b"cid-d", b"alice", 2.5, 1000).unwrap();
+    s.call_start(b"cid-p", b"alice", 1.0, 1000).unwrap();
+    assert_eq!(s.call_end(b"cid-d", 1060).unwrap().rate, 2.5);
+    assert_eq!(s.call_end(b"cid-p", 1060).unwrap().rate, 1.0);
+}
+
+#[test]
+fn answer_restarts_the_clock_once() {
+    let s = shared(8, 8, 60);
+    s.call_start(b"cid", b"alice", 1.0, 1000).unwrap();
+    assert!(s.call_answer(b"cid", 1030), "ringing time is not billed");
+    assert!(!s.call_answer(b"cid", 1050), "a retransmitted or forked 2xx keeps the first answer");
+    assert_eq!(s.call_end(b"cid", 1090).unwrap().duration, 60);
+    assert!(!s.call_answer(b"cid", 1100), "ended");
+    assert!(!s.call_answer(b"other", 1100), "never timed");
+    assert!(!s.call_answer(b"", 1100));
+}
+
+#[test]
+fn drop_forgets_a_call_without_a_debit() {
+    let s = shared(8, 8, 60);
+    s.call_start(b"cid", b"alice", 1.0, 1000).unwrap();
+    s.call_start(b"cid\0x", b"bob", 1.0, 1000).unwrap();
+    assert!(s.call_drop(b"cid"));
+    assert_eq!(s.call_end(b"cid", 1060), None);
+    assert!(!s.call_drop(b"cid"), "dropped once");
+    assert!(!s.call_drop(b""));
+    assert_eq!(s.active_calls(), 1, "only that Call-ID");
+}
+
+#[test]
+fn answer_in_one_process_is_seen_in_another() {
+    let s = shared(8, 8, 60);
+    s.call_start(b"cid", b"alice", 1.0, 1000).unwrap();
+    in_children(1, |_| assert!(s.call_answer(b"cid", 1040)));
+    assert_eq!(s.call_end(b"cid", 1100).unwrap().duration, 60);
+}
+
+#[test]
 fn concurrent_calls_of_one_account_are_timed_separately() {
     let s = shared(8, 8, 60);
-    s.call_start(b"cid-1", b"alice", 1000).unwrap();
-    s.call_start(b"cid-2", b"alice", 1100).unwrap();
+    s.call_start(b"cid-1", b"alice", 1.0, 1000).unwrap();
+    s.call_start(b"cid-2", b"alice", 1.0, 1100).unwrap();
     assert_eq!(s.call_end(b"cid-1", 1300).unwrap().duration, 300);
     assert_eq!(s.call_end(b"cid-2", 1300).unwrap().duration, 200);
 }
@@ -147,28 +188,28 @@ fn concurrent_calls_of_one_account_are_timed_separately() {
 #[test]
 fn retransmitted_invite_keeps_first_start() {
     let s = shared(8, 8, 60);
-    s.call_start(b"cid", b"alice", 1000).unwrap();
-    s.call_start(b"cid", b"alice", 1005).unwrap();
+    s.call_start(b"cid", b"alice", 1.0, 1000).unwrap();
+    s.call_start(b"cid", b"alice", 1.0, 1005).unwrap();
     assert_eq!(s.call_end(b"cid", 1060).unwrap().duration, 60);
 }
 
 #[test]
 fn clock_going_back_never_gives_negative_duration() {
     let s = shared(8, 8, 60);
-    s.call_start(b"cid", b"alice", 1000).unwrap();
+    s.call_start(b"cid", b"alice", 1.0, 1000).unwrap();
     assert_eq!(s.call_end(b"cid", 990).unwrap().duration, 0);
 }
 
 #[test]
 fn call_keys_bounds_and_adversarial() {
     let s = shared(8, 16, 60);
-    assert_eq!(s.call_start(b"", b"alice", 1), Err(TrackError::BadKey));
-    assert_eq!(s.call_start(b"cid", b"", 1), Err(TrackError::BadKey));
-    assert_eq!(s.call_start(&[b'c'; CALLID_LEN + 1], b"alice", 1), Err(TrackError::BadKey));
-    assert_eq!(s.call_start(b"cid", &[b'a'; ACCOUNT_LEN + 1], 1), Err(TrackError::BadKey));
-    s.call_start(&[b'c'; CALLID_LEN], &[b'a'; ACCOUNT_LEN], 1).unwrap();
+    assert_eq!(s.call_start(b"", b"alice", 1.0, 1), Err(TrackError::BadKey));
+    assert_eq!(s.call_start(b"cid", b"", 1.0, 1), Err(TrackError::BadKey));
+    assert_eq!(s.call_start(&[b'c'; CALLID_LEN + 1], b"alice", 1.0, 1), Err(TrackError::BadKey));
+    assert_eq!(s.call_start(b"cid", &[b'a'; ACCOUNT_LEN + 1], 1.0, 1), Err(TrackError::BadKey));
+    s.call_start(&[b'c'; CALLID_LEN], &[b'a'; ACCOUNT_LEN], 1.0, 1).unwrap();
     assert_eq!(s.call_end(&[b'c'; CALLID_LEN], 2).unwrap().account, vec![b'a'; ACCOUNT_LEN]);
-    s.call_start(b"c\0id", b"a\\\"\0", 1).unwrap();
+    s.call_start(b"c\0id", b"a\\\"\0", 1.0, 1).unwrap();
     assert_eq!(s.call_end(b"c", 2), None);
     assert_eq!(s.call_end(b"c\0id", 2).unwrap().account, b"a\\\"\0".to_vec());
 }
@@ -176,10 +217,10 @@ fn call_keys_bounds_and_adversarial() {
 #[test]
 fn full_call_table_drops_only_stale_calls() {
     let s = shared(8, 2, 60);
-    s.call_start(b"old", b"alice", 1000).unwrap();
-    s.call_start(b"live", b"bob", 1000 + STALE_CALL_SECS).unwrap();
-    assert_eq!(s.call_start(b"new", b"carol", 1000 + STALE_CALL_SECS - 1), Err(TrackError::Full));
-    s.call_start(b"new", b"carol", 1000 + STALE_CALL_SECS).unwrap();
+    s.call_start(b"old", b"alice", 1.0, 1000).unwrap();
+    s.call_start(b"live", b"bob", 1.0, 1000 + STALE_CALL_SECS).unwrap();
+    assert_eq!(s.call_start(b"new", b"carol", 1.0, 1000 + STALE_CALL_SECS - 1), Err(TrackError::Full));
+    s.call_start(b"new", b"carol", 1.0, 1000 + STALE_CALL_SECS).unwrap();
     assert_eq!(s.call_end(b"old", 0), None, "stale call dropped");
     assert!(s.call_end(b"live", 0).is_some());
     assert!(s.call_end(b"new", 0).is_some());
@@ -190,7 +231,7 @@ fn call_started_in_one_process_ends_in_another_exactly_once() {
     let s = shared(8, 64, 60);
     in_children(1, |_| {
         for i in 0..32 {
-            s.call_start(format!("cid-{i}").as_bytes(), b"alice", 1000).unwrap();
+            s.call_start(format!("cid-{i}").as_bytes(), b"alice", 1.0, 1000).unwrap();
         }
     });
     assert_eq!(s.active_calls(), 32);

@@ -1612,6 +1612,7 @@ dependencies = [
  "libc",
  "opensips-build",
  "opensips-rs",
+ "reqwest",
  "rust-common",
  "serde",
  "serde_json",

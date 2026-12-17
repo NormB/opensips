@@ -85,7 +85,7 @@ use opensips_rs::command::CommandFunctionParam;
 use opensips_rs::param::{Integer, ModString};
 use opensips_rs::sys;
 use opensips_rs::{cstr_lit, opensips_log};
-use rust_common::async_dispatch::FireAndForget;
+use rust_common::async_dispatch::{load_ca_file, DispatchConfig, Event, FireAndForget};
 use rust_common::http::Pool;
 use rust_common::event;
 use rust_common::stat::{StatVar, StatVarOpaque};
@@ -291,6 +291,8 @@ fn parse_warmup_response(body: &str, balance_field: &str) -> Vec<(String, f64)> 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 /// The rate table: read-only after `mod_init`, so every worker's copy agrees.
 static RATES: OnceLock<RateTable> = OnceLock::new();
+/// The certificates of `tls_ca_file`, read (and checked) in `mod_init`.
+static CA_CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
 
 /// What each worker keeps for itself: its HTTP client and debit sender.
 struct Worker {
@@ -339,7 +341,7 @@ macro_rules! stats {
 }
 
 stats!(checked, allowed, denied, errors, cache_hits, cache_misses,
-       debits_sent, debits_dropped, failovers, rechecks);
+       debits_sent, debits_dropped, debits_failed, failovers, rechecks);
 
 fn inc(s: &AtomicPtr<StatVarOpaque>) {
     if let Some(v) = StatVar::from_raw(s.load(Ordering::Relaxed)) {
@@ -462,6 +464,17 @@ unsafe extern "C" fn mod_init() -> c_int {
     if RATE_PER_MIN.get() <= 0 {
         opensips_log!(WARN, MOD, "rate_per_min must be positive: max durations will be 0");
     }
+    let ca = match (unsafe { TLS_CA_FILE.get_value() }).filter(|f| !f.is_empty()) {
+        Some(f) => match load_ca_file(f) {
+            Ok(c) => c,
+            Err(e) => {
+                opensips_log!(ERR, MOD, "tls_ca_file: {e}");
+                return -1;
+            }
+        },
+        None => Vec::new(),
+    };
+    let _ = CA_CERTS.set(ca);
 
     let (cache_cap, calls_cap) = (CACHE_SIZE.get(), MAX_CALLS.get());
     if cache_cap <= 0 || calls_cap <= 0 {
@@ -506,8 +519,31 @@ unsafe extern "C" fn mod_child_init(rank: c_int) -> c_int {
     let pool = Pool::new();
     pool.init(HTTP_TIMEOUT.get().clamp(1, 60), POOL_SIZE.get(), unsafe { TLS_CA_FILE.get_value() });
 
-    let debits = unsafe { DEBIT_URL.get_value() }.filter(|u| !u.is_empty()).map(|u| {
-        FireAndForget::new(u.to_string(), 256, HTTP_TIMEOUT.get().max(2) as u64, "application/json".to_string())
+    let debits = unsafe { DEBIT_URL.get_value() }.filter(|u| !u.is_empty()).and_then(|u| {
+        let cfg = DispatchConfig {
+            urls: vec![u.to_string()],
+            max_queue: 256,
+            timeout: std::time::Duration::from_secs(HTTP_TIMEOUT.get().max(2) as u64),
+            content_type: "application/json".to_string(),
+            headers: Vec::new(),
+            // a debit that timed out may have been booked: never resend
+            retry: Default::default(),
+            batch: Default::default(),
+            ca_certs: CA_CERTS.get().cloned().unwrap_or_default(),
+            // runs on the sender's thread: statistics only (atomic), no logging
+            observer: Some(std::sync::Arc::new(|e: &Event| {
+                if let Event::Failed { .. } = e {
+                    inc(&stat_ptr::debits_failed);
+                }
+            })),
+        };
+        match FireAndForget::start(cfg) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                opensips_log!(ERR, MOD, "cannot start the debit sender: {e}");
+                None
+            }
+        }
     });
 
     // the cache is shared: one worker warms it up for all
@@ -555,7 +591,7 @@ fn set_result(msg: *mut sys::sip_msg, balance: f64, rate: f64, show_rate: bool) 
 }
 
 /// Time the call of this INVITE for its debit at `credit_end()`.
-fn start_timing(msg: *mut sys::sip_msg, account: &str) {
+fn start_timing(msg: *mut sys::sip_msg, account: &str, rate: f64) {
     if DEBIT_ON_END.get() == 0 {
         return;
     }
@@ -565,7 +601,7 @@ fn start_timing(msg: *mut sys::sip_msg, account: &str) {
         opensips_log!(WARN, MOD, "no Call-ID: call of {account:?} not timed");
         return;
     };
-    if let Err(e) = shared.call_start(call_id.trim().as_bytes(), account.as_bytes(), now_secs()) {
+    if let Err(e) = shared.call_start(call_id.trim().as_bytes(), account.as_bytes(), rate, now_secs()) {
         opensips_log!(ERR, MOD, "call of {account:?} not timed: {e:?} (raise max_calls?)");
     }
 }
@@ -574,7 +610,13 @@ fn start_timing(msg: *mut sys::sip_msg, account: &str) {
 fn check(msg: *mut sys::sip_msg, account: &str, rate: f64, show_rate: bool, fresh: bool, start: bool) -> c_int {
     let balance = match query_balance(account, fresh) {
         Ok(b) => b,
-        Err(code) => return code,
+        Err(code) => {
+            // on_error=allow lets the call through: it is still billed
+            if code == 1 && start {
+                start_timing(msg, account, rate);
+            }
+            return code;
+        }
     };
     set_result(msg, balance, rate, show_rate);
     if balance > 0.0 {
@@ -582,7 +624,7 @@ fn check(msg: *mut sys::sip_msg, account: &str, rate: f64, show_rate: bool, fres
             inc(&stat_ptr::allowed);
         }
         if start {
-            start_timing(msg, account);
+            start_timing(msg, account, rate);
         }
         1
     } else {
@@ -699,7 +741,27 @@ script_fn!(w_rust_credit_end, |msg, p0, _p1| {
     if owner != account {
         opensips_log!(DBG, MOD, "credit_end({account:?}): debiting {owner:?}, who the call was checked for");
     }
-    send_debit(&owner, ended.duration, default_rate())
+    send_debit(&owner, ended.duration, ended.rate)
+});
+
+/// The Call-ID of this message (request or reply), trimmed.
+fn call_id_of(msg: *mut sys::sip_msg) -> Option<String> {
+    let m = unsafe { opensips_rs::SipMessage::from_raw(msg) };
+    m.header("Call-ID").map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+// credit_answer(): the INVITE of this Call-ID was answered; it is billed
+// from now. For an onreply_route, on a 2xx.
+script_fn!(w_rust_credit_answer, |msg, _p0, _p1| {
+    let (Some(shared), Some(cid)) = (SHARED.get(), call_id_of(msg)) else { return -1 };
+    if shared.call_answer(cid.as_bytes(), now_secs()) { 1 } else { -1 }
+});
+
+// credit_drop(): forget the call of this Call-ID without a debit (it was
+// not answered). For a failure_route, or a CANCEL.
+script_fn!(w_rust_credit_drop, |msg, _p0, _p1| {
+    let (Some(shared), Some(cid)) = (SHARED.get(), call_id_of(msg)) else { return -1 };
+    if shared.call_drop(cid.as_bytes()) { 1 } else { -1 }
 });
 
 script_fn!(w_rust_credit_clear, |_msg, p0, _p1| {
@@ -778,7 +840,19 @@ const STR_INT_PARAM: [sys::cmd_param; 9] = {
 struct SyncArray<T, const N: usize>([T; N]);
 unsafe impl<T, const N: usize> Sync for SyncArray<T, N> {}
 
-static CMDS: SyncArray<sys::cmd_export_, 11> = SyncArray([
+static CMDS: SyncArray<sys::cmd_export_, 13> = SyncArray([
+    sys::cmd_export_ {
+        name: cstr_lit!("credit_answer"),
+        function: Some(w_rust_credit_answer),
+        params: EMPTY_PARAMS,
+        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
+    },
+    sys::cmd_export_ {
+        name: cstr_lit!("credit_drop"),
+        function: Some(w_rust_credit_drop),
+        params: EMPTY_PARAMS,
+        flags: opensips_rs::route::REQ_FAIL_ONREPLY,
+    },
     sys::cmd_export_ {
         name: cstr_lit!("credit_check"),
         function: Some(w_rust_credit_check),

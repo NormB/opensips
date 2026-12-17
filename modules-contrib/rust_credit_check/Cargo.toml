@@ -2,12 +2,13 @@
 name = "rust-credit-check"
 version = "0.1.0"
 edition = "2021"
-description = "Prepaid credit/balance checking with per-worker cache for OpenSIPS"
+description = "Prepaid credit checks, call timing and debits for OpenSIPS, with a balance cache shared by all workers"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 opensips-rs = { path = "../rust/sdk" }
 rust-common = { path = "../rust/common" }
 serde = { version = "1", features = ["derive"] }

@@ -26,6 +26,8 @@ struct Cached {
 #[derive(Clone, Copy)]
 struct Call {
     started: i64,
+    rate: f64,
+    answered: bool,
     account_len: u16,
     account: [u8; ACCOUNT_LEN],
 }
@@ -46,11 +48,13 @@ pub enum Target {
     Backup,
 }
 
-/// A call ended: whose it was and how long it lasted.
-#[derive(Debug, PartialEq, Eq)]
+/// A call ended: whose it was, how long it lasted, and the rate per
+/// minute it was checked at.
+#[derive(Debug, PartialEq)]
 pub struct Ended {
     pub account: Vec<u8>,
     pub duration: i64,
+    pub rate: f64,
 }
 
 pub struct Shared {
@@ -128,11 +132,11 @@ impl Shared {
 
     /// Start timing a call. A Call-ID already being timed (a retransmitted
     /// or spiralled INVITE) keeps its first start time.
-    pub fn call_start(&self, call_id: &[u8], account: &[u8], now: i64) -> Result<(), TrackError> {
+    pub fn call_start(&self, call_id: &[u8], account: &[u8], rate: f64, now: i64) -> Result<(), TrackError> {
         if call_id.is_empty() || account.is_empty() || account.len() > ACCOUNT_LEN {
             return Err(TrackError::BadKey);
         }
-        let mut call = Call { started: now, account_len: account.len() as u16, account: [0; ACCOUNT_LEN] };
+        let mut call = Call { started: now, rate, answered: false, account_len: account.len() as u16, account: [0; ACCOUNT_LEN] };
         call.account[..account.len()].copy_from_slice(account);
         let put = || {
             self.calls.update(call_id, |e| {
@@ -161,7 +165,34 @@ impl Shared {
         Some(Ended {
             account: c.account[..usize::from(c.account_len)].to_vec(),
             duration: (now - c.started).max(0),
+            rate: c.rate,
         })
+    }
+
+    /// The call was answered: it is timed from `now`, so ringing time is
+    /// not billed. Only the first answer counts (a retransmitted or
+    /// forked 2xx changes nothing). False when the Call-ID is not being
+    /// timed or was already answered.
+    pub fn call_answer(&self, call_id: &[u8], now: i64) -> bool {
+        if call_id.is_empty() {
+            return false;
+        }
+        self.calls
+            .update(call_id, |e| match e {
+                Some(c) if !c.answered => {
+                    c.started = now;
+                    c.answered = true;
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Stop timing a call without a debit (a call that was not
+    /// answered). False when the Call-ID was not being timed.
+    pub fn call_drop(&self, call_id: &[u8]) -> bool {
+        !call_id.is_empty() && self.calls.remove(call_id).is_some()
     }
 
     #[must_use]

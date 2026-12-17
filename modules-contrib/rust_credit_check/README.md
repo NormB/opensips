@@ -100,11 +100,18 @@ Content-Type: application/json
 {"account":"alice","duration_secs":180,"cost":3.0}
 ```
 
-`cost` is `duration_secs * rate_per_min / 60`, rounded to two decimals.
+`cost` is `duration_secs * rate / 60`, rounded to two decimals, where
+`rate` is the rate the call was checked at: the destination's rate for
+[credit_check_dest()](#credit_check_destaccount-destination),
+`rate_per_min` otherwise (and always for `credit_debit()`).
 The body is built by a JSON serializer, so quotes or backslashes in the
 account cannot change its structure. Each worker queues up to 256
 debits; a debit that does not fit is dropped and counted in
-`debits_dropped`. Delivery is not retried. A queued debit also drops the
+`debits_dropped`. Delivery is not retried (a debit that timed out may
+have been booked); one that the debit URL refuses (non-2xx) or never
+answers is counted in `debits_failed`. An `https://` debit URL is
+checked against the system CAs and [tls_ca_file](#tls_ca_file-string).
+A queued debit also drops the
 account's cached balance, so the next check fetches the new balance.
 
 #### Script variables
@@ -292,10 +299,10 @@ modparam("rust_credit_check", "pool_size", 8)
 
 #### tls_ca_file (string)
 
-PEM file of an extra CA certificate, added to the system CAs, for an
-`https://` balance API signed by a private CA. An unreadable or invalid
-file is ignored silently. It applies to balance and warmup queries only,
-not to debits (see [Limitations](#limitations)).
+PEM file of one or more extra CA certificates, added to the system CAs,
+for an `https://` balance, warmup or debit URL signed by a private CA. A
+file that cannot be read or holds no certificate stops OpenSIPS from
+starting.
 
 *Default value is empty (system CAs only).*
 
@@ -351,7 +358,8 @@ What a check returns when the balance cannot be had (API unreachable,
 non-200 answer, no number at `balance_field`): `deny` returns -2
 (fail closed), `allow` returns 1 (fail open). Case-insensitive; any other
 value logs a warning and acts as `deny`. Under `allow`, the call is let
-through without `$var` values and without being timed for debit.
+through without `$var` values; with `debit_on_end` it is still timed, so
+[credit_end()](#credit_endaccount) bills it.
 
 *Default value is "deny".*
 
@@ -496,8 +504,8 @@ route {
 Like [credit_check()](#credit_checkaccount), but the max duration uses
 the rate of the longest [rate_file](#rate_file-string) prefix that
 starts *destination*, and `$var(credit_rate)` is set to that rate.
-Without a rate file it uses `rate_per_min`. The rate only affects the
-max duration: debits are always costed at `rate_per_min`.
+Without a rate file it uses `rate_per_min`. The rate sets the max
+duration and the cost of the call's debit (see [Debits](#debits)).
 
 Parameters:
 
@@ -608,8 +616,9 @@ route[credit_timeout] {
 #### credit_end(account)
 
 Ends the call timed under this request's Call-ID (normally the BYE) and
-queues its debit: duration from the successful check to now, cost at
-`rate_per_min`. The call is found by Call-ID, so it works whichever worker
+queues its debit: duration from the answer (see
+[credit_answer()](#credit_answer)) or, if that was not reported, from the
+successful check, to now; cost at the rate the call was checked at. The call is found by Call-ID, so it works whichever worker
 checked the INVITE and whichever side hangs up. The debit goes to the
 account the call was checked for; *account* is only compared with it and
 a difference is logged at debug level. Each call is debited once: a
@@ -623,7 +632,8 @@ Return codes:
 
 - *1* - the debit is queued.
 - *-1* - no call is timed under this Call-ID (not checked, checked
-  without `debit_on_end`, already ended, or no Call-ID header).
+  without `debit_on_end`, already ended or dropped, or no Call-ID
+  header).
 - *-2* - `debit_url` is not set (the call timing is still consumed),
   the worker's debit queue is full (the debit is dropped), or a bad
   parameter.
@@ -651,6 +661,75 @@ route {
 }
 ```
 
+
+#### credit_answer()
+
+Reports that the call of this message's Call-ID was answered: from now
+on it is timed for its debit, so ringing time is not billed. Call it in
+an `onreply_route` on a 2xx reply to the INVITE. Only the first answer
+counts; a retransmitted or forked 2xx changes nothing. Without it, a
+call is timed from its successful check.
+
+Return codes:
+
+- *1* - the call is timed from now.
+- *-1* - no call is timed under this Call-ID, or it was already
+  answered.
+
+```opensips
+loadmodule "sipmsgops.so"
+modparam("rust_credit_check", "billing_url", "http://127.0.0.1:8080/balance")
+modparam("rust_credit_check", "debit_url", "http://127.0.0.1:8080/debit")
+modparam("rust_credit_check", "debit_on_end", 1)
+
+route {
+    if (is_method("INVITE") && !has_totag()) {
+        if (!credit_check($fU)) {
+            sl_send_reply(402, "Payment Required");
+            exit;
+        }
+        t_on_reply("credit_answer");
+        t_on_failure("credit_unanswered");
+        t_relay();
+    }
+}
+
+onreply_route[credit_answer] {
+    if (t_check_status("2[0-9][0-9]"))
+        credit_answer();
+}
+
+failure_route[credit_unanswered] {
+    credit_drop();
+}
+```
+
+#### credit_drop()
+
+Forgets the call of this message's Call-ID without a debit: for a call
+that was not answered, from a `failure_route` (see the example of
+[credit_answer()](#credit_answer)) or on a CANCEL. Without it, the timing
+of an unanswered call stays in the table until a day has passed and room
+is needed (see [max_calls](#max_calls-integer)).
+
+Return codes:
+
+- *1* - the call is forgotten.
+- *-1* - no call is timed under this Call-ID.
+
+```opensips
+loadmodule "sipmsgops.so"
+modparam("rust_credit_check", "billing_url", "http://127.0.0.1:8080/balance")
+modparam("rust_credit_check", "debit_on_end", 1)
+
+route {
+    if (is_method("CANCEL")) {
+        credit_drop();
+        t_relay();
+        exit;
+    }
+}
+```
 
 #### credit_debit(account, duration_secs)
 
@@ -830,6 +909,11 @@ billing API; such failures are neither logged nor counted.
 Debits dropped because the worker's debit queue was full.
 
 
+#### debits_failed
+
+Debits the debit URL refused (non-2xx) or never answered.
+
+
 #### failovers
 
 Switches from the primary billing URL to the backup.
@@ -845,19 +929,16 @@ Calls to `credit_recheck()`.
 - Balance queries are synchronous: a cache miss blocks the SIP worker
   for up to `http_timeout`. There is no asynchronous variant, despite
   the name of `credit_check_async()`.
-- Calls are timed from the successful check of the INVITE, not from the
-  answer, so ringing time is billed. A call that is never answered keeps
-  its timing entry until `credit_end()` runs for its Call-ID or the entry
-  is older than a day and the table is full; there is no function to drop
-  a timing without a debit.
+- The module does not see replies or failures by itself: a script that
+  does not call [credit_answer()](#credit_answer) bills ringing time,
+  and one that does not call [credit_drop()](#credit_drop) keeps the
+  timing of an unanswered call until it is a day old and room is needed.
 - Only BYEs that pass through the script can be debited by
   `credit_end()`. Calls ended by OpenSIPS itself (a dialog timeout with
   BYE generation) need `credit_debit()` from a dialog hangup route.
-- Debits are costed at `rate_per_min`, even for calls checked with
-  `credit_check_dest()`; `rate_per_min` is an integer.
-- Debits are sent once, with no retry, and the debit sender does not use
-  `tls_ca_file`: an `https://` debit URL must be signed by a CA the
-  system trusts.
+- `rate_per_min` is an integer; fractional rates need a
+  [rate_file](#rate_file-string).
+- Debits are sent once, with no retry.
 - The timing table and the cache are not kept across restarts; calls in
   progress at a restart are not debited.
 - Accounts longer than 128 bytes are checked but neither cached nor
@@ -892,6 +973,17 @@ Calls to `credit_recheck()`.
   `timed_calls`.
 - The rate file is read once at startup; an unreadable `rate_file` now
   stops OpenSIPS from starting instead of silently using `rate_per_min`.
+- **Billing:** debits are costed at the rate the call was checked at
+  (the destination's, for `credit_check_dest()`); they used
+  `rate_per_min` for every call. A call let through by `on_error=allow`
+  is now timed and billed; it was not billed at all. New functions
+  [credit_answer()](#credit_answer) (bill from the answer, not the
+  INVITE) and [credit_drop()](#credit_drop) (forget an unanswered call).
+- Debits use [tls_ca_file](#tls_ca_file-string) (they trusted only the
+  system CAs), and a debit the URL refuses is counted in the new
+  statistic [debits_failed](#debits_failed). A `tls_ca_file` that
+  cannot be read or holds no certificate now stops the start; it was
+  ignored silently.
 - `recheck_interval_secs` has no effect (it never had); `rate_per_min`,
   `http_timeout` and `pool_size` are not clamped to 1 as earlier
   documentation said (see each parameter).
