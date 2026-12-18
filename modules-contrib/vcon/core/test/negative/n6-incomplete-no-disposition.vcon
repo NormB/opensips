@@ -1,0 +1,36 @@
+{
+  "vcon": "0.5.0",
+  "uuid": "019b2c5e-7a10-8c3d-9e2f-0a1b2c3d4e53",
+  "created_at": "2026-12-17T15:01:00.000Z",
+  "parties": [
+    {
+      "tel": "+15551230001",
+      "sip": "sip:alice@example.com"
+    },
+    {
+      "tel": "+15551230002",
+      "sip": "sip:bob@example.com"
+    }
+  ],
+  "dialog": [
+    {
+      "type": "incomplete",
+      "start": "2026-12-17T15:00:00.000Z",
+      "duration": 30,
+      "parties": 0
+    }
+  ],
+  "sessions": [
+    {
+      "start": "2026-12-17T15:00:00.000Z",
+      "duration": 30,
+      "parties": [
+        0,
+        1
+      ],
+      "dialog": [
+        0
+      ]
+    }
+  ]
+}

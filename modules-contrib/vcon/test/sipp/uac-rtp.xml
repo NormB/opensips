@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!--
+  Caller with media (rtpengine.sh): as uac.xml, but G.711 A-law and plays
+  @PCAP@ (a pcap; rtpengine.sh fills it in) after the ACK.  The original description follows.
+  Caller for the vcon tests: a quoted display name with escapes, an
+  RFC 7989 Session-ID and a P-Asserted-Identity; ACK and BYE follow the
+  Record-Route set.  The call lasts -d milliseconds.  A final reply other
+  than 200 is accepted (and ACKed by the proxy), so the same scenario
+  drives refused calls.
+-->
+<scenario name="vcon uac rtp">
+  <send retrans="500"><![CDATA[
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Alice \"A\" Smith" <sip:+15551230001@example.com>;tag=[pid]SIPpTag00[call_number]
+To: "Bob" <sip:[service]@example.com>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:alice@[local_ip]:[local_port]>
+P-Asserted-Identity: "Asserted Alice" <sip:+15559990001@example.com>
+Session-ID: ab30317f1a784dc48ff824d0d3715d86;remote=00000000000000000000000000000000
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=user1 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 8
+a=rtpmap:8 PCMA/8000
+
+]]></send>
+  <recv response="100" optional="true"/>
+  <recv response="180" optional="true"/>
+  <recv response="486" optional="true" next="refused"/>
+  <recv response="403" optional="true" next="refused"/>
+  <recv response="200" rrs="true"/>
+  <send><![CDATA[
+ACK [next_url] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+[routes]
+From: "Alice \"A\" Smith" <sip:+15551230001@example.com>;tag=[pid]SIPpTag00[call_number]
+[last_To:]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Contact: <sip:alice@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <nop>
+    <action>
+      <exec play_pcap_audio="@PCAP@"/>
+    </action>
+  </nop>
+  <pause/>
+  <send retrans="500"><![CDATA[
+BYE [next_url] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+[routes]
+From: "Alice \"A\" Smith" <sip:+15551230001@example.com>;tag=[pid]SIPpTag00[call_number]
+[last_To:]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Contact: <sip:alice@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="200" next="done"/>
+  <nop next="done"/>
+  <label id="refused"/>
+  <send><![CDATA[
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Alice \"A\" Smith" <sip:+15551230001@example.com>;tag=[pid]SIPpTag00[call_number]
+[last_To:]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <label id="done"/>
+</scenario>
