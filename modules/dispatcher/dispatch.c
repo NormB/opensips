@@ -2817,7 +2817,10 @@ void ds_check_timer(unsigned int ticks, void* param)
 							probing_sock),
 			&dlg) != 0 ) {
 				LM_ERR("failed to create new TM dlg\n");
-					continue;
+				if (pack->avps)
+					destroy_avp_list(&pack->avps);
+				shm_free(pack);
+				continue;
 			}
 			dlg->state = DLG_CONFIRMED;
 
@@ -2845,6 +2848,10 @@ void ds_check_timer(unsigned int ticks, void* param)
 				ds_set_state( pack->params.set_id, &pack->params.uri,
 					DS_PROBING_DST, 1, pack->params.partition, 1, 0,
 					MI_SSTR("failed to send probe"));
+				/* still set if TM failed before moving them into the
+				 * transaction; free_dlg() does not release them */
+				if (dlg->avps)
+					destroy_avp_list(&dlg->avps);
 				shm_free(pack);
 			}
 			tmb.free_dlg(dlg);
