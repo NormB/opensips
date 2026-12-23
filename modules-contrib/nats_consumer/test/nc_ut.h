@@ -85,6 +85,14 @@ struct nc_ut_fake {
 	int n_stream_info, n_stream_info_destroy;
 	char stream_info_name[256];
 
+	/* js_GetConsumerInfo / jsConsumerInfo_Destroy: the durable exists when
+	 * consumer_info_status is NATS_OK, with this start */
+	natsStatus consumer_info_status;
+	jsDeliverPolicy consumer_policy;
+	uint64_t consumer_start_seq;
+	int n_consumer_info, n_consumer_info_destroy;
+	char consumer_info_name[64], consumer_info_prefix[64];
+
 	/* the nats module's pool */
 	int connected;                 /* answer of pool_is_connected() */
 	int epoch;                     /* answer of pool_get_reconnect_epoch() */
