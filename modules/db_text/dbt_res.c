@@ -119,8 +119,8 @@ int dbt_result_free(dbt_result_p _dres)
 			}
 			pkg_free(_rp0->fields);
 		}
-		pkg_free(_rp0);
 		_rp=_rp->next;
+		pkg_free(_rp0);
 	}
 	if(_dres->colv)
 	{
