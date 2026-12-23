@@ -125,9 +125,6 @@ int lock_initialize( unsigned int timer_sets )
 	/* first try allocating semaphore sets with fixed number of semaphores */
 	LM_DBG("lock initialization started\n");
 
-	if (create_locks_init()<0)
-		goto error;
-
 	timer_group_lock=shm_malloc(timer_sets*TG_NR*sizeof(ser_lock_t));
 	if (timer_group_lock==0){
 		LM_CRIT("no more share mem\n");
@@ -219,6 +216,11 @@ again:
 	/* return success */
 	LM_INFO("semaphore arrays of size %d allocated\n", sem_nr );
 #endif /* GEN_LOCK_T_PREFERED*/
+
+	/* the last set: it takes what the system still has, the ones above are
+	 * probed for a common size */
+	if (create_locks_init()<0)
+		goto error;
 	return 0;
 error:
 	lock_cleanup();

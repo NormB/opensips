@@ -69,7 +69,9 @@ void lock_cleanup();
 /* Serialize the creation of transactions: held while a request is looked up
  * and, if new, while its transaction is built, callbacks included. Taken
  * before the lock of the hash entry, and never with a lock held that a
- * TMCB_REQUEST_IN callback may take. */
+ * TMCB_REQUEST_IN callback may take. Such a callback runs with it held, so
+ * it must not look up or create a transaction from a request itself
+ * (t_newtran(), t_check_trans(), t_lookup_original_t()). */
 void lock_create(unsigned int hash);
 void unlock_create(unsigned int hash);
 
