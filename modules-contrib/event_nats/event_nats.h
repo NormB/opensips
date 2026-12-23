@@ -50,8 +50,9 @@
 
 /* Unique bit flag for the NATS EVI transport.
  * Each EVI transport must claim a distinct bit position (0-31).
- * Bit 25 is assigned to event_nats; do not reuse in other transports. */
-#define NATS_FLAG    (1 << 25)
+ * Bits 20 to 30 belong to the event_* modules and the core's event routes,
+ * bit 31 is EVI_FREE_LIST. */
+#define NATS_FLAG    (1 << 19)
 
 /* Default NATS server URL used when no "nats_url" module parameter
  * is configured in opensips.cfg.  Connects to localhost on the
