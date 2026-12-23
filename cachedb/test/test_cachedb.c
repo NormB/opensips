@@ -499,6 +499,13 @@ static int test_map_set(cachedb_funcs *api, cachedb_con *con,
 	return 1;
 }
 
+static int count_map(cdb_pair_t *map, void *param)
+{
+	if (map->val.type == CDB_DICT)
+		(*(int *)param)++;
+	return 0;
+}
+
 static int test_map_get(cachedb_funcs *api, cachedb_con *con,
 	const cdb_dict_t *pairs1, const cdb_dict_t *pairs2)
 {
@@ -531,6 +538,12 @@ static int test_map_get(cachedb_funcs *api, cachedb_con *con,
 	cdb_free_rows(&res);
 
 	if (!ok(found == 2))
+		return 0;
+
+	found = 0;
+	key1.name.len--;   /* "key" */
+	if (!ok(cdb_map_foreach(api, con, &key1.name, count_map, &found) == 0) ||
+			!ok(found == 2))
 		return 0;
 
 	return 1;

@@ -916,33 +916,13 @@ static int get_val_from_dict(int idx, int is_str, cdb_dict_t *dict,
 	return 0;
 }
 
-int b2b_entities_restore_cdb(void)
+/* cdb_map_f: load one stored entity; only a lack of memory stops the restore */
+static int restore_entity(cdb_pair_t *pair, void *param)
 {
-	cdb_res_t res;
-	cdb_row_t *row;
-	struct list_head *_;
-	cdb_pair_t *pair;
 	int_str_t vals[DB_COLS_NO];
 	int bad, rc;
 
-	/* never start without the stored calls: b2b_logic would take them for
-	 * ended ones and remove them from the store */
-	if (b2be_cdbf.map_get(b2be_cdb, NULL, &res) != 0) {
-		LM_ERR("Failed to retrieve the stored entities\n");
-		return -1;
-	}
-
-	list_for_each (_, &res.rows) {
-		row = list_entry(_, cdb_row_t, list);
-		/* we have a single pair per row, that contains a dict
-		 * with all the fields */
-		pair = list_last_entry(&row->dict, cdb_pair_t, list);
-
-		if (pair->key.name.len <= cdb_key_prefix.len ||
-			memcmp(pair->key.name.s, cdb_key_prefix.s, cdb_key_prefix.len))
-			continue;
-
-		memset(vals, 0, sizeof vals);
+	memset(vals, 0, sizeof vals);
 
 #define GET_VAL(_idx, _is_str) \
 	do { \
@@ -950,53 +930,62 @@ int b2b_entities_restore_cdb(void)
 			bad = 1; \
 	} while (0)
 
-		bad = 0;
-		GET_VAL(0, 0);
-		GET_VAL(2, 1);
-		GET_VAL(3, 1);
+	bad = 0;
+	GET_VAL(0, 0);
+	GET_VAL(2, 1);
+	GET_VAL(3, 1);
 
-		GET_VAL(15, 0);
-		GET_VAL(4, 1);
-		GET_VAL(5, 1);
-		GET_VAL(6, 1);
-		GET_VAL(7, 1);
-		GET_VAL(8, 1);
-		GET_VAL(1, 1);
-		GET_VAL(16, 0);
-		GET_VAL(17, 0);
-		GET_VAL(9, 1);
-		GET_VAL(10, 1);
-		GET_VAL(21, 1);
-		GET_VAL(22, 1);
-		GET_VAL(18, 0);
-		GET_VAL(19, 0);
-		GET_VAL(20, 0);
-		GET_VAL(12, 1);
-		GET_VAL(13, 1);
-		GET_VAL(11, 1);
+	GET_VAL(15, 0);
+	GET_VAL(4, 1);
+	GET_VAL(5, 1);
+	GET_VAL(6, 1);
+	GET_VAL(7, 1);
+	GET_VAL(8, 1);
+	GET_VAL(1, 1);
+	GET_VAL(16, 0);
+	GET_VAL(17, 0);
+	GET_VAL(9, 1);
+	GET_VAL(10, 1);
+	GET_VAL(21, 1);
+	GET_VAL(22, 1);
+	GET_VAL(18, 0);
+	GET_VAL(19, 0);
+	GET_VAL(20, 0);
+	GET_VAL(12, 1);
+	GET_VAL(13, 1);
+	GET_VAL(11, 1);
 
-		GET_VAL(14, 1);
-		GET_VAL(23, 1);
+	GET_VAL(14, 1);
+	GET_VAL(23, 1);
 
-		GET_VAL(24, 0);
+	GET_VAL(24, 0);
 
-		GET_VAL(25, 1);
-		GET_VAL(26, 1);
+	GET_VAL(25, 1);
+	GET_VAL(26, 1);
 #undef GET_VAL
 
-		rc = bad ? -1 : load_entity(vals);
-		if (rc == -2) {
-			LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
-				pair->key.name.len, pair->key.name.s);
-			cdb_free_rows(&res);
-			return -1;
-		} else if (rc < 0) {
-			LM_ERR("skipping malformed b2b_entities record [%.*s]\n",
-				pair->key.name.len, pair->key.name.s);
-		}
+	rc = bad ? -1 : load_entity(vals);
+	if (rc == -2) {
+		LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
+			pair->key.name.len, pair->key.name.s);
+		return -1;
+	} else if (rc < 0) {
+		LM_ERR("skipping malformed b2b_entities record [%.*s]\n",
+			pair->key.name.len, pair->key.name.s);
 	}
 
-	cdb_free_rows(&res);
+	return 0;
+}
+
+int b2b_entities_restore_cdb(void)
+{
+	/* never start without the stored calls: b2b_logic would take them for
+	 * ended ones and remove them from the store */
+	if (cdb_map_foreach(&b2be_cdbf, b2be_cdb, &cdb_key_prefix,
+			restore_entity, NULL) != 0) {
+		LM_ERR("Failed to retrieve the stored entities\n");
+		return -1;
+	}
 
 	return 0;
 }

@@ -201,6 +201,35 @@ int register_cachedb(cachedb_engine* cde_entry)
 	return 0;
 }
 
+int cdb_map_foreach(const cachedb_funcs *cdbf, cachedb_con *con,
+		const str *prefix, cdb_map_f *f, void *param)
+{
+	struct list_head *it;
+	cdb_res_t res;
+	cdb_pair_t *map;
+	int rc = 0;
+
+	if (cdbf->map_foreach)
+		return cdbf->map_foreach(con, prefix, f, param);
+
+	if (cdbf->map_get(con, NULL, &res) != 0)
+		return -1;
+	list_for_each (it, &res.rows) {
+		/* a single pair per row, that holds a dict with all the fields */
+		map = list_last_entry(&list_entry(it, cdb_row_t, list)->dict,
+			cdb_pair_t, list);
+		if (map->key.name.len <= prefix->len ||
+				memcmp(map->key.name.s, prefix->s, prefix->len))
+			continue;
+		if (f(map, param) != 0) {
+			rc = -1;
+			break;
+		}
+	}
+	cdb_free_rows(&res);
+	return rc;
+}
+
 int cachedb_insert_connection(cachedb_engine *cde,cachedb_con *conn)
 {
 	cachedb_con_list *new,*it;
