@@ -85,6 +85,7 @@ static str method_cancel= {CANCEL, CANCEL_LEN};
 
 static str ok = str_init("OK");
 static str notAcceptable = str_init("Not Acceptable");
+static str noSuchCall = str_init("Call/Transaction Does Not Exist");
 str requestTerminated = str_init("Request Terminated");
 
 int get_new_entities(struct b2bl_new_entity **entity1,
@@ -1866,8 +1867,8 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 				memset(&rpl_data, 0, sizeof(b2b_rpl_data_t));
 				PREP_RPL_DATA(entity);
 				rpl_data.method =method_value;
-				rpl_data.code =400;
-				rpl_data.text =&notAcceptable;
+				rpl_data.code =481;
+				rpl_data.text =&noSuchCall;
 				run_b2be_api(&b2b_api, send_reply, &rpl_data);
 		}
 		b2bl_delete(tuple, hash_index, 1, 1);
