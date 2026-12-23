@@ -280,10 +280,12 @@ struct cell*  build_cell( struct sip_msg* p_msg, int full_uas)
 		new_cell->user_avps = *old;
 		*old = 0;
 
-		/* set now the hash index & label, in case begin callbacks need them
-		 * we are now under hash lock, so it's safe - vlad */
+		/* set now the hash index & label, in case begin callbacks need them;
+		 * the label is taken for good, as the entry is not locked meanwhile */
 		new_cell->hash_index = p_msg->hash_index;
-		new_cell->label = tm_table->entrys[ new_cell->hash_index].next_label;
+		LOCK_HASH(new_cell->hash_index);
+		new_cell->label = tm_table->entrys[new_cell->hash_index].next_label++;
+		UNLOCK_HASH(new_cell->hash_index);
 
 		/* move the pending callbacks to transaction -bogdan */
 		if (p_msg->id==tmcb_pending_id) {
@@ -401,7 +403,8 @@ error:
 
 
 /*  Takes an already created cell and links it into hash table on the
- *  appropriate entry. */
+ *  appropriate entry. The cell of a received request (see build_cell())
+ *  already has its label. */
 void insert_into_hash_table_unsafe( struct cell * p_cell, unsigned int _hash )
 {
 	struct entry* p_entry;
@@ -411,7 +414,8 @@ void insert_into_hash_table_unsafe( struct cell * p_cell, unsigned int _hash )
 	/* locates the appropriate entry */
 	p_entry = &tm_table->entrys[ _hash ];
 
-	p_cell->label = p_entry->next_label++;
+	if (is_local(p_cell))
+		p_cell->label = p_entry->next_label++;
 	if ( p_entry->last_cell )
 	{
 		p_entry->last_cell->next_cell = p_cell;

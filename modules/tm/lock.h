@@ -66,6 +66,13 @@ enum timer_groups {
 int lock_initialize( unsigned int timer_sets );
 void lock_cleanup();
 
+/* Serialize the creation of transactions: held while a request is looked up
+ * and, if new, while its transaction is built, callbacks included. Taken
+ * before the lock of the hash entry, and never with a lock held that a
+ * TMCB_REQUEST_IN callback may take. */
+void lock_create(unsigned int hash);
+void unlock_create(unsigned int hash);
+
 #ifdef DBG_LOCK
 #define lock(_s) _lock( (_s), __FILE__, __FUNCTION__, __LINE__ )
 #define unlock(_s) _unlock( (_s), __FILE__, __FUNCTION__, __LINE__ )

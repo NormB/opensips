@@ -73,6 +73,46 @@ static ser_lock_t* timer_group_lock=0; /* pointer to a TG_NR lock array,
 								    it's safer if we alloc this in shared mem
 									( required for fast lock ) */
 
+/* locks for creating transactions, one for each hash entry if the system has
+ * that many */
+static gen_lock_set_t* create_locks=0;
+
+static int create_locks_init(void)
+{
+	int n;
+
+	for (n=TM_TABLE_ENTRIES; n; n/=2) {
+		create_locks=lock_set_alloc(n);
+		if (create_locks==0)
+			continue;
+		if (lock_set_init(create_locks))
+			return 0;
+		lock_set_dealloc(create_locks);
+		create_locks=0;
+	}
+	LM_CRIT("cannot allocate the transaction creation locks\n");
+	return -1;
+}
+
+static void create_locks_destroy(void)
+{
+	if (create_locks) {
+		lock_set_destroy(create_locks);
+		lock_set_dealloc(create_locks);
+		create_locks=0;
+	}
+}
+
+void lock_create(unsigned int hash)
+{
+	lock_set_get(create_locks, hash%create_locks->size);
+}
+
+void unlock_create(unsigned int hash)
+{
+	lock_set_release(create_locks, hash%create_locks->size);
+}
+
 /* initialize the locks; return 0 on success, -1 otherwise
 */
 int lock_initialize( unsigned int timer_sets )
@@ -84,6 +124,9 @@ int lock_initialize( unsigned int timer_sets )
 
 	/* first try allocating semaphore sets with fixed number of semaphores */
 	LM_DBG("lock initialization started\n");
+
+	if (create_locks_init()<0)
+		goto error;
 
 	timer_group_lock=shm_malloc(timer_sets*TG_NR*sizeof(ser_lock_t));
 	if (timer_group_lock==0){
@@ -188,6 +231,7 @@ void lock_cleanup(void)
 {
 	/* must check if someone uses them, for now just leave them allocated*/
 	if (timer_group_lock) shm_free((void*)timer_group_lock);
+	create_locks_destroy();
 }
 
 #else
@@ -202,6 +246,7 @@ void lock_cleanup(void)
 
 	/* sibling double-check missing here; install a signal handler */
 
+	create_locks_destroy();
 	if (entry_semaphore !=0){
 		lock_set_destroy(entry_semaphore);
 		lock_set_dealloc(entry_semaphore);

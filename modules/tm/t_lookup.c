@@ -386,6 +386,13 @@ static int matching_3261( struct sip_msg *p_msg, struct cell **trans,
  *      negative - transaction wasn't found
  *      -2       -  possibly e2e ACK matched
  *      positive - transaction found
+ *
+ * Any request but an ACK waits here for the creation lock, so that one which
+ * was sent again finds the transaction that another process is building for
+ * it. If leave_new_locked is set and there is no transaction, that lock is
+ * left to the caller, for building one. An ACK does not need it: it follows a
+ * reply of a transaction that is complete. The entry itself is locked only
+ * for the search.
  */
 
 int t_lookup_request( struct sip_msg* p_msg , int leave_new_locked )
@@ -434,6 +441,8 @@ int t_lookup_request( struct sip_msg* p_msg , int leave_new_locked )
 	if (branch && branch->value.s && branch->value.len>MCOOKIE_LEN
 			&& memcmp(branch->value.s,MCOOKIE,MCOOKIE_LEN)==0) {
 		/* huhuhu! the cookie is there -- let's proceed fast */
+		if (!isACK)
+			lock_create(p_msg->hash_index);
 		LOCK_HASH(p_msg->hash_index);
 		match_status=matching_3261(p_msg,&p_cell,
 				/* skip transactions with different method; otherwise CANCEL
@@ -452,6 +461,8 @@ int t_lookup_request( struct sip_msg* p_msg , int leave_new_locked )
 	LM_DBG("proceeding to pre-RFC3261 transaction matching\n");
 
 	/* lock the whole entry*/
+	if (!isACK)
+		lock_create(p_msg->hash_index);
 	LOCK_HASH(p_msg->hash_index);
 
 	/* all the transactions from the entry are compared */
@@ -533,9 +544,9 @@ notfound:
 	/* no transaction found */
 	set_t(0);
 	e2eack_T = NULL;
-	if (!leave_new_locked || isACK) {
-		UNLOCK_HASH(p_msg->hash_index);
-	}
+	UNLOCK_HASH(p_msg->hash_index);
+	if (!leave_new_locked && !isACK)
+		unlock_create(p_msg->hash_index);
 	LM_DBG("no transaction found\n");
 	return -1;
 
@@ -552,6 +563,8 @@ found:
 	REF_UNSAFE( T );
 	set_kr(REQ_EXIST);
 	UNLOCK_HASH( p_msg->hash_index );
+	if (!isACK)
+		unlock_create(p_msg->hash_index);
 	LM_DBG("transaction found (T=%p)\n",T);
 	if (has_tran_tmcbs( T, TMCB_MSG_MATCHED_IN) )
 		run_trans_callbacks( TMCB_MSG_MATCHED_IN, T, p_msg, 0,0);
@@ -603,6 +616,7 @@ struct cell* t_lookupOriginalT(  struct sip_msg* p_msg )
 	if (branch && branch->value.s && branch->value.len>MCOOKIE_LEN
 			&& memcmp(branch->value.s,MCOOKIE,MCOOKIE_LEN)==0) {
 		/* huhuhu! the cookie is there -- let's proceed fast */
+		lock_create(hash_index); /* it may be about to be created */
 		LOCK_HASH(hash_index);
 		ret=matching_3261(p_msg, &p_cell,
 				/* we are seeking the original transaction --
@@ -619,6 +633,7 @@ struct cell* t_lookupOriginalT(  struct sip_msg* p_msg )
 		return 0;
 	}
 
+	lock_create(hash_index);
 	LOCK_HASH(hash_index);
 
 	/* all the transactions from the entry are compared */
@@ -685,6 +700,7 @@ notfound:
 	/* no transaction found */
 	LM_DBG("no CANCEL matching found! \n" );
 	UNLOCK_HASH(hash_index);
+	unlock_create(hash_index);
 	cancelled_T = NULL;
 	LM_DBG("t_lookupOriginalT completed\n");
 	return 0;
@@ -694,6 +710,7 @@ found:
 	cancelled_T = p_cell;
 	REF_UNSAFE( p_cell );
 	UNLOCK_HASH(hash_index);
+	unlock_create(hash_index);
 	/* run callback */
 	run_trans_callbacks( TMCB_TRANS_CANCELLED, cancelled_T, p_msg, 0,0);
 	LM_DBG("t_lookupOriginalT completed\n");
@@ -1016,12 +1033,16 @@ static inline int new_t(struct sip_msg *p_msg, int full_uas)
 		return E_OUT_OF_MEM;
 	}
 
-	insert_into_hash_table_unsafe( new_cell, p_msg->hash_index );
-	INIT_REF_UNSAFE(T);
 	/* init pointers to headers needed to construct local
 	   requests such as CANCEL/ACK
 	*/
 	init_new_t(new_cell, p_msg);
+
+	/* complete: from here on the others can find it */
+	LOCK_HASH(p_msg->hash_index);
+	insert_into_hash_table_unsafe( new_cell, p_msg->hash_index );
+	INIT_REF_UNSAFE(T);
+	UNLOCK_HASH(p_msg->hash_index);
 	return 1;
 }
 
@@ -1091,7 +1112,7 @@ int t_newtran( struct sip_msg* p_msg, int full_uas )
 		return 0;
 	}
 
-	/* from now on, be careful -- hash table is locked */
+	/* from now on, be careful -- the creation lock is held, unless an ACK */
 
 	if (lret==-2) { /* was it an e2e ACK ? if so, trigger a callback */
 		if (e2eack_T->relaied_reply_branch==-2) {
@@ -1128,7 +1149,7 @@ int t_newtran( struct sip_msg* p_msg, int full_uas )
 	}
 
 
-	UNLOCK_HASH(p_msg->hash_index);
+	unlock_create(p_msg->hash_index);
 	/* now, when the transaction state exists, check if
 	   there is a meaningful Via and calculate it; better
 	   do it now than later: state is established so that
@@ -1155,7 +1176,7 @@ int t_newtran( struct sip_msg* p_msg, int full_uas )
 
 	return 1;
 new_err:
-	UNLOCK_HASH(p_msg->hash_index);
+	unlock_create(p_msg->hash_index);
 	return my_err;
 
 }
