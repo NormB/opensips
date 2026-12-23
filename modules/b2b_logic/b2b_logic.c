@@ -156,6 +156,7 @@ void b2b_mark_todel( b2bl_tuple_t* tuple);
 
 /** Global variables */
 b2b_api_t b2b_api;
+struct tm_binds b2bl_tmb;
 b2bl_table_t b2bl_htable;
 unsigned int b2bl_hsize = 10;
 static char* script_req_route;
@@ -384,6 +385,7 @@ static const mi_export_t mi_cmds[] = {
 
 static const dep_export_t deps = {
 	{ /* OpenSIPS module dependencies */
+		{ MOD_TYPE_DEFAULT, "tm",           DEP_ABORT },
 		{ MOD_TYPE_DEFAULT, "b2b_entities", DEP_ABORT },
 		{ MOD_TYPE_NULL, NULL, 0 },
 	},
@@ -432,6 +434,12 @@ static int mod_init(void)
 	if(load_b2b_api(&b2b_api)< 0)
 	{
 		LM_ERR("Failed to load b2b api\n");
+		return -1;
+	}
+
+	if(load_tm_api(&b2bl_tmb)!=0)
+	{
+		LM_ERR("Failed to load the tm api\n");
 		return -1;
 	}
 

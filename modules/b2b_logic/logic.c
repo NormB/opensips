@@ -2790,6 +2790,27 @@ static void gen_fromtag(str* callid, str* fromtag, str* uri, struct sip_msg* msg
 }
 
 
+/* Create the transaction of a request that is to become a server entity,
+ * unless the script did. It runs the request-in callbacks of other modules,
+ * which may ask for a session: call it with no session locked. */
+int b2bl_newtran(struct sip_msg *msg)
+{
+	struct cell *t = b2bl_tmb.t_gett();
+	int ret;
+
+	if (t && t != T_UNDEFINED)
+		return 0;
+
+	ret = b2bl_tmb.t_newtran(msg);
+	if (ret < 1) {
+		LM_DBG("%s\n", ret == 0 ? "It is a retransmission, drop" :
+			"Error when creating tm transaction");
+		return -1;
+	}
+
+	return 0;
+}
+
 str* create_top_hiding_entities(struct sip_msg* msg, b2bl_cback_f cbf,
 	void* cb_param, unsigned int cb_mask, str* custom_hdrs, struct b2b_params *params)
 {
@@ -2835,6 +2856,9 @@ str* create_top_hiding_entities(struct sip_msg* msg, b2bl_cback_f cbf,
 			return NULL;
 		}
 	}
+
+	if (b2bl_newtran(msg) < 0)
+		return NULL;
 
 	hash_index = core_hash(&to_uri, &from_uri, b2bl_hsize);
 	tuple = b2bl_insert_new(msg, hash_index, params,
@@ -3264,6 +3288,9 @@ str* b2b_process_scenario_init(struct sip_msg* msg, b2bl_cback_f cbf,
 			goto error;
 		}
 	}
+
+	if (b2bl_newtran(msg) < 0)
+		goto error;
 
 	/* create new scenario instance record */
 	tuple = b2bl_insert_new(msg, hash_index, init_params,

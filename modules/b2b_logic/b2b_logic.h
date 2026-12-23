@@ -32,6 +32,7 @@
 #include "../../cachedb/cachedb.h"
 #include "../../timer.h"
 #include "../b2b_entities/b2be_load.h"
+#include "../tm/tm_load.h"
 #include "../../lib/csv.h"
 
 enum b2b_tuple_state {
@@ -99,6 +100,7 @@ enum b2b_tuple_state {
 #define WRITE_BACK    2
 
 extern b2b_api_t b2b_api;
+extern struct tm_binds b2bl_tmb;
 
 enum {
 	B2B_INVITE,
@@ -243,6 +245,7 @@ static inline int b2b_get_request_id(str* request)
 			lock_release(&b2bl_htable[hash_index].lock); \
 	} while (0)
 
+int b2bl_newtran(struct sip_msg *msg);
 int b2b_add_dlginfo(str* key, str* entity_key,int src, b2b_dlginfo_t* info, void *param);
 int b2b_server_notify(struct sip_msg* msg, str* key, int type,
 		str *logic_key, void* param, int flags);

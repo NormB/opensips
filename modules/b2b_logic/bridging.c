@@ -2233,6 +2233,23 @@ int b2bl_bridge_msg(struct sip_msg* msg, str* key, int entity_no,
 		return -1;
 	}
 
+	/* save tuple in context for access in the request route, and in the
+	 * callbacks run while the transaction is created */
+	ctx = b2b_api.get_context();
+	if (!ctx) {
+		LM_ERR("Failed to get b2b context\n");
+		return -1;
+	}
+	ctx->init = 1;
+	ctx->hash_index = hash_index;
+	ctx->local_index = local_index;
+
+	/* before the transaction keeps its copy of the message */
+	b2b_api.apply_lumps(msg);
+
+	if (b2bl_newtran(msg) < 0)
+		return -1;
+
 	/* extract the entity and delete the tuple */
 	B2BL_LOCK_GET(hash_index);
 
@@ -2264,16 +2281,6 @@ int b2bl_bridge_msg(struct sip_msg* msg, str* key, int entity_no,
 	}
 
 	local_ctx_vals = NULL;
-
-	/* save tuple in context for access in the request route */
-	ctx = b2b_api.get_context();
-	if (!ctx) {
-		LM_ERR("Failed to get b2b context\n");
-		goto error;
-	}
-	ctx->init = 1;
-	ctx->hash_index = hash_index;
-	ctx->local_index = local_index;
 
 	if(entity_no!=0 && entity_no!=1)
 	{
@@ -2333,8 +2340,6 @@ int b2bl_bridge_msg(struct sip_msg* msg, str* key, int entity_no,
 			goto error;
 		}
 	}
-
-	b2b_api.apply_lumps(msg);
 
 	if (b2b_msg_get_from(msg, &from_uri, &from_dname)< 0 ||
 	b2b_msg_get_to(msg, &to_uri, tuple->init_flags)< 0)

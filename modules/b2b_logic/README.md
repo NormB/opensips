@@ -65,6 +65,7 @@ same effects as calling [b2b_handle_reply()](#b2b_handle_replyflags) from such a
 #### OpenSIPS Modules
 
 
+- *tm*
 - *b2b_entities, a db module*
 
 
