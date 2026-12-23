@@ -53,6 +53,11 @@ void cachedb_free_url(struct cachedb_url *list);
 cachedb_con* cachedb_do_init(str *url,void* (*new_connection)(struct cachedb_id *));
 void cachedb_do_close(cachedb_con *con, void (*free_connection)(cachedb_pool_con *));
 
+/* A map, as map_foreach() gives it: a pair named after the map's key, that
+ * holds a dict of the fields. It is valid during the call only. Any return
+ * value but 0 stops the iteration. */
+typedef int (cdb_map_f) (cdb_pair_t *map, void *param);
+
 typedef struct cachedb_funcs_t {
 	cachedb_con * (*init) (str *url);
 	void (*destroy) (cachedb_con *con);
@@ -157,6 +162,14 @@ typedef struct cachedb_funcs_t {
 		const cdb_dict_t *pairs);
 	int (*map_remove) (cachedb_con *con, const str *key, const str *subkey);
 
+	/**
+	 * map_foreach() - optional: call @f with each map, one at a time, so
+	 * that the store never has to be in memory whole. Callers use
+	 * cdb_map_foreach(), which falls back to map_get().
+	 */
+	int (*map_foreach) (cachedb_con *con, const str *prefix, cdb_map_f *f,
+		void *param);
+
 	/* Checks if the database is replicated (in an OpenSIPS cluster).
 	 * Currently only makes sense for cachedb_local
 	 */
@@ -188,6 +201,14 @@ int cachedb_raw_query(str* cachedb_engine, str* attr, cdb_raw_entry ***reply,
 			int expected_key_no,int *val_no);
 
 int cachedb_bind_mod(str *url,cachedb_funcs *funcs);
+
+/**
+ * cdb_map_foreach() - call @f with each map whose key starts with @prefix.
+ *
+ * Return: 0 when every map was read and @f returned 0 for each, -1 otherwise.
+ */
+int cdb_map_foreach(const cachedb_funcs *cdbf, cachedb_con *con,
+		const str *prefix, cdb_map_f *f, void *param);
 int cachedb_put_connection(str *cachedb_name,cachedb_con *con);
 
 void cachedb_end_connections(str *cachedb_name);

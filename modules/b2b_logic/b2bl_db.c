@@ -823,81 +823,70 @@ static void get_val_from_dict(int idx, int is_str, cdb_dict_t *dict,
 	}
 }
 
-int b2b_logic_restore_cdb(void)
+/* cdb_map_f: load one stored tuple; only a lack of memory stops the restore */
+static int restore_tuple(cdb_pair_t *pair, void *param)
 {
-	cdb_res_t res;
-	cdb_row_t *row;
-	struct list_head *_;
-	cdb_pair_t *pair;
 	int_str_t vals[DB_COLS_NO];
 	int rc;
 	str tkey;
 
-	if (b2bl_cdbf.map_get(b2bl_cdb, NULL, &res) != 0) {
-		LM_ERR("Failed to retrieve the stored tuples\n");
-		return -1;
-	}
-
-	list_for_each (_, &res.rows) {
-		row = list_entry(_, cdb_row_t, list);
-		/* we have a single pair per row, that contains a dict
-		 * with all the fields */
-		pair = list_last_entry(&row->dict, cdb_pair_t, list);
-
-		if (pair->key.name.len <= cdb_key_prefix.len ||
-			memcmp(pair->key.name.s, cdb_key_prefix.s, cdb_key_prefix.len))
-			continue;
-
-		memset(vals, 0, sizeof vals);
+	memset(vals, 0, sizeof vals);
 
 #define GET_VAL(_idx, _is_str) \
-		get_val_from_dict(_idx, _is_str, &pair->val.val.dict, vals)
+	get_val_from_dict(_idx, _is_str, &pair->val.val.dict, vals)
 
-		GET_VAL(0, 1);
-		GET_VAL(1, 1);
-		GET_VAL(2, 0);
-		GET_VAL(3, 0);
+	GET_VAL(0, 1);
+	GET_VAL(1, 1);
+	GET_VAL(2, 0);
+	GET_VAL(3, 0);
 
-		GET_VAL(4, 0);
-		GET_VAL(5, 1);
-		GET_VAL(6, 1);
-		GET_VAL(7, 1);
-		GET_VAL(8, 1);
-		GET_VAL(9, 1);
+	GET_VAL(4, 0);
+	GET_VAL(5, 1);
+	GET_VAL(6, 1);
+	GET_VAL(7, 1);
+	GET_VAL(8, 1);
+	GET_VAL(9, 1);
 
-		GET_VAL(10, 0);
-		GET_VAL(11, 1);
-		GET_VAL(12, 1);
-		GET_VAL(13, 1);
-		GET_VAL(14, 1);
-		GET_VAL(15, 1);
+	GET_VAL(10, 0);
+	GET_VAL(11, 1);
+	GET_VAL(12, 1);
+	GET_VAL(13, 1);
+	GET_VAL(14, 1);
+	GET_VAL(15, 1);
 
-		GET_VAL(16, 0);
-		GET_VAL(17, 1);
-		GET_VAL(18, 1);
-		GET_VAL(19, 1);
-		GET_VAL(20, 1);
+	GET_VAL(16, 0);
+	GET_VAL(17, 1);
+	GET_VAL(18, 1);
+	GET_VAL(19, 1);
+	GET_VAL(20, 1);
 #undef GET_VAL
 
-		rc = load_tuple(vals);
-		if (rc == -2) {
-			LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
-				pair->key.name.len, pair->key.name.s);
-			cdb_free_rows(&res);
-			bad_rec_flush(0);
-			return -1;
-		} else if (rc == -1) {
-			LM_ERR("skipping malformed b2b_logic record [%.*s], it will "
-				"be removed from the store\n",
-				pair->key.name.len, pair->key.name.s);
-			/* the map key is [prefix][tuple key] */
-			tkey.s = pair->key.name.s + cdb_key_prefix.len;
-			tkey.len = pair->key.name.len - cdb_key_prefix.len;
-			bad_rec_add(&tkey);
-		}
+	rc = load_tuple(vals);
+	if (rc == -2) {
+		LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
+			pair->key.name.len, pair->key.name.s);
+		return -1;
+	} else if (rc == -1) {
+		LM_ERR("skipping malformed b2b_logic record [%.*s], it will "
+			"be removed from the store\n",
+			pair->key.name.len, pair->key.name.s);
+		/* the map key is [prefix][tuple key] */
+		tkey.s = pair->key.name.s + cdb_key_prefix.len;
+		tkey.len = pair->key.name.len - cdb_key_prefix.len;
+		bad_rec_add(&tkey);
 	}
 
-	cdb_free_rows(&res);
+	return 0;
+}
+
+int b2b_logic_restore_cdb(void)
+{
+	if (cdb_map_foreach(&b2bl_cdbf, b2bl_cdb, &cdb_key_prefix,
+			restore_tuple, NULL) != 0) {
+		LM_ERR("Failed to retrieve the stored tuples\n");
+		bad_rec_flush(0);
+		return -1;
+	}
 	bad_rec_flush(1);
 
 	return 0;
