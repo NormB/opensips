@@ -28,7 +28,9 @@
  *     subkey.  Values keep their type (string, int32, null).
  *   - map_get(key) returns one row per map: a single pair named after the
  *     map key (is_pk) whose value is a dict of the fields; key NULL
- *     returns every map (b2b restores this way at startup).
+ *     returns every map.
+ *   - map_foreach(prefix, f) gives f each map whose key starts with prefix,
+ *     holding one map at a time (b2b restores this way at startup).
  *   - map_remove(key, NULL) deletes the map; (key, subkey) deletes it and
  *     its group membership; (NULL, subkey) deletes every map of the group.
  *
@@ -40,10 +42,10 @@
  * result the way cdb_free_rows() does must release everything.
  *
  * The KV keeps its stream too (every put and delete is a message, one per
- * key unless a test keeps history), which the fake js_DirectGetMsg() reads
- * the way the server answers next_by_subj: map listings must find the
- * keys there, never through a consumer (kvStore_KeysWithFilters), except
- * on a stream without direct gets.
+ * key unless a test keeps history).  The fake STREAM.INFO gives its keys and
+ * last sequence, as the leader does; the fake direct get answers multi_last
+ * the way a server does, as a replica that may be behind: map listings must
+ * notice that, and never use a consumer (kvStore_KeysWithFilters).
  */
 
 #include <tap.h>
@@ -67,6 +69,9 @@
 #include "cn_ut_fake.h"
 
 
+/* the limits of a listing, made small (../cachedb_nats_native.c) */
+void cn_ut_map_limits(int info_page, int read_keys, int pause_us);
+
 static int broker_up = 1;
 
 static int f_is_connected(void) { return broker_up; }
@@ -85,22 +90,31 @@ static int bad_keys;    /* keys the broker would have refused */
 
 /* the bucket's stream: one message per put or delete */
 enum { OP_PUT, OP_DEL, OP_PURGE, OP_MARKER_MAXAGE };
-struct fmsg_log { char *key; uint64_t seq; int op; int gone; };
+/* gone: the sequence that replaced it (1: expired), 0 while it is there */
+struct fmsg_log { char *key; uint64_t seq, gone; int op;
+	char *val; int len; };
 static struct fmsg_log slog[8192];
 static int nslog;
 static int keep_history;  /* 0: the stream keeps one message per key */
 
+static struct fkv *kv_find(const char *k);
 static void stream_append(const char *k, uint64_t seq, int op)
 {
+	struct fkv *e;
 	int i;
 	if (!keep_history)
 		for (i = 0; i < nslog; i++)
 			if (!slog[i].gone && !strcmp(slog[i].key, k))
-				slog[i].gone = 1;
+				slog[i].gone = seq;
 	slog[nslog].key = strdup(k);
 	slog[nslog].seq = seq;
 	slog[nslog].op = op;
 	slog[nslog].gone = 0;
+	if (op == OP_PUT && (e = kv_find(k))) {
+		slog[nslog].val = malloc(e->len + 1);
+		memcpy(slog[nslog].val, e->val, e->len + 1);
+		slog[nslog].len = e->len;
+	}
 	nslog++;
 }
 
@@ -154,12 +168,14 @@ static natsStatus fake_PutString(uint64_t *rev, kvStore *kv, const char *k,
 	const char *v)
 { return fake_Put(rev, kv, k, v, (int)strlen(v)); }
 
+static int n_get;
 struct fentry { char *key; char *val; int len; uint64_t rev; };
 static natsStatus fake_Get(kvEntry **out, kvStore *kv, const char *k)
 {
 	struct fkv *e;
 	struct fentry *fe;
 	(void)kv;
+	n_get++;
 	if (!key_valid(k)) { bad_keys++; return NATS_INVALID_ARG; }
 	e = kv_find(k);
 	if (!e || !e->live)
@@ -190,6 +206,85 @@ static void stream_tombstone(const char *k, int op)
 	struct fkv *e = kv_find(k);
 	if (e) e->live = 0;
 	stream_append(k, ++kv_rev, op);
+}
+
+/* the bucket's stream, from its leader: whether it takes direct
+ * gets, the keys of a filter and the last sequence */
+static int allow_direct = 1;
+static int n_names, n_info_live;
+static int names_fail;
+static void (*at_names)(void);     /* run before each list of the keys */
+static int subj_match(const char *filter, const char *key);
+static natsStatus fake_OptionsInit(jsOptions *o)
+{ memset(o, 0, sizeof *o); return NATS_OK; }
+static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
+	const char *stream, jsOptions *o, jsErrCode *e)
+{
+	static jsStreamConfig cfg;
+	jsStreamInfo *info;
+	jsStreamStateSubjects *subjects;
+	char filter[2600], *p = filter;
+	const char *f;
+	int i;
+
+	(void)js; (void)e;
+	if (strcmp(stream, "KV_b2b"))
+		return NATS_NOT_FOUND;
+	cfg.AllowDirect = allow_direct;
+	n_names++;
+	if (at_names)
+		at_names();
+	if (names_fail)
+		return NATS_TIMEOUT;
+	info = calloc(1, sizeof *info);
+	info->Config = &cfg;
+	info->State.LastSeq = kv_rev;
+	info->State.Msgs = nslog;
+	n_info_live++;
+	*si = info;
+	f = o->Stream.Info.SubjectsFilter;
+	if (!f || strncmp(f, "$KV.b2b.", 8))
+		return NATS_OK;
+	for (f += 8; *f; f++) {   /* it goes into a JSON string as it is */
+		if (*f == '\\')
+			f++;
+		*p++ = *f;
+	}
+	*p = '\0';
+	/* each key once, in no useful order */
+	subjects = calloc(1, sizeof *subjects);
+	subjects->List = calloc(nkv + 1, sizeof *subjects->List);
+	for (i = nkv - 1; i >= 0; i--) {
+		int j;
+		char *subject;
+		for (j = 0; j < nslog && (slog[j].gone ||
+				strcmp(slog[j].key, kvs[i].key)); j++);
+		if (j == nslog || !subj_match(filter, kvs[i].key))
+			continue;
+		subject = malloc(strlen(kvs[i].key) + 9);
+		sprintf(subject, "$KV.b2b.%s", kvs[i].key);
+		subjects->List[subjects->Count++].Subject = subject;
+	}
+	if (subjects->Count) {
+		info->State.Subjects = subjects;
+	} else {
+		free(subjects->List);
+		free(subjects);
+	}
+	return NATS_OK;
+}
+static void fake_StreamInfo_Destroy(jsStreamInfo *si)
+{
+	int i;
+	if (!si) return;
+	n_info_live--;
+	if (si->State.Subjects) {
+		for (i = 0; i < si->State.Subjects->Count; i++)
+			free((char *)si->State.Subjects->List[i].Subject);
+		free(si->State.Subjects->List);
+		free(si->State.Subjects);
+	}
+	free(si);
 }
 
 /* subject match: '*' one token, '>' one or more trailing tokens */
@@ -252,67 +347,142 @@ static void fake_Destroy(kvEntry *e)
 }
 static const char *fake_GetText(natsStatus s) { (void)s; return "fake"; }
 
-/* ── direct get (next_by_subj) over the stream ──────────────────── */
+/* ── direct get of the last message of each key (multi_last) ─────── */
 
-struct fmsg { char subject[1200]; uint64_t seq; int op; };
-static int n_dg, n_msg_live;    /* requests made, messages not destroyed */
-static int dg_bad_req;          /* a request not on the bucket's stream */
-static uint64_t dg_last_seq;    /* the sequences asked must only grow */
-static natsStatus dg_status;    /* answer every request with this */
-static int dg_fail_after = -1;  /* ... or fail (timeout) after N answers */
+/* one message of an answer; status: the closing one */
+struct fmsg {
+	const char *status;
+	char subject[1200], seq_s[24], pending[24], last[24], upto[24];
+	int op, len;
+	char *val;
+	struct fmsg *next;
+};
+static struct fmsg *answer;     /* the messages not read yet */
+static int n_req, n_msg_live;   /* requests made, messages not destroyed */
+static int n_sub_live;          /* subscriptions and inboxes not destroyed */
+static int req_bad;             /* a request that is not as it should be */
+static natsStatus dg_status;    /* answer every read with this */
+static int srv_max = 1000;      /* messages the server gives in one answer */
+static int srv_old;             /* a server before 2.11: no multi_last */
+static int rep_behind;          /* answers from a replica that is behind (-1: all) */
+static uint64_t rep_seq;        /* ... whose last sequence is this */
+static int lose_nth;            /* the nth message of an answer is lost */
+static int stop_after = -1;     /* reads time out after N messages */
+static const char *srv_error;   /* the status the server answers with */
+static void (*between)(void);   /* run before a request that goes on */
+static void (*at_read)(void);   /* run before each request */
 
-static natsStatus fake_DirectGet(natsMsg **out, jsCtx *js, const char *stream,
-	jsOptions *opts, jsDirectGetMsgOptions *dg)
+static struct fmsg *answer_add(const char *status, struct fmsg_log *l, int pending,
+	uint64_t last)
 {
-	static const char pfx[] = "$KV.b2b.";
-	struct fmsg *m;
-	int i, best = -1;
-	(void)js; (void)opts;
-	n_dg++;
-	if (dg_status != NATS_OK)
-		return dg_status;
-	if (dg_fail_after >= 0 && n_dg > dg_fail_after)
-		return NATS_TIMEOUT;
-	if (dg->Sequence == 1)
-		dg_last_seq = 0;   /* a new listing */
-	if (strcmp(stream, "KV_b2b") || !dg->NextBySubject || dg->LastBySubject ||
-			strncmp(dg->NextBySubject, pfx, sizeof pfx - 1) ||
-			dg->Sequence <= dg_last_seq)
-		dg_bad_req++;
-	dg_last_seq = dg->Sequence;
-	for (i = 0; i < nslog; i++)
-		if (!slog[i].gone && slog[i].seq >= dg->Sequence &&
-				subj_match(dg->NextBySubject + sizeof pfx - 1, slog[i].key) &&
-				(best < 0 || slog[i].seq < slog[best].seq))
-			best = i;
-	if (best < 0)
-		return NATS_NOT_FOUND;
-	m = malloc(sizeof *m);
-	snprintf(m->subject, sizeof m->subject, "%s%s", pfx, slog[best].key);
-	m->seq = slog[best].seq;
-	m->op = slog[best].op;
+	struct fmsg *m = calloc(1, sizeof *m), **p = &answer;
+
+	m->status = status;
+	if (l) {
+		snprintf(m->subject, sizeof m->subject, "$KV.b2b.%s", l->key);
+		snprintf(m->seq_s, sizeof m->seq_s, "%llu", (unsigned long long)l->seq);
+		m->op = l->op;
+		m->val = l->val;
+		m->len = l->len;
+	}
+	if (pending >= 0) {
+		snprintf(m->pending, sizeof m->pending, "%d", pending);
+		snprintf(m->last, sizeof m->last, "%llu", (unsigned long long)last);
+	}
+	while (*p)
+		p = &(*p)->next;
+	*p = m;
 	n_msg_live++;
-	*out = (natsMsg *)m;
-	return NATS_OK;
+	return m;
 }
-static natsStatus fake_DGOptsInit(jsDirectGetMsgOptions *o)
-{ memset(o, 0, sizeof *o); return NATS_OK; }
-static const char *fake_MsgSubject(const natsMsg *msg)
-{ return ((const struct fmsg *)msg)->subject; }
-static uint64_t fake_MsgSeq(natsMsg *msg)
-{ return ((struct fmsg *)msg)->seq; }
-static natsStatus fake_HeaderGet(natsMsg *msg, const char *key, const char **v)
+/* the stream's message i as a replica whose last sequence is upto has it */
+static int rep_has(int i, uint64_t upto)
 {
-	int op = ((struct fmsg *)msg)->op;
-	if (!strcmp(key, "KV-Operation") && (op == OP_DEL || op == OP_PURGE)) {
-		*v = op == OP_DEL ? "DEL" : "PURGE";
+	return slog[i].seq <= upto && (!slog[i].gone || slog[i].gone > upto);
+}
+static natsStatus fake_PublishRequest(natsConnection *nc, const char *subj,
+	const char *reply, const void *data, int len)
+{
+	static const char pfx[] = "\"$KV.b2b.";
+	static char pick[sizeof slog / sizeof *slog];
+	char *req, key[1200], *p, *o;
+	struct fmsg *eob;
+	unsigned long long seq = 0;
+	uint64_t last = 0, upto = kv_rev;
+	int i, last_i, bytes = 0, keys = 0, n = 0, np = 0;
+
+	(void)nc;
+	n_req++;
+	if (at_read)
+		at_read();
+	req = strndup(data, len);
+	memset(pick, 0, sizeof pick);
+	if (rep_behind) {
+		upto = rep_seq;
+		if (rep_behind > 0)
+			rep_behind--;
+	}
+	p = strchr(req, '[');
+	if (strcmp(subj, "$JS.API.DIRECT.GET.KV_b2b") || strcmp(reply, "_INBOX.t") ||
+			sscanf(req, "{\"max_bytes\":%d,\"multi_last\":[", &bytes) != 1 ||
+			bytes < 1 || !p)
+		goto bad;
+	do {
+		if (strncmp(++p, pfx, sizeof pfx - 1))
+			goto bad;
+		for (o = key, p += sizeof pfx - 1; *p && *p != '"'; p++) {
+			if (*p == '\\')   /* a JSON string */
+				p++;
+			*o++ = *p;
+		}
+		*o = '\0';
+		if (*p++ != '"' || ++keys > 1024)
+			goto bad;
+		for (i = 0, last_i = -1; i < nslog; i++)
+			if (rep_has(i, upto) && !strcmp(slog[i].key, key))
+				last_i = i;
+		if (last_i >= 0 && !pick[last_i]) {
+			pick[last_i] = 1;
+			np++;
+		}
+	} while (*p == ',');
+	if (sscanf(p, "],\"seq\":%llu}", &seq) != 1)
+		goto bad;
+	if (seq && between) {
+		free(req);
+		n_req--;
+		between();
+		between = NULL;   /* and read the stream as it is now */
+		return fake_PublishRequest(nc, subj, reply, data, len);
+	}
+	free(req);
+	if (srv_old || srv_error) {
+		answer_add(srv_old ? "408" : srv_error, NULL, -1, 0);
 		return NATS_OK;
 	}
-	if (!strcmp(key, "Nats-Marker-Reason") && op == OP_MARKER_MAXAGE) {
-		*v = "MaxAge";
+	if (!np) {
+		answer_add("404", NULL, -1, 0);
 		return NATS_OK;
 	}
-	return NATS_NOT_FOUND;
+	/* slog is in sequence order */
+	for (i = 0, np--; i < nslog && n < srv_max; i++) {
+		if (!pick[i])
+			continue;
+		if (slog[i].seq >= seq) {
+			if (++n != lose_nth)
+				answer_add(NULL, &slog[i], np, last);
+			last = slog[i].seq;
+		}
+		if (np > 0)
+			np--;
+	}
+	eob = answer_add("204", NULL, np, last);
+	snprintf(eob->upto, sizeof eob->upto, "%llu", (unsigned long long)upto);
+	return NATS_OK;
+bad:
+	free(req);
+	req_bad++;
+	return NATS_OK;
 }
 static void fake_MsgDestroy(natsMsg *msg)
 {
@@ -320,7 +490,110 @@ static void fake_MsgDestroy(natsMsg *msg)
 	n_msg_live--;
 	free(msg);
 }
+static natsStatus fake_NextMsg(natsMsg **out, natsSubscription *sub, int64_t ms)
+{
+	(void)sub;
+	if (ms <= 0) req_bad++;
+	if (dg_status != NATS_OK)
+		return dg_status;
+	if (!answer || stop_after == 0)
+		return NATS_TIMEOUT;
+	if (stop_after > 0)
+		stop_after--;
+	*out = (natsMsg *)answer;
+	answer = answer->next;
+	return NATS_OK;
+}
+static natsStatus fake_SubscribeSync(natsSubscription **sub, natsConnection *nc,
+	const char *subj)
+{
+	(void)nc;
+	if (strcmp(subj, "_INBOX.t")) req_bad++;
+	n_sub_live++;
+	*sub = (natsSubscription *)0x1003;
+	return NATS_OK;
+}
+static void fake_SubDestroy(natsSubscription *sub)
+{
+	struct fmsg *m;
+	if (!sub) return;
+	n_sub_live--;
+	while ((m = answer)) {   /* what nobody read goes with it */
+		answer = m->next;
+		fake_MsgDestroy((natsMsg *)m);
+	}
+}
+static natsStatus fake_InboxCreate(natsInbox **inbox)
+{ n_sub_live++; *inbox = (natsInbox *)"_INBOX.t"; return NATS_OK; }
+static void fake_InboxDestroy(natsInbox *inbox) { if (inbox) n_sub_live--; }
+static natsConnection *f_pool_get(void) { return (natsConnection *)0x1002; }
+static const char *fake_MsgData(const natsMsg *msg)
+{ return ((const struct fmsg *)msg)->val; }
+static int fake_MsgDataLength(const natsMsg *msg)
+{ return ((const struct fmsg *)msg)->len; }
+static natsStatus fake_HeaderGet(natsMsg *msg, const char *key, const char **v)
+{
+	struct fmsg *m = (struct fmsg *)msg;
+	const char *r = NULL;
 
+	if (!strcmp(key, "Status"))
+		r = m->status;
+	else if (!strcmp(key, "KV-Operation"))
+		r = m->op == OP_DEL ? "DEL" : m->op == OP_PURGE ? "PURGE" : NULL;
+	else if (!strcmp(key, "Nats-Marker-Reason"))
+		r = m->op == OP_MARKER_MAXAGE ? "MaxAge" : NULL;
+	else if (!strcmp(key, "Nats-Subject"))
+		r = m->subject;
+	else if (!strcmp(key, "Nats-Sequence"))
+		r = m->seq_s;
+	else if (!strcmp(key, "Nats-Num-Pending"))
+		r = m->pending;
+	else if (!strcmp(key, "Nats-Last-Sequence"))
+		r = m->last;
+	else if (!strcmp(key, "Nats-UpTo-Sequence"))
+		r = m->upto;
+	if (!r || !*r)
+		return NATS_NOT_FOUND;
+	*v = r;
+	return NATS_OK;
+}
+
+/* a key written again, and one more written, while a listing goes on */
+static void write_between(void)
+{
+	fake_PutString(NULL, NULL, "_map.W.f1", "Snew");
+	fake_PutString(NULL, NULL, "_map.W.f9", "Smore");
+	fake_Delete(NULL, "_map.W.f2");
+}
+
+
+/* the server refuses the refuse_in-th request, and all after it */
+static int refuse_in;
+static void refuse_nth(void)
+{
+	if (--refuse_in == 0)
+		srv_error = "500";
+}
+/* the server removes the messages of map X, as their time is over */
+static void expire_x(void)
+{
+	int i;
+	for (i = 0; i < nslog; i++)
+		if (!strncmp(slog[i].key, "_map.X.", 7))
+			slog[i].gone = 1;
+	for (i = 0; i < nkv; i++)
+		if (!strncmp(kvs[i].key, "_map.X.", 7))
+			kvs[i].live = 0;
+}
+/* the bucket is written to while its keys are listed, change_n times */
+static int change_n;
+static void change_names(void)
+{
+	if (change_n > 0) {
+		change_n--;
+		fake_PutString(NULL, NULL, "call.123", "x");
+	}
+}
 
 static int live_keys(void)
 {
@@ -436,6 +709,19 @@ static int del(const char *key, const char *group)
 
 #define pkg_live ((long)PKG_GET_USED())
 
+/* what map_foreach gave: the names, the fields, the most pkg in use */
+static struct { char names[256]; int n, fields, stop_at; long peak; } fe;
+static int on_map(cdb_pair_t *map, void *param)
+{
+	snprintf(fe.names + strlen(fe.names), sizeof fe.names - strlen(fe.names),
+		"%.*s ", map->key.name.len, map->key.name.s);
+	fe.fields += field_count(map);
+	if (pkg_live > fe.peak)
+		fe.peak = pkg_live;
+	*(int *)param += 1;
+	return ++fe.n == fe.stop_at;
+}
+
 void cn_ut_map_ops(void)
 {
 	nats_cachedb_con ncon;
@@ -464,10 +750,18 @@ void cn_ut_map_ops(void)
 	nats_dl.kvEntry_Revision = fake_Revision;
 	nats_dl.kvEntry_Destroy = fake_Destroy;
 	nats_dl.natsStatus_GetText = fake_GetText;
-	nats_dl.js_DirectGetMsg = fake_DirectGet;
-	nats_dl.jsDirectGetMsgOptions_Init = fake_DGOptsInit;
-	nats_dl.natsMsg_GetSubject = fake_MsgSubject;
-	nats_dl.natsMsg_GetSequence = fake_MsgSeq;
+	nats_dl.jsOptions_Init = fake_OptionsInit;
+	nats_dl.js_GetStreamInfo = fake_StreamInfo;
+	nats_dl.jsStreamInfo_Destroy = fake_StreamInfo_Destroy;
+	nats_api.pool_get = f_pool_get;
+	nats_dl.natsConnection_PublishRequest = fake_PublishRequest;
+	nats_dl.natsConnection_SubscribeSync = fake_SubscribeSync;
+	nats_dl.natsSubscription_NextMsg = fake_NextMsg;
+	nats_dl.natsSubscription_Destroy = fake_SubDestroy;
+	nats_dl.natsInbox_Create = fake_InboxCreate;
+	nats_dl.natsInbox_Destroy = fake_InboxDestroy;
+	nats_dl.natsMsg_GetData = fake_MsgData;
+	nats_dl.natsMsg_GetDataLength = fake_MsgDataLength;
 	nats_dl.natsMsgHeader_Get = fake_HeaderGet;
 	nats_dl.natsMsg_Destroy = fake_MsgDestroy;
 
@@ -617,11 +911,13 @@ void cn_ut_map_ops(void)
 	ASSERT(del(NULL, "G2") == 0, "removing an empty group is not an error");
 
 	diag("listing: direct gets, never a consumer:");
-	ASSERT(n_consumer_listings == 0 && n_dg > 0,
+	ASSERT(n_consumer_listings == 0 && n_req > 0,
 		"every map_get / map_remove above listed with direct gets only");
-	ASSERT(dg_bad_req == 0,
-		"each on stream KV_b2b, next_by_subj under $KV.b2b., sequences growing");
-	ASSERT(n_msg_live == 0, "every message a direct get returned is destroyed");
+	ASSERT(n_get == 0, "and no key was read on its own");
+	ASSERT(req_bad == 0,
+		"each request on stream KV_b2b, multi_last of keys under $KV.b2b.");
+	ASSERT(n_msg_live == 0 && n_sub_live == 0 && n_info_live == 0,
+		"every message, subscription and inbox of a listing is destroyed");
 	base = pkg_live;
 	{
 		/* the stream keeps every message: the last one of a key decides */
@@ -655,33 +951,261 @@ void cn_ut_map_ops(void)
 		cdb_free_rows(&res);
 	}
 	{
-		int before = n_consumer_listings;
-		dg_status = NATS_NO_RESPONDERS;
+		int before = n_req;
+		allow_direct = 0;
 		k.s = "T"; k.len = 1;
 		rc = nats_cache_map_get(con, &k, &res);
 		m = find_map(&res, "T", 1);
-		ASSERT(rc == 0 && n_consumer_listings == before + 1 &&
-			m && field_count(m) == 1 && find_field(m, "z"),
-			"a stream without direct gets (no responders) is listed through a consumer");
+		ASSERT(rc == 0 && n_req == before && m && field_count(m) == 1 &&
+			find_field(m, "z"),
+			"a stream without direct gets is read key by key");
 		cdb_free_rows(&res);
-		dg_status = NATS_OK;
+		allow_direct = 1;
+	}
+	{
+		const char *pw[] = { "s:f1=1", "s:f2=2", "s:f3=3", "s:f4=4", "s:f5=5" };
+		int before;
+		set("W", 1, NULL, 5, pw);
+		k.s = "W"; k.len = 1;
+		for (srv_old = 0; srv_old < 2; srv_old++) {
+			srv_max = 2;
+			before = n_req;
+			rc = nats_cache_map_get(con, &k, &res);
+			m = find_map(&res, "W", 1);
+			ASSERT(rc == 0 && m && field_count(m) == 5 &&
+				is_str(find_field(m, "f1"), "1", 1) &&
+				is_str(find_field(m, "f5"), "5", 1),
+				srv_old ? "a server that knows no multi_last: key by key" :
+				"a listing of more than one answer");
+			ASSERT(n_req - before == (srv_old ? 1 : 3),
+				"... in the requests it takes");
+			cdb_free_rows(&res);
+		}
+		srv_old = 0;
+		between = write_between;
+		rc = nats_cache_map_get(con, &k, &res);
+		m = find_map(&res, "W", 1);
+		ASSERT(rc == 0 && m && is_str(find_field(m, "f1"), "new", 3) &&
+			!find_field(m, "f2") && is_str(find_field(m, "f3"), "3", 1) &&
+			is_str(find_field(m, "f5"), "5", 1),
+			"written during the listing: the new value, no deleted key");
+		cdb_free_rows(&res);
+		srv_max = 1000;
+		del("W", NULL);
 	}
 	{
 		const char *pe[] = { "s:p=1", "s:q=2", "s:r=3" };
 		set("E", 1, NULL, 3, pe);
-		dg_fail_after = n_dg + 1;   /* one message, then a timeout */
 		k.s = "E"; k.len = 1;
+		stop_after = 1;   /* one message, then a timeout */
 		rc = nats_cache_map_get(con, &k, &res);
 		ASSERT(rc == -1 && res.count == 0,
 			"a listing that fails half way fails the map_get");
 		cdb_free_rows(&res);
-		dg_fail_after = n_dg + 1;
+		stop_after = 1;
 		ASSERT(del("E", NULL) == -1 && kv_find("_map.E.p")->live,
 			"... and the map_remove, before deleting anything");
-		dg_fail_after = -1;
-		ASSERT(n_msg_live == 0, "no message left undestroyed by a failed listing");
+		stop_after = -1;
+		for (lose_nth = 1; lose_nth <= 3; lose_nth++) {
+			rc = nats_cache_map_get(con, &k, &res);
+			ASSERT(rc == -1 && res.count == 0,
+				"a message lost on its way (first, middle, last) fails the listing");
+			cdb_free_rows(&res);
+		}
+		lose_nth = 0;
+		srv_error = "500";
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == -1 && res.count == 0,
+			"a request the server refuses fails the listing");
+		cdb_free_rows(&res);
+		srv_error = NULL;
+		names_fail = 1;
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == -1 && res.count == 0,
+			"a leader that does not answer fails the listing");
+		cdb_free_rows(&res);
+		names_fail = 0;
+		{
+			/* a value larger than the private memory */
+			int len = 1 << 28;
+			char *huge = calloc(1, len);
+			huge[0] = 'S';
+			fake_Put(NULL, NULL, "_map.E.zz", huge, len);
+			free(huge);
+			rc = nats_cache_map_get(con, &k, &res);
+			ASSERT(rc == -1 && res.count == 0,
+				"a field that does not fit in memory fails the map_get");
+			cdb_free_rows(&res);
+		}
+		ASSERT(n_msg_live == 0 && n_sub_live == 0 && n_info_live == 0,
+			"nothing left undestroyed by a failed listing");
 		ASSERT(del("E", NULL) == 0 && del("T", NULL) == 0 && del("H", NULL) == 0,
 			"remove the listing maps");
+	}
+	{
+		/* a direct get may come from a replica that is behind */
+		const char *p1[] = { "s:a=1", "s:b=2" }, *p2[] = { "s:b=3", "s:c=4" };
+		const char *p3[] = { "s:x=1" };
+		str pre = { "L", 1 };
+		int calls = 0, before, dels;
+
+		cn_ut_map_limits(100000, 1000, 0);
+		rep_seq = kv_rev;
+		set("L1", 2, NULL, 2, p1);
+		k.s = "L1"; k.len = 2;
+		rep_behind = 2;
+		before = n_req;
+		rc = nats_cache_map_get(con, &k, &res);
+		m = find_map(&res, "L1", 2);
+		ASSERT(rc == 0 && n_req == before + 3 && m && field_count(m) == 2,
+			"a replica that has nothing of the map yet is asked again");
+		cdb_free_rows(&res);
+
+		rep_seq = kv_rev;
+		set("L1", 2, NULL, 2, p2);
+		fake_Delete(NULL, "_map.L1.a");
+		rep_behind = 2;
+		before = n_req;
+		rc = nats_cache_map_get(con, &k, &res);
+		m = find_map(&res, "L1", 2);
+		ASSERT(rc == 0 && n_req == before + 3 && m && field_count(m) == 2 &&
+			is_str(find_field(m, "b"), "3", 1) &&
+			is_str(find_field(m, "c"), "4", 1),
+			"a replica that has an older map is asked again, its answer dropped");
+		cdb_free_rows(&res);
+
+		rep_behind = -1;
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == -1 && res.count == 0,
+			"replicas that stay behind fail the map_get");
+		cdb_free_rows(&res);
+		memset(&fe, 0, sizeof fe);
+		ASSERT(nats_cache_map_foreach(con, &pre, on_map, &calls) == -1 &&
+			fe.n == 0, "... and the map_foreach, without a map");
+		dels = nslog;
+		ASSERT(del("L1", NULL) == -1 && nslog == dels,
+			"... and the map_remove, without deleting anything");
+		rep_behind = 0;
+		dg_status = NATS_NO_RESPONDERS;
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == -1 && res.count == 0,
+			"no replica ready to answer fails the map_get");
+		cdb_free_rows(&res);
+		dg_status = NATS_OK;
+
+		set("X", 1, NULL, 1, p3);
+		at_read = expire_x;
+		k.s = "X"; k.len = 1;
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == 0 && res.count == 0,
+			"keys that expire after they were listed are no lag");
+		cdb_free_rows(&res);
+		at_read = NULL;
+
+		/* more keys than one answer holds: listed again until nothing
+		 * changed in between */
+		cn_ut_map_limits(1, 1000, 0);
+		k.s = "L1"; k.len = 2;
+		at_names = change_names;
+		change_n = 2;
+		before = n_names;
+		rc = nats_cache_map_get(con, &k, &res);
+		m = find_map(&res, "L1", 2);
+		ASSERT(rc == 0 && n_names == before + 3 && m && field_count(m) == 2,
+			"a list of keys in pages counts once it holds still");
+		cdb_free_rows(&res);
+		change_n = 0;
+		before = n_names;
+		memset(&fe, 0, sizeof fe);
+		ASSERT(nats_cache_map_foreach(con, &pre, on_map, &calls) == 0 &&
+			fe.n == 1 && n_names == before + 1,
+			"... and the keys of a whole bucket that holds still are "
+			"listed once");
+		at_names = NULL;
+		cn_ut_map_limits(100000, 1000, 100 * 1000);
+		ASSERT(del("L1", NULL) == 0 && n_msg_live == 0 && n_sub_live == 0 &&
+			n_info_live == 0, "nothing left of the replicas that are behind");
+	}
+	{
+		const char *pf[] = { "s:a=1", "s:b=2" };
+		cdb_dict_t d;
+		cdb_pair_t *p;
+		str pre = { "p$", 2 }, kk;
+		int calls = 0, i;
+		char name[4];
+
+		/* four maps of 10000 bytes, one of another prefix, one deleted */
+		for (i = 1; i <= 4; i++) {
+			snprintf(name, sizeof name, "p$%d", i);
+			kk.s = name; kk.len = 3;
+			p = cn_ut_mk_pair("blob", 4, NULL, 0);
+			p->val.type = CDB_STR;
+			p->val.val.st.s = big;
+			p->val.val.st.len = sizeof big;
+			INIT_LIST_HEAD(&d);
+			list_add_tail(&p->list, &d);
+			nats_cache_map_set(con, &kk, NULL, &d);
+			free_pairs(&d);
+			set(name, 3, NULL, 2, pf);
+		}
+		set("q$1", 3, NULL, 2, pf);
+		set("p$", 2, NULL, 2, pf);
+		set("p$5", 3, NULL, 2, pf);
+		del("p$5", NULL);
+
+		for (i = 0; i < 2; i++) {
+			memset(&fe, 0, sizeof fe);
+			calls = 0;
+			allow_direct = !i;
+			rc = nats_cache_map_foreach(con, &pre, on_map, &calls);
+			ASSERT(rc == 0 && calls == 4 && fe.fields == 12 &&
+				!strcmp(fe.names, "p$1 p$2 p$3 p$4 "),
+				i ? "map_foreach key by key: the same maps" :
+				"map_foreach: each live map of the prefix once, whole");
+			if (i == 0)
+				/* and the request, of up to 256 KB */
+				ASSERT(fe.peak - base < 256 * 1024 + 2 * (long)sizeof big,
+					"... with one map in memory at a time");
+		}
+		allow_direct = 1;
+		memset(&fe, 0, sizeof fe);
+		fe.stop_at = 2;
+		ASSERT(nats_cache_map_foreach(con, &pre, on_map, &calls) == -1 &&
+			fe.n == 2, "map_foreach: the function stops it");
+		memset(&fe, 0, sizeof fe);
+		srv_error = "500";
+		ASSERT(nats_cache_map_foreach(con, &pre, on_map, &calls) == -1 &&
+			fe.n == 0, "map_foreach: a refused request fails it");
+		srv_error = NULL;
+		{
+			/* two keys a request: it breaks off after a map was read */
+			int dels = n_delete, seq = nslog;
+			memset(&fe, 0, sizeof fe);
+			cn_ut_map_limits(100000, 2, 0);
+			at_read = refuse_nth;
+			refuse_in = 4;   /* each map has three fields */
+			rc = nats_cache_map_foreach(con, &pre, on_map, &calls);
+			at_read = NULL;
+			srv_error = NULL;
+			cn_ut_map_limits(100000, 1000, 100 * 1000);
+			ASSERT(rc == -1 && fe.n >= 1 && fe.n < 4,
+				"map_foreach: a reading that breaks off in the middle fails it");
+			ASSERT(n_delete == dels && nslog == seq,
+				"... and nothing is written or deleted");
+		}
+		memset(&fe, 0, sizeof fe);
+		broker_up = 0;
+		ASSERT(nats_cache_map_foreach(con, &pre, on_map, &calls) == -1 &&
+			fe.n == 0, "map_foreach: broker down fails it");
+		broker_up = 1;
+		for (i = 1; i <= 4; i++) {
+			snprintf(name, sizeof name, "p$%d", i);
+			del(name, NULL);
+		}
+		del("p$", NULL);
+		del("q$1", NULL);
+		ASSERT(n_msg_live == 0 && n_sub_live == 0 && n_info_live == 0,
+			"map_foreach: nothing left undestroyed");
 	}
 	ASSERT(pkg_live == base, "listing: pkg balance back to its start");
 	ASSERT(live_keys() == 2, "listing: only the two foreign keys remain");

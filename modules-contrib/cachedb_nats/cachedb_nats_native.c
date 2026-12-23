@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <limits.h>
 #include <stdint.h>
+#include <unistd.h>
 
 #include "../../dprint.h"
 #include "../../mem/mem.h"
@@ -62,6 +63,7 @@
 #include "../nats/nats_err.h"   /* NATS_ERR_TEXT */
 #include "../../mi/mi.h"
 #include "../../mi/item.h"
+#include "../../map.h"
 
 #ifdef UNIT_TESTS
 /* the unit tests make a pvar write fail / capture what is written */
@@ -1218,6 +1220,8 @@ static int nats_map_decode(const char *in, int in_len, char *out, int out_size)
  *   map_get(key, res)            one row per map: a single pair named after
  *                                the map key (is_pk) whose value is a dict
  *                                of the fields; key NULL returns every map
+ *   map_foreach(prefix, f)       give f each map whose key starts with
+ *                                prefix, one at a time
  *   map_remove(key, NULL)        delete the map
  *   map_remove(key, subkey)      delete the map and its group membership
  *   map_remove(NULL, subkey)     delete every map of the group
@@ -1284,45 +1288,78 @@ int cn_ut_map_subject(char *out, int out_size, const char *ns,
 { return map_subject(out, out_size, ns, a, b, b_len, wildcard); }
 #endif
 
-/* the live keys of a listing, sorted (pkg memory) */
-struct map_keys {
-	char **keys;
-	int count;
-};
+/*
+ * Reading the bucket.  Any replica answers a direct get, and one that is
+ * behind does not say so when it is asked for a key: a key it lacks looks
+ * like one that does not exist.  A map read from it would miss fields, or be
+ * missing, and a module that restores its state would take that for the
+ * truth.  So a reading has two steps:
+ *
+ *   - $JS.API.STREAM.INFO.KV_<bucket> with a subjects filter, which only the
+ *     stream's leader answers: the keys, and the stream's last sequence;
+ *   - $JS.API.DIRECT.GET.KV_<bucket> with multi_last (nats-server 2.11) for
+ *     the last message of each of these keys.  The status message that ends
+ *     the answer has the replica's own last sequence, Nats-UpTo-Sequence.
+ *     (That of a next_by_subj batch has not: there Nats-Last-Sequence is the
+ *     message sent before.)  A replica holds every message up to its last
+ *     sequence, so an answer counts only when that has reached the leader's.
+ *
+ * A client that may only use its own bucket needs no more than these two
+ * subjects; the KV handle needs them as well.  A consumer on the bucket
+ * (kvStore_KeysWithFilters()) would need a permission that lets a client
+ * have the stream delivered to any subject.
+ */
+#define NATS_MAP_READ_REQ        (256 * 1024)
+#define NATS_MAP_READ_BYTES      (8 * 1024 * 1024)
+#define NATS_MAP_READ_TRIES      20     /* a replica that is behind, ... */
+#define NATS_MAP_NAMES_WAIT_MS   10000  /* for the keys of a whole bucket */
+#define NATS_MAP_NAMES_TRIES     12
+#define NATS_MAP_NAMES_PAUSE_US  (900 * 1000)   /* > a marker's life in all */
 
-/* one stored message seen by a listing */
-struct map_msg {
-	char *key;
-	uint64_t seq;
-	int live;
-};
-
-static void map_keys_free(struct map_keys *keys)
+/* keys in one answer of STREAM.INFO: libnats asks for the other pages */
+static int map_info_page = 100000;
+/* keys in one multi_last request: a server answers for up to 1024 */
+static int map_read_keys = 1000;
+/* between two requests, when a replica is behind */
+static int map_read_pause_us = 100 * 1000;
+#ifdef UNIT_TESTS
+void cn_ut_map_limits(int info_page, int read_keys, int pause_us)
 {
-	int i;
+	map_info_page = info_page;
+	map_read_keys = read_keys;
+	map_read_pause_us = pause_us;
+}
+#endif
 
-	for (i = 0; i < keys->count; i++)
-		pkg_free(keys->keys[i]);
-	if (keys->keys)
-		pkg_free(keys->keys);
-	keys->keys = NULL;
-	keys->count = 0;
+typedef struct map_reader {
+	nats_cachedb_con *ncon;
+	natsConnection *nc;
+	natsInbox *inbox;
+	natsSubscription *sub;
+	char *req;
+	char api[192];
+	char subject[NATS_MAP_KEY_BUF + 160];   /* "$KV." bucket "." filter */
+	int plen;                /* of "$KV." bucket "." */
+	int single;              /* no multi_last here: a get for each key */
+	int whole;               /* the filter takes the whole bucket */
+	int64_t names_wait;
+	jsStreamInfo *si;
+	jsStreamStateSubject *keys;   /* sorted, in si */
+	int n;
+	uint64_t last_seq;       /* the leader's, when it gave the keys */
+} map_reader_t;
+
+enum map_read_rc { MAP_READ_ERR = -1, MAP_READ_DONE, MAP_READ_MORE,
+	MAP_READ_BEHIND, MAP_READ_NONE, MAP_READ_SINGLE };
+
+static void map_msg_free(void *msg)
+{
+	nats_dl.natsMsg_Destroy(msg);
 }
 
-/* by key, then oldest first: the last message of each key ends its run */
-static int map_msg_cmp(const void *a, const void *b)
+static inline void map_list_free(map_t list)
 {
-	const struct map_msg *x = a, *y = b;
-	int c = strcmp(x->key, y->key);
-
-	if (c)
-		return c;
-	return (x->seq > y->seq) - (x->seq < y->seq);
-}
-
-static int map_keycmp(const void *a, const void *b)
-{
-	return strcmp(*(char *const *)a, *(char *const *)b);
+	map_destroy(list, map_msg_free);
 }
 
 /* map_msg_live() — whether a stored message leaves its key live.  The same
@@ -1339,186 +1376,456 @@ static int map_msg_live(natsMsg *msg)
 	return 1;
 }
 
-/* map_list_consumer() — the listing for a bucket whose stream does not
- * allow direct gets: kvStore_KeysWithFilters(), which creates an ordered
- * consumer on the bucket. */
-static int map_list_consumer(kvStore *kv, const char *filter,
-		struct map_keys *out)
+/* map_msg_num() — a header that holds a number; -1 if it is not there. */
+static int64_t map_msg_num(natsMsg *msg, const char *name)
 {
-	const char *filters[1] = { filter };
-	kvKeysList keys;
+	const char *v = NULL;
+
+	if (nats_dl.natsMsgHeader_Get(msg, name, &v) != NATS_OK)
+		return -1;
+	return strtoll(v, NULL, 10);
+}
+
+/* map_json_str() — copy a subject into a JSON string.  A backslash is the
+ * one byte of a KV key that needs an escape.  Returns the length; out has
+ * room for twice the subject. */
+static int map_json_str(char *out, const char *subject)
+{
+	char *o = out;
+
+	for (; *subject; subject++) {
+		if (*subject == '\\')
+			*o++ = '\\';
+		*o++ = *subject;
+	}
+	return o - out;
+}
+
+static int map_key_cmp(const void *a, const void *b)
+{
+	return strcmp(((const jsStreamStateSubject *)a)->Subject,
+		((const jsStreamStateSubject *)b)->Subject);
+}
+
+/* map_stream_state() — the numbers of the stream, without its keys. */
+static natsStatus map_stream_state(jsCtx *js, const char *stream,
+		jsStreamState *state)
+{
+	jsStreamInfo *si = NULL;
 	natsStatus s;
+
+	s = nats_dl.js_GetStreamInfo(&si, js, stream, NULL, NULL);
+	if (s != NATS_OK)
+		return s;
+	*state = si->State;   /* its pointers are not used */
+	nats_dl.jsStreamInfo_Destroy(si);
+	return NATS_OK;
+}
+
+/* map_reader_names() — the keys under the filter, from the stream's leader,
+ * those that hold a delete marker included.
+ *
+ * More keys than one answer holds come in several, and a key that goes away
+ * between two shifts the rest by one: such a list counts only when the
+ * stream was the same before and after it.  Returns 0, or -1. */
+static int map_reader_names(map_reader_t *r)
+{
+	char stream[160], filter[2 * sizeof r->subject];
+	jsStreamState before, after;
+	jsStreamInfo *si;
+	jsErrCode jerr = 0;
+	jsOptions o;
+	natsStatus s;
+	jsCtx *js;
 	int i;
 
-	memset(&keys, 0, sizeof keys);
-	s = nats_dl.kvStore_KeysWithFilters(&keys, kv, filters, 1, NULL);
-	if (s == NATS_NOT_FOUND)
-		return 0;
-	if (s != NATS_OK) {
-		LM_ERR("map: listing '%s' failed: %s\n", filter, NATS_ERR_TEXT(s));
+	js = nats_pool_get_js();
+	if (!js) {
+		LM_ERR("map: no JetStream context\n");
 		return -1;
 	}
-	if (keys.Count > 0) {
-		out->keys = pkg_malloc(keys.Count * sizeof(char *));
-		if (!out->keys)
-			goto oom;
-		for (i = 0; i < keys.Count; i++) {
-			out->keys[i] = pkg_malloc(strlen(keys.Keys[i]) + 1);
-			if (!out->keys[i])
-				goto oom;
-			strcpy(out->keys[i], keys.Keys[i]);
-			out->count++;
+	snprintf(stream, sizeof stream, "KV_%s", r->ncon->bucket_name);
+	filter[map_json_str(filter, r->subject)] = '\0';
+	nats_dl.jsOptions_Init(&o);
+	o.Wait = r->names_wait;
+	o.Stream.Info.SubjectsFilter = filter;
+
+	for (i = 0; i < NATS_MAP_NAMES_TRIES; i++) {
+		if (i > 1)
+			usleep(NATS_MAP_NAMES_PAUSE_US);
+		si = NULL;
+		s = NATS_OK;
+		if (r->whole || i)
+			s = map_stream_state(js, stream, &before);
+		if (s == NATS_OK)
+			s = nats_dl.js_GetStreamInfo(&si, js, stream, &o, &jerr);
+		if (s != NATS_OK || !si) {
+			LM_ERR("map: the leader of %s did not give the keys: %s (%d)\n",
+				stream, NATS_ERR_TEXT(s), (int)jerr);
+			return -1;
 		}
-		qsort(out->keys, out->count, sizeof(char *), map_keycmp);
+		if (r->si)
+			nats_dl.jsStreamInfo_Destroy(r->si);
+		r->si = si;
+		r->keys = si->State.Subjects ? si->State.Subjects->List : NULL;
+		r->n = si->State.Subjects ? si->State.Subjects->Count : 0;
+		r->last_seq = si->State.LastSeq;
+		if (si->Config && !si->Config->AllowDirect)
+			r->single = 1;
+		if (r->n <= map_info_page || ((r->whole || i) &&
+				map_stream_state(js, stream, &after) == NATS_OK &&
+				after.Msgs == before.Msgs &&
+				after.FirstSeq == before.FirstSeq &&
+				after.LastSeq == before.LastSeq)) {
+			if (r->n > 1)
+				qsort(r->keys, r->n, sizeof *r->keys, map_key_cmp);
+			return 0;
+		}
 	}
-	nats_dl.kvKeysList_Destroy(&keys);
-	return 0;
-oom:
-	LM_ERR("no more pkg memory\n");
-	nats_dl.kvKeysList_Destroy(&keys);
-	map_keys_free(out);
+	LM_ERR("map: the keys of %s change while they are read\n", stream);
 	return -1;
 }
 
-/**
- * map_list() — the live keys of the bucket matching filter, sorted.
- *
- * The bucket's messages under the filter are read one by one with direct
- * gets ($JS.API.DIRECT.GET.KV_<bucket>, next_by_subj), the read
- * kvStore_Get() also uses, and the last message of each key says whether
- * it is live.  kvStore_KeysWithFilters() would create a consumer
- * on the bucket: the permission to do so lets a client have the stream
- * delivered to any subject, which a client that may only use its own
- * bucket should not be given.  A stream without direct gets (no
- * responders) is listed through the consumer.
- *
- * Returns 0 (an empty bucket is an empty list), or -1 on a listing error.
- */
-static int map_list(nats_cachedb_con *ncon, const char *filter,
-		struct map_keys *out)
+static void map_reader_close(map_reader_t *r)
 {
-	/* "KV_" bucket and "$KV." bucket "." filter */
-	char stream[160], subject[NATS_MAP_KEY_BUF + 160];
-	jsDirectGetMsgOptions dg;
-	struct map_msg *msgs = NULL, *m;
-	natsMsg *msg;
-	natsStatus s;
-	const char *subj;
-	jsCtx *js;
-	uint64_t seq = 1;
-	int n = 0, size = 0, plen, i, rc = -1;
+	if (r->sub)
+		nats_dl.natsSubscription_Destroy(r->sub);
+	if (r->inbox)
+		nats_dl.natsInbox_Destroy(r->inbox);
+	if (r->si)
+		nats_dl.jsStreamInfo_Destroy(r->si);
+	if (r->req)
+		pkg_free(r->req);
+}
 
-	memset(out, 0, sizeof *out);
-	js = nats_pool_get_js();
-	if (!js || !ncon->bucket_name) {
-		LM_ERR("map: no JetStream context for listing '%s'\n", filter);
+/* map_reader_open() — make r ready and get the keys matching filter.
+ * Returns 0, or -1 with r closed. */
+static int map_reader_open(map_reader_t *r, nats_cachedb_con *ncon,
+		const char *filter, int all)
+{
+	natsStatus s;
+
+	memset(r, 0, sizeof *r);
+	r->ncon = ncon;
+	r->nc = nats_pool_get();
+	if (!r->nc || !ncon->bucket_name) {
+		LM_ERR("map: no connection for listing '%s'\n", filter);
 		return -1;
 	}
-	plen = snprintf(subject, sizeof subject, "$KV.%s.", ncon->bucket_name);
-	if (plen < 0 || plen >= (int)sizeof stream ||
-			snprintf(subject + plen, sizeof subject - plen, "%s", filter) >=
-			(int)sizeof subject - plen ||
-			snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name) >=
-			(int)sizeof stream) {
+	r->names_wait = nats_pool_kv_op_timeout_ms > 0 ?
+		nats_pool_kv_op_timeout_ms : 5000;   /* libnats' own */
+	r->whole = all;
+	if (all && r->names_wait < NATS_MAP_NAMES_WAIT_MS)
+		r->names_wait = NATS_MAP_NAMES_WAIT_MS;
+	r->plen = snprintf(r->subject, sizeof r->subject, "$KV.%s.",
+		ncon->bucket_name);
+	if (r->plen >= 160 || snprintf(r->subject + r->plen,
+			sizeof r->subject - r->plen, "%s", filter) >=
+			(int)sizeof r->subject - r->plen) {
 		LM_ERR("map: bucket or filter too long: '%s'\n", filter);
 		return -1;
 	}
+	snprintf(r->api, sizeof r->api, "$JS.API.DIRECT.GET.KV_%s",
+		ncon->bucket_name);
+	if (map_reader_names(r) < 0)
+		goto error;
+	if (r->n == 0)
+		return 0;
+	r->req = pkg_malloc(NATS_MAP_READ_REQ);
+	if (!r->req) {
+		LM_ERR("no more pkg memory\n");
+		goto error;
+	}
+	s = nats_dl.natsInbox_Create(&r->inbox);
+	if (s == NATS_OK)
+		s = nats_dl.natsConnection_SubscribeSync(&r->sub, r->nc, r->inbox);
+	if (s != NATS_OK) {
+		LM_ERR("map: listing '%s' failed: %s\n", filter, NATS_ERR_TEXT(s));
+		goto error;
+	}
+	return 0;
 
-	nats_dl.jsDirectGetMsgOptions_Init(&dg);
-	dg.NextBySubject = subject;
-	for (;;) {
-		dg.Sequence = seq;
-		msg = NULL;
-		s = nats_dl.js_DirectGetMsg(&msg, js, stream, NULL, &dg);
-		if (s == NATS_NOT_FOUND)
-			break;
-		if (s == NATS_NO_RESPONDERS && n == 0 && seq == 1) {
-			LM_DBG("map: stream %s has no direct get, listing '%s' "
-				"through a consumer\n", stream, filter);
-			return map_list_consumer(ncon->kv, filter, out);
-		}
-		if (s != NATS_OK) {
-			LM_ERR("map: listing '%s' failed: %s\n", filter,
-				NATS_ERR_TEXT(s));
-			goto done;
-		}
-		seq = nats_dl.natsMsg_GetSequence(msg) + 1;
-		subj = nats_dl.natsMsg_GetSubject(msg);
-		if (!subj || strncmp(subj, subject, plen) || !subj[plen]) {
-			nats_dl.natsMsg_Destroy(msg);
-			continue;
-		}
-		if (n == size) {
-			size = size ? 2 * size : 64;
-			m = pkg_realloc(msgs, size * sizeof *msgs);
-			if (!m)
-				goto oom_msg;
-			msgs = m;
-		}
-		m = &msgs[n];
-		m->key = pkg_malloc(strlen(subj + plen) + 1);
-		if (!m->key)
-			goto oom_msg;
-		strcpy(m->key, subj + plen);
-		m->seq = seq - 1;
-		m->live = map_msg_live(msg);
-		n++;
+error:
+	map_reader_close(r);
+	return -1;
+}
+
+/* map_list_add() — take the last message of a key into the listing, unless
+ * it is a delete marker.  Takes over msg.  Returns 0, or -1 when out of
+ * memory. */
+static int map_list_add(map_t list, const char *key, natsMsg *msg)
+{
+	natsMsg *old;
+	void **val;
+	str k;
+
+	init_str(&k, key);
+	/* the node's key is in the message it holds: they go together */
+	old = map_remove(list, k);
+	if (old)
+		nats_dl.natsMsg_Destroy(old);
+	if (!map_msg_live(msg)) {
 		nats_dl.natsMsg_Destroy(msg);
+		return 0;
 	}
+	val = map_get(list, k);
+	if (!val) {
+		LM_ERR("no more pkg memory\n");
+		nats_dl.natsMsg_Destroy(msg);
+		return -1;
+	}
+	*val = msg;
+	return 0;
+}
 
-	if (n > 1)
-		qsort(msgs, n, sizeof *msgs, map_msg_cmp);
-	for (i = 0; i < n; i++) {
-		if (msgs[i].live && (i + 1 == n || strcmp(msgs[i].key, msgs[i + 1].key)))
-			msgs[out->count++].key = msgs[i].key;   /* in place: count <= i */
-		else
-			pkg_free(msgs[i].key);
-	}
-	n = 0;
-	if (out->count) {
-		out->keys = pkg_malloc(out->count * sizeof(char *));
-		if (!out->keys) {
-			LM_ERR("no more pkg memory\n");
-			for (i = 0; i < out->count; i++)
-				pkg_free(msgs[i].key);
-			out->count = 0;
-			goto done;
+/* map_read_answer() — send the request and take its answer into list.
+ *
+ * Each message names the one sent before it, and the first says how many
+ * there are: one that is missing (its server went away while it answered)
+ * fails the reading.  *seq is where the next request goes on, when the
+ * server ended the answer early for its size (MAP_READ_MORE). */
+static enum map_read_rc map_read_answer(map_reader_t *r, int len, map_t list,
+		uint64_t *seq)
+{
+	int64_t wait = nats_pool_kv_op_timeout_ms, n, upto;
+	int64_t last = 0, got = 0, total = 0;
+	enum map_read_rc rc;
+	const char *v;
+	natsMsg *msg;
+	natsStatus s;
+
+	if (wait <= 0)
+		wait = 5000;
+	s = nats_dl.natsConnection_PublishRequest(r->nc, r->api, r->inbox,
+		r->req, len);
+	while (s == NATS_OK) {
+		msg = NULL;
+		s = nats_dl.natsSubscription_NextMsg(&msg, r->sub, wait);
+		if (s == NATS_NO_RESPONDERS)
+			return MAP_READ_BEHIND;   /* no replica is ready yet */
+		if (s != NATS_OK)
+			break;
+		if (nats_dl.natsMsgHeader_Get(msg, "Status", &v) == NATS_OK) {
+			upto = map_msg_num(msg, "Nats-UpTo-Sequence");
+			rc = MAP_READ_ERR;
+			if (!strcmp(v, "404")) {
+				rc = MAP_READ_NONE;
+			} else if (!strcmp(v, "503")) {
+				rc = MAP_READ_BEHIND;
+			} else if (!strcmp(v, "408") && got == 0) {
+				rc = MAP_READ_SINGLE;   /* a server before 2.11 */
+			} else if (strcmp(v, "204") || upto < 0) {
+				LM_ERR("map: reading '%s' was refused: status %s\n",
+					r->subject, v);
+			} else if (map_msg_num(msg, "Nats-Last-Sequence") != last) {
+				LM_ERR("map: reading '%s' lost a message\n", r->subject);
+			} else if ((uint64_t)upto < r->last_seq) {
+				rc = MAP_READ_BEHIND;
+			} else {
+				*seq = last + 1;
+				rc = got < total ? MAP_READ_MORE : MAP_READ_DONE;
+			}
+			nats_dl.natsMsg_Destroy(msg);
+			return rc;
 		}
-		for (i = 0; i < out->count; i++)
-			out->keys[i] = msgs[i].key;
+		n = map_msg_num(msg, "Nats-Sequence");
+		if (n <= 0 || nats_dl.natsMsgHeader_Get(msg, "Nats-Subject", &v)
+				!= NATS_OK || strncmp(v, r->subject, r->plen) ||
+				!v[r->plen] ||
+				map_msg_num(msg, "Nats-Last-Sequence") != last) {
+			nats_dl.natsMsg_Destroy(msg);
+			LM_ERR("map: reading '%s' lost a message\n", r->subject);
+			return MAP_READ_ERR;
+		}
+		if (got++ == 0)
+			total = map_msg_num(msg, "Nats-Num-Pending") + 1;
+		last = n;
+		if (map_list_add(list, v + r->plen, msg) < 0)
+			return MAP_READ_ERR;
 	}
-	rc = 0;
-	goto done;
+	LM_ERR("map: reading '%s' failed: %s\n", r->subject, NATS_ERR_TEXT(s));
+	return MAP_READ_ERR;
+}
 
-oom_msg:
-	LM_ERR("no more pkg memory\n");
-	nats_dl.natsMsg_Destroy(msg);
-done:
-	for (i = 0; i < n; i++)
-		pkg_free(msgs[i].key);
-	if (msgs)
-		pkg_free(msgs);
-	return rc;
+/* map_read_drop() — take what a discarded answer brought out of list. */
+static void map_read_drop(map_reader_t *r, int from, int to, map_t list)
+{
+	natsMsg *msg;
+	str k;
+
+	for (; from < to; from++) {
+		init_str(&k, r->keys[from].Subject + r->plen);
+		msg = map_remove(list, k);
+		if (msg)
+			nats_dl.natsMsg_Destroy(msg);
+	}
+}
+
+/* map_read_gone() — whether the leader has none of these keys any more: the
+ * answer that there is no message for them has no sequence to go by.
+ * Returns 1 or 0, or -1 on error. */
+static int map_read_gone(map_reader_t *r, int from, int to)
+{
+	map_reader_t now = *r;
+	int gone = 1;
+
+	now.si = NULL;
+	if (map_reader_names(&now) < 0) {
+		gone = -1;
+	} else {
+		r->last_seq = now.last_seq;
+		for (; gone && now.n && from < to; from++)
+			if (bsearch(&r->keys[from], now.keys, now.n, sizeof *now.keys,
+					map_key_cmp))
+				gone = 0;
+	}
+	if (now.si)
+		nats_dl.jsStreamInfo_Destroy(now.si);
+	return gone;
+}
+
+/* map_read_single() — a get for each key, on a stream without direct gets or
+ * a server before 2.11.  The listing then has no values: its keys are those
+ * of r, and the values are read as they are used. */
+static int map_read_single(map_reader_t *r, int from, int to, map_t list)
+{
+	const char *key;
+	kvEntry *entry;
+	natsStatus s;
+	str k;
+
+	for (; from < to; from++) {
+		key = r->keys[from].Subject + r->plen;
+		entry = NULL;
+		s = nats_dl.kvStore_Get(&entry, r->ncon->kv, key);
+		if (s == NATS_NOT_FOUND)
+			continue;   /* a delete marker */
+		nats_dl.kvEntry_Destroy(entry);
+		if (s != NATS_OK) {
+			LM_ERR("map: reading '%s' failed: %s\n", key, NATS_ERR_TEXT(s));
+			return -1;
+		}
+		init_str(&k, key);
+		if (!map_get(list, k)) {
+			LM_ERR("no more pkg memory\n");
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* map_read() — the live ones of the keys from..to-1 into list, each with the
+ * message that holds its value.  Returns 0, or -1. */
+static int map_read(map_reader_t *r, int from, int to, map_t list)
+{
+	enum map_read_rc rc;
+	uint64_t seq;
+	int i, len, tries, gone;
+
+	for (; from < to; from = i) {
+		if (r->single)
+			return map_read_single(r, from, to, list);
+
+		len = sprintf(r->req, "{\"max_bytes\":%d,\"multi_last\":[",
+			NATS_MAP_READ_BYTES);
+		for (i = from; i < to && i - from < map_read_keys; i++) {
+			/* 40: the quotes, the comma and the end of the request */
+			if (len + 2 * (int)strlen(r->keys[i].Subject) + 40 >
+					NATS_MAP_READ_REQ)
+				break;
+			if (i > from)
+				r->req[len++] = ',';
+			r->req[len++] = '"';
+			len += map_json_str(r->req + len, r->keys[i].Subject);
+			r->req[len++] = '"';
+		}
+
+		seq = 0;
+		tries = 0;
+		do {
+			rc = map_read_answer(r, len + sprintf(r->req + len,
+				"],\"seq\":%llu}", (unsigned long long)seq), list, &seq);
+			if (rc == MAP_READ_NONE) {
+				gone = map_read_gone(r, from, i);
+				if (gone < 0)
+					return -1;
+				map_read_drop(r, from, i, list);
+				rc = gone ? MAP_READ_DONE : MAP_READ_BEHIND;
+			}
+			if (rc == MAP_READ_BEHIND) {
+				map_read_drop(r, from, i, list);
+				seq = 0;
+				if (++tries >= NATS_MAP_READ_TRIES) {
+					LM_ERR("map: no replica of KV_%s has caught up with its "
+						"leader (sequence %llu)\n", r->ncon->bucket_name,
+						(unsigned long long)r->last_seq);
+					return -1;
+				}
+				usleep(map_read_pause_us);
+			}
+		} while (rc == MAP_READ_MORE || rc == MAP_READ_BEHIND);
+		if (rc == MAP_READ_ERR)
+			return -1;
+		if (rc == MAP_READ_SINGLE) {
+			r->single = 1;
+			i = from;
+		}
+	}
+	return 0;
+}
+
+/**
+ * map_list() — the live keys of the bucket matching filter, in order, each
+ * with the message that holds its value (NULL: see map_read_single()).
+ *
+ * Returns the listing (empty when nothing matches), to be released with
+ * map_list_free() and then map_reader_close(r), as it may hold keys of r;
+ * or NULL on an error, with r closed.
+ */
+static map_t map_list(map_reader_t *r, nats_cachedb_con *ncon,
+		const char *filter, int all)
+{
+	map_t list;
+
+	if (map_reader_open(r, ncon, filter, all) < 0)
+		return NULL;
+	list = map_create(AVLMAP_NO_DUPLICATE);
+	if (!list) {
+		LM_ERR("no more pkg memory\n");
+	} else if (map_read(r, 0, r->n, list) < 0) {
+		map_list_free(list);
+		list = NULL;
+	}
+	if (!list)
+		map_reader_close(r);
+	return list;
 }
 
 /* map_delete_keys() — delete every key matching filter. */
 static int map_delete_keys(nats_cachedb_con *ncon, const char *filter)
 {
-	struct map_keys keys;
+	char key[NATS_MAP_KEY_BUF];
+	map_reader_t r;
+	map_iterator_t it;
+	map_t list;
 	natsStatus s;
-	int i, rc = 0;
+	int rc = 0;
 
-	if (map_list(ncon, filter, &keys) < 0)
+	list = map_list(&r, ncon, filter, 0);
+	if (!list)
 		return -1;
-	for (i = 0; i < keys.count; i++) {
-		s = nats_dl.kvStore_Delete(ncon->kv, keys.keys[i]);
+	for (map_first(list, &it); iterator_is_valid(&it); iterator_next(&it)) {
+		if (nats_str_to_buf(iterator_key(&it), key, sizeof key) < 0)
+			continue;
+		s = nats_dl.kvStore_Delete(ncon->kv, key);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
-			LM_ERR("map: failed to delete '%s': %s\n", keys.keys[i],
+			LM_ERR("map: failed to delete '%s': %s\n", key,
 				NATS_ERR_TEXT(s));
 			rc = -1;
 		}
 	}
-	map_keys_free(&keys);
+	map_list_free(list);
+	map_reader_close(&r);
 	return rc;
 }
 
@@ -1535,7 +1842,8 @@ static int map_delete(nats_cachedb_con *ncon, const str *key)
 }
 
 /* map_field_value() — decode a type-tagged field value into pair->val.
- * Returns 0, or -1 if the value is not a map value (skip it). */
+ * Returns 0, -1 if the value is not a map value (skip it), or -2 when out of
+ * memory. */
 static int map_field_value(cdb_pair_t *pair, const char *v, int len)
 {
 	str s;
@@ -1575,64 +1883,51 @@ static int map_field_value(cdb_pair_t *pair, const char *v, int len)
 		s.s = (char *)v + 1;
 		s.len = len - 1;
 		if (pkg_str_dup(&pair->val.val.st, &s) < 0)
-			return -1;
+			return -2;
 		pair->val.type = CDB_STR;
 		return 0;
 	}
 	return -1;
 }
 
-/**
- * nats_cache_map_get() — the maps at key (key NULL: every map).
- *
- * One row per map, holding a single CDB_DICT pair named after the map key.
- * The keys come sorted from map_list(), so the fields of each map are
- * consecutive.
- *
- * Returns: 0 on success (even if nothing matches), -1 on error.
- */
-int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
+/* map_list_result() — move the maps of a listing, or only the first one, into
+ * res: one row per map.  The keys come sorted, so the fields of each map are
+ * consecutive.  Returns 0, or -1 with res emptied. */
+static int map_list_result(nats_cachedb_con *ncon, map_t list, int first_only,
+		cdb_res_t *res)
 {
-	nats_cachedb_con *ncon;
-	char filter[NATS_MAP_KEY_BUF];
 	char mkey[NATS_MAP_KEY_BUF], field[NATS_MAP_KEY_BUF];
-	struct map_keys keys;
+	char k[NATS_MAP_KEY_BUF];
+	map_iterator_t it;
+	natsMsg *msg = NULL;
 	cdb_pair_t *map = NULL, *pair;
 	cdb_row_t *row;
 	cdb_key_t ck;
 	kvEntry *entry;
-	const char *cur_enc = NULL;
+	natsStatus s;
+	char cur_enc[NATS_MAP_KEY_BUF];
 	int cur_enc_len = 0, ns_len = sizeof(NATS_MAP_NS) - 1;
-	int i, mlen, flen;
+	int mlen, flen, rc;
 
-	if (!con || !res) {
-		LM_ERR("null parameter\n");
-		return -1;
-	}
-	/* Init the result set BEFORE any failure return: callers may
-	 * cdb_free_rows(res) on failure (see the matching fix + rationale
-	 * in nats_cache_query, sip_e2e case 040_broker_bounce). */
-	cdb_res_init(res);
-	ncon = (nats_cachedb_con *)con->data;
-	if (!ncon) {
-		LM_ERR("null NATS connection\n");
-		return -1;
-	}
-	if (nats_con_refresh_kv(ncon) < 0 || !ncon->kv) {
-		LM_DBG("NATS unavailable — operation deferred (fast-fail)\n");
-		return -1;
-	}
-	if (map_subject(filter, sizeof(filter), NATS_MAP_NS, key, NULL, 0, 1) < 0) {
-		LM_ERR("map_get: invalid or too long map key\n");
-		return -1;
-	}
-	if (map_list(ncon, filter, &keys) < 0)
-		return -1;
-
-	for (i = 0; i < keys.count; i++) {
-		const char *k = keys.keys[i], *enc_key, *enc_field;
+	/* each entry of the listing is released once it is in the result: the
+	 * two never take up memory whole at the same time */
+	for (;;) {
+		const char *enc_key, *enc_field;
 		int enc_key_len;
 
+		if (msg)
+			nats_dl.natsMsg_Destroy(msg);
+		msg = NULL;
+		map_first(list, &it);
+		if (!iterator_is_valid(&it))
+			break;
+		rc = nats_str_to_buf(iterator_key(&it), k, sizeof k);
+		if (first_only && map && (rc < 0 || strncmp(k + ns_len + 1, cur_enc,
+				cur_enc_len) || k[ns_len + 1 + cur_enc_len] != NATS_MAP_SEP))
+			break;
+		msg = iterator_delete(&it);
+		if (rc < 0)
+			continue;
 		/* "_map." enc(key) "." enc(field) */
 		if (strncmp(k, NATS_MAP_NS, ns_len) || k[ns_len] != NATS_MAP_SEP)
 			continue;
@@ -1668,7 +1963,7 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 			list_add_tail(&map->list, &row->dict);
 			list_add_tail(&row->list, &res->rows);
 			res->count++;
-			cur_enc = enc_key;
+			memcpy(cur_enc, enc_key, enc_key_len);
 			cur_enc_len = enc_key_len;
 		}
 
@@ -1679,8 +1974,16 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 			continue;
 		}
 		entry = NULL;
-		if (nats_dl.kvStore_Get(&entry, ncon->kv, k) != NATS_OK || !entry)
-			continue;   /* deleted since the listing */
+		if (!msg) {
+			s = nats_dl.kvStore_Get(&entry, ncon->kv, k);
+			if (s == NATS_NOT_FOUND)
+				continue;   /* deleted since the listing */
+			if (s != NATS_OK) {
+				LM_ERR("map: reading '%s' failed: %s\n", k,
+					NATS_ERR_TEXT(s));
+				goto error;
+			}
+		}
 		ck.name.s = field;
 		ck.name.len = flen;
 		ck.is_pk = 0;
@@ -1689,8 +1992,18 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 			nats_dl.kvEntry_Destroy(entry);
 			goto oom;
 		}
-		if (map_field_value(pair, nats_dl.kvEntry_ValueString(entry),
-				nats_dl.kvEntry_ValueLen(entry)) < 0) {
+		if (msg)
+			rc = map_field_value(pair, nats_dl.natsMsg_GetData(msg),
+				nats_dl.natsMsg_GetDataLength(msg));
+		else
+			rc = map_field_value(pair, nats_dl.kvEntry_ValueString(entry),
+				nats_dl.kvEntry_ValueLen(entry));
+		if (rc == -2) {
+			pkg_free(pair);
+			nats_dl.kvEntry_Destroy(entry);
+			goto oom;
+		}
+		if (rc < 0) {
 			LM_DBG("map_get: '%s' holds no map value, skipped\n", k);
 			pkg_free(pair);
 		} else {
@@ -1698,16 +2011,159 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 		}
 		nats_dl.kvEntry_Destroy(entry);
 	}
-	map_keys_free(&keys);
-
-	LM_DBG("map_get: %d map(s)\n", res->count);
 	return 0;
 
 oom:
 	LM_ERR("no more pkg memory\n");
-	map_keys_free(&keys);
+error:
+	if (msg)
+		nats_dl.natsMsg_Destroy(msg);
 	cdb_free_rows(res);
 	return -1;
+}
+
+/**
+ * nats_cache_map_get() — the maps at key (key NULL: every map).
+ *
+ * One row per map, holding a single CDB_DICT pair named after the map key.
+ *
+ * Returns: 0 on success (even if nothing matches), -1 on error.
+ */
+int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
+{
+	nats_cachedb_con *ncon;
+	char filter[NATS_MAP_KEY_BUF];
+	map_reader_t r;
+	map_t list;
+	int rc;
+
+	if (!con || !res) {
+		LM_ERR("null parameter\n");
+		return -1;
+	}
+	/* Init the result set BEFORE any failure return: callers may
+	 * cdb_free_rows(res) on failure (see the matching fix + rationale
+	 * in nats_cache_query, sip_e2e case 040_broker_bounce). */
+	cdb_res_init(res);
+	ncon = (nats_cachedb_con *)con->data;
+	if (!ncon) {
+		LM_ERR("null NATS connection\n");
+		return -1;
+	}
+	if (nats_con_refresh_kv(ncon) < 0 || !ncon->kv) {
+		LM_DBG("NATS unavailable — operation deferred (fast-fail)\n");
+		return -1;
+	}
+	if (map_subject(filter, sizeof(filter), NATS_MAP_NS, key, NULL, 0, 1) < 0) {
+		LM_ERR("map_get: invalid or too long map key\n");
+		return -1;
+	}
+	list = map_list(&r, ncon, filter, key == NULL);
+	if (!list)
+		return -1;
+	rc = map_list_result(ncon, list, 0, res);
+	map_list_free(list);
+	map_reader_close(&r);
+
+	LM_DBG("map_get: %d map(s)\n", rc == 0 ? res->count : rc);
+	return rc;
+}
+
+/* map_key_len() — the length of "_map." enc(key) in a key of the bucket. */
+static int map_key_len(const char *key)
+{
+	const char *end = strchr(key + sizeof(NATS_MAP_NS), NATS_MAP_SEP);
+
+	return end ? end - key : (int)strlen(key);
+}
+
+/**
+ * nats_cache_map_foreach() — call f with each map whose key starts with
+ * prefix, one at a time.
+ *
+ * The maps are read in parts of up to map_read_keys fields, or of one map if
+ * it has more.  A part, like the list of all keys, is in libnats' memory;
+ * private memory holds an index of the part and one map.  A map created since the leader gave the
+ * keys is left out.
+ *
+ * Returns: 0 on success, -1 on error or if f stopped it.
+ */
+int nats_cache_map_foreach(cachedb_con *con, const str *prefix,
+		cdb_map_f *f, void *param)
+{
+	nats_cachedb_con *ncon;
+	char enc[NATS_MAP_KEY_BUF];
+	const char *key;
+	cdb_pair_t *map;
+	cdb_res_t res;
+	map_reader_t r;
+	map_t list;
+	int from, to, end, elen, mlen, rc = 0;
+
+	if (!con || !con->data || !prefix || !f) {
+		LM_ERR("null parameter\n");
+		return -1;
+	}
+	ncon = (nats_cachedb_con *)con->data;
+	if (nats_con_refresh_kv(ncon) < 0 || !ncon->kv) {
+		LM_ERR("map_foreach: the stored maps cannot be read: %s\n",
+			nats_pool_is_connected() ? "no KV bucket" :
+			"NATS does not answer");
+		return -1;
+	}
+	/* a byte is encoded by itself: a key starts with prefix when its
+	 * encoding starts with that of prefix */
+	elen = sprintf(enc, "%s%c", NATS_MAP_NS, NATS_MAP_SEP);
+	mlen = nats_map_encode(prefix->s, prefix->len, enc + elen,
+		sizeof enc - elen);
+	if (mlen < 0) {
+		LM_ERR("map_foreach: prefix too long\n");
+		return -1;
+	}
+	elen += mlen;
+	if (map_reader_open(&r, ncon, NATS_MAP_NS ".>", 1) < 0)
+		return -1;
+
+	/* the keys are sorted: those of the prefix, and of a map, are together */
+	for (from = 0; from < r.n && strncmp(r.keys[from].Subject + r.plen, enc,
+			elen); from++);
+	for (; rc == 0 && from < r.n; from = to) {
+		for (to = from; to < r.n; to = end) {
+			key = r.keys[to].Subject + r.plen;
+			if (strncmp(key, enc, elen))
+				break;
+			mlen = map_key_len(key);
+			for (end = to + 1; end < r.n && !strncmp(r.keys[end].Subject +
+					r.plen, key, mlen) &&
+					r.keys[end].Subject[r.plen + mlen] == NATS_MAP_SEP; end++);
+			if (to > from && end - from > map_read_keys)
+				break;
+		}
+		if (to == from)
+			break;   /* past the prefix */
+
+		list = map_create(AVLMAP_NO_DUPLICATE);
+		if (!list) {
+			LM_ERR("no more pkg memory\n");
+			rc = -1;
+			break;
+		}
+		rc = map_read(&r, from, to, list);
+		while (rc == 0 && map_size(list) > 0) {
+			cdb_res_init(&res);
+			rc = map_list_result(ncon, list, 1, &res);
+			if (rc < 0 || res.count == 0)
+				continue;
+			map = list_last_entry(&list_entry(res.rows.next, cdb_row_t,
+				list)->dict, cdb_pair_t, list);
+			if (map->key.name.len > prefix->len && f(map, param) != 0)
+				rc = -1;
+			cdb_free_rows(&res);
+		}
+		map_list_free(list);
+	}
+	map_reader_close(&r);
+	return rc;
 }
 
 /**
@@ -1831,10 +2287,13 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 {
 	nats_cachedb_con *ncon;
 	char subject[NATS_MAP_KEY_BUF], member[NATS_MAP_KEY_BUF];
-	struct map_keys keys;
+	char k[NATS_MAP_KEY_BUF];
+	map_reader_t r;
+	map_iterator_t it;
+	map_t list;
 	natsStatus s;
 	str mkey;
-	int i, glen, rc = 0;
+	int glen, rc = 0;
 
 	if (subkey && subkey->len <= 0)
 		subkey = NULL;
@@ -1881,13 +2340,13 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 		LM_ERR("map_remove: group too long\n");
 		return -1;
 	}
-	if (map_list(ncon, subject, &keys) < 0)
+	list = map_list(&r, ncon, subject, 0);
+	if (!list)
 		return -1;
 	glen -= 1;   /* "_mapgrp.enc(subkey)." -- the members follow */
-	for (i = 0; i < keys.count; i++) {
-		const char *k = keys.keys[i];
-
-		if ((int)strlen(k) <= glen || strncmp(k, subject, glen))
+	for (map_first(list, &it); iterator_is_valid(&it); iterator_next(&it)) {
+		if (nats_str_to_buf(iterator_key(&it), k, sizeof k) < 0 ||
+				(int)strlen(k) <= glen || strncmp(k, subject, glen))
 			continue;
 		mkey.len = nats_map_decode(k + glen, strlen(k + glen), member,
 			sizeof(member));
@@ -1905,7 +2364,8 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 			rc = -1;
 		}
 	}
-	map_keys_free(&keys);
+	map_list_free(list);
+	map_reader_close(&r);
 	return rc;
 }
 

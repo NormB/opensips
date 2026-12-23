@@ -294,23 +294,41 @@ the map are kept); with a group, also records the map as a member of
 it.
 - *map_get(key)* - returns one row per map: a single pair named after
 the map key, holding the fields.  Without a key it returns every map in
-the bucket (what b2b does at startup).
+the bucket.
+- *map_foreach(prefix, function)* - calls a function with each map whose key
+starts with the prefix, one at a time (what b2b does at startup).  Private
+memory holds one map, a list of up to 1000 fields and a request of up to
+256 KB, whatever number of maps and of deleted ones the bucket has.
 - *map_remove(key)* deletes a map; *map_remove(key, group)* also drops
 its group membership; *map_remove(NULL, group)* deletes every map of the
 group.  Removing what does not exist succeeds.
 
 
-*map_get* and *map_remove* find the entries of a map by reading the
-bucket's stream with direct gets: one request to
-`$JS.API.DIRECT.GET.KV_<bucket>` (with `next_by_subj`) per stored
-message under the map, a read like the one a KV get makes on
-`$JS.API.DIRECT.GET.KV_<bucket>.>`.  They create no consumer, so a NATS
-user limited to its own bucket needs no `$JS.API.CONSUMER.CREATE`
-permission, which would also let it have the bucket's messages
-delivered to any subject.  A
-bucket whose stream does not allow direct gets (created without
-`allow_direct`, as before nats-server 2.9) is listed through an ordered
-consumer, which needs that permission.
+Every listing has two steps.  The leader of the bucket's stream gives the
+keys and the stream's last sequence (`$JS.API.STREAM.INFO.KV_<bucket>`).
+Then a direct get (`$JS.API.DIRECT.GET.KV_<bucket>`, with `multi_last`)
+brings the values of up to 1000 keys at a time.  Any replica may answer it,
+also one that has not caught up; the answer ends with the last sequence of
+that replica, so one that is behind the leader is noticed.  It is asked for
+again every 100 ms, and after 20 answers the listing fails: it never
+leaves out what a replica did not have yet.  Without a leader it fails too.
+
+
+A nats-server before 2.11, and a bucket whose stream does not allow direct
+gets (created without `allow_direct`), are read key by key instead.  Such a
+server does not say how far a replica is, so there a replica that is behind
+is not noticed.
+
+
+No listing creates a consumer, so a NATS user limited to its own bucket
+needs no `$JS.API.CONSUMER.CREATE` permission, which would also let it have
+the bucket's messages delivered to any subject.  It needs the two subjects
+above, and to subscribe to `_INBOX.>`.
+
+
+A bucket with more than 100000 keys, deleted ones included, gives them in
+several answers.  They count only if the bucket did not change meanwhile;
+if it keeps changing for about 10 seconds, the listing fails.
 
 
 > [!NOTE]

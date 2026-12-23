@@ -263,6 +263,21 @@ int nats_cache_raw_query_impl(cachedb_con *con, str *attr, cdb_raw_entry ***repl
 int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res);
 
 /*
+ * Call a function with each map of the KV store, one at a time.
+ *
+ * Private memory holds one map, and an index of up to 1000 fields.
+ * Implemented in cachedb_nats_native.c.
+ *
+ * @param con     cachedb connection.
+ * @param prefix  Only maps whose key starts with it, and is longer.
+ * @param f       Function to call; a return value but 0 stops.
+ * @param param   Passed to f.
+ * @return        0 on success, -1 on error or if f stopped.
+ */
+int nats_cache_map_foreach(cachedb_con *con, const str *prefix,
+		cdb_map_f *f, void *param);
+
+/*
  * Set fields of a map in the KV store.
  *
  * Writes each provided key-value pair unconditionally as a separate KV

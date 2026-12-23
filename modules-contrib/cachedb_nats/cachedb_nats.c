@@ -750,6 +750,7 @@ static int init_engine(void)
 	cde.cdb_func.map_get = nats_cache_map_get;
 	cde.cdb_func.map_set = nats_cache_map_set;
 	cde.cdb_func.map_remove = nats_cache_map_remove;
+	cde.cdb_func.map_foreach = nats_cache_map_foreach;
 
 	cde.cdb_func.capability = 0;
 
