@@ -259,6 +259,7 @@ int nats_con_refresh_kv(nats_cachedb_con *ncon)
 		return -1;
 	}
 	nats_epoch_adopt(&ncon->kv_epoch, epoch);
+	ncon->msg_ttl = 0;
 
 	LM_INFO("refreshed KV handle (epoch %d)\n", epoch);
 	return 0;

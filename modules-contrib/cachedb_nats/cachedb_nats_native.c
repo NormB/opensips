@@ -1801,6 +1801,48 @@ static map_t map_list(map_reader_t *r, nats_cachedb_con *ncon,
 	return list;
 }
 
+/* How long the server keeps the marker of a deleted key, where the bucket
+ * allows a message a TTL.  A marker serves only who watches the bucket;
+ * without a TTL it stays for ever and every listing reads it. */
+#define NATS_MAP_MARKER_TTL_MS   (10 * 1000)
+
+/* map_msg_ttl() — whether the bucket's stream takes a message with a TTL
+ * (allow_msg_ttl, nats-server 2.11); asked once per KV handle. */
+static int map_msg_ttl(nats_cachedb_con *ncon)
+{
+	char stream[160];
+	jsStreamInfo *si = NULL;
+	jsCtx *js;
+
+	if (ncon->msg_ttl == 0) {
+		ncon->msg_ttl = -1;
+		js = nats_pool_get_js();
+		snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name);
+		if (js && nats_dl.js_GetStreamInfo(&si, js, stream, NULL, NULL)
+				== NATS_OK) {
+			if (si->Config && si->Config->AllowMsgTTL &&
+					si->Config->AllowRollup)
+				ncon->msg_ttl = 1;
+			nats_dl.jsStreamInfo_Destroy(si);
+		}
+	}
+	return ncon->msg_ttl > 0;
+}
+
+/* map_delete_key() — delete one key.  With a marker that expires it is a
+ * purge: the marker of a delete would, at its end, bring back the value
+ * before it in a bucket that keeps history. */
+static natsStatus map_delete_key(nats_cachedb_con *ncon, const char *key)
+{
+	kvPurgeOptions po;
+
+	if (!map_msg_ttl(ncon))
+		return nats_dl.kvStore_Delete(ncon->kv, key);
+	memset(&po, 0, sizeof po);
+	po.TTL = NATS_MAP_MARKER_TTL_MS;
+	return nats_dl.kvStore_Purge(ncon->kv, key, &po);
+}
+
 /* map_delete_keys() — delete every key matching filter. */
 static int map_delete_keys(nats_cachedb_con *ncon, const char *filter)
 {
@@ -1817,7 +1859,7 @@ static int map_delete_keys(nats_cachedb_con *ncon, const char *filter)
 	for (map_first(list, &it); iterator_is_valid(&it); iterator_next(&it)) {
 		if (nats_str_to_buf(iterator_key(&it), key, sizeof key) < 0)
 			continue;
-		s = nats_dl.kvStore_Delete(ncon->kv, key);
+		s = map_delete_key(ncon, key);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
 			LM_ERR("map: failed to delete '%s': %s\n", key,
 				NATS_ERR_TEXT(s));
@@ -2324,7 +2366,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 			LM_ERR("map_remove: group or key too long\n");
 			return -1;
 		}
-		s = nats_dl.kvStore_Delete(ncon->kv, subject);
+		s = map_delete_key(ncon, subject);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
 			LM_ERR("map_remove: delete '%s' failed: %s\n", subject,
 				NATS_ERR_TEXT(s));
@@ -2357,7 +2399,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 		mkey.s = member;
 		if (map_delete(ncon, &mkey) < 0)
 			rc = -1;
-		s = nats_dl.kvStore_Delete(ncon->kv, k);
+		s = map_delete_key(ncon, k);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
 			LM_ERR("map_remove: delete '%s' failed: %s\n", k,
 				NATS_ERR_TEXT(s));

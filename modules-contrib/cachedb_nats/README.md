@@ -331,6 +331,15 @@ several answers.  They count only if the bucket did not change meanwhile;
 if it keeps changing for about 10 seconds, the listing fails.
 
 
+A deleted field leaves a marker in the bucket, and a listing reads it.
+Where the stream allows per-message TTLs (`allow_msg_ttl`, nats-server
+2.11) and rollups, *map_remove* writes markers that the server removes
+after 10 seconds.  Elsewhere they stay until the bucket's own age limit, if
+it has one; `allow_msg_ttl` can be set on an existing stream
+(`nats stream edit KV_<bucket> --allow-msg-ttl`).  The setting is read when
+a process first removes a map, and again after a reconnect.
+
+
 > [!NOTE]
 > b2b loads its state in `mod_init`, before OpenSIPS forks its
 > processes.  The NATS connection made for that is closed before the
