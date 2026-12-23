@@ -68,6 +68,39 @@ static void f_StreamInfoDestroy(jsStreamInfo *si)
 	free(si);
 }
 
+static natsStatus f_GetConsumerInfo(jsConsumerInfo **ci, jsCtx *js,
+	const char *stream, const char *consumer, jsOptions *opts,
+	jsErrCode *errCode)
+{
+	(void)js; (void)stream; (void)errCode;
+	nf.n_consumer_info++;
+	snprintf(nf.consumer_info_name, sizeof nf.consumer_info_name, "%s",
+		consumer ? consumer : "");
+	snprintf(nf.consumer_info_prefix, sizeof nf.consumer_info_prefix, "%s",
+		opts && opts->Prefix ? opts->Prefix : "");
+	if (nf.consumer_info_status != NATS_OK)
+		return nf.consumer_info_status;
+	*ci = calloc(1, sizeof **ci);
+	if (!*ci)
+		return NATS_NO_MEMORY;
+	(*ci)->Config = calloc(1, sizeof *(*ci)->Config);
+	if (!(*ci)->Config) {
+		free(*ci);
+		*ci = NULL;
+		return NATS_NO_MEMORY;
+	}
+	(*ci)->Config->DeliverPolicy = nf.consumer_policy;
+	(*ci)->Config->OptStartSeq = nf.consumer_start_seq;
+	return NATS_OK;
+}
+
+static void f_ConsumerInfoDestroy(jsConsumerInfo *ci)
+{
+	nf.n_consumer_info_destroy++;
+	free(ci->Config);
+	free(ci);
+}
+
 static int f_pool_is_connected(void)
 {
 	return nf.connected;
@@ -314,6 +347,9 @@ void nc_ut_begin(void)
 	fake_dl.jsConsumerConfig_Init = f_ConsumerConfigInit;
 	fake_dl.js_GetStreamInfo = f_GetStreamInfo;
 	fake_dl.jsStreamInfo_Destroy = f_StreamInfoDestroy;
+	fake_dl.js_GetConsumerInfo = f_GetConsumerInfo;
+	fake_dl.jsConsumerInfo_Destroy = f_ConsumerInfoDestroy;
+	nf.consumer_info_status = NATS_NOT_FOUND;
 
 	fake_dl.natsStatus_GetText = f_GetText;
 	fake_dl.jsSubOptions_Init = f_SubOptionsInit;

@@ -29,6 +29,9 @@
  * past the last sequence it delivered -- but only from the same stream
  * incarnation (jsStreamInfo.Created): a recreated stream restarts its
  * sequences, and the stale resume point would skip every new message.
+ *
+ * A durable that still exists, as after a reconnect, is attached to with
+ * the start it has: nats.c refuses any other, on every retry.
  */
 
 #include <tap.h>
@@ -57,6 +60,11 @@ static void inspect(const jsConsumerConfig *cc, void *arg)
 	s->start_seq = cc->OptStartSeq;
 }
 
+/* what the broker answers about the durable in the next build() */
+static natsStatus durable_status = NATS_NOT_FOUND;
+static jsDeliverPolicy durable_policy;
+static uint64_t durable_start;
+
 /* Builds the config of `bind` with a sub state that has delivered up to
  * `last_seq` from the stream incarnation `stamped`, the broker answering
  * `current` (0: the stream info request fails).  Returns the build's
@@ -82,6 +90,9 @@ static int build(const char *bind, int is_rebuild, uint64_t last_seq,
 	nc_ut_begin();
 	nf.stream_info_status = current ? NATS_OK : NATS_NOT_FOUND;
 	nf.stream_created = current;
+	nf.consumer_info_status = durable_status;
+	nf.consumer_policy = durable_policy;
+	nf.consumer_start_seq = durable_start;
 	rc = nc_ut_build_consumer_config(h, ss, is_rebuild, inspect, s);
 	nc_ut_end();
 	nats_handle_free(h);
@@ -89,6 +100,7 @@ static int build(const char *bind, int is_rebuild, uint64_t last_seq,
 }
 
 #define ALL "id=cfg;stream=ORDERS;durable=d"
+#define EPHEMERAL "id=cfg;stream=ORDERS;ephemeral=1"
 #define NEW "id=cfg;stream=ORDERS;durable=d;deliver_policy=new"
 
 static void replay_bias(void)
@@ -142,6 +154,48 @@ static void rebuild_bias(void)
 		"consumer_config: no stamped incarnation keeps the bias");
 }
 
+static void existing_durable(void)
+{
+	struct seen s;
+	proc_sub_state_t ss;
+
+	durable_status = NATS_OK;
+	durable_policy = js_DeliverAll;
+	ok(build(ALL, 1, 100, 1500, 1500, &s, &ss) == 0 && s.called &&
+		s.deliver == js_DeliverAll && s.start_seq == 0,
+		"consumer_config: a durable that still exists is attached to, not biased");
+	is(nf.consumer_info_name, "d",
+		"consumer_config: the lookup names the handle's durable");
+	ok(nf.n_consumer_info == 1 && nf.n_consumer_info_destroy == 1,
+		"consumer_config: the consumer info is freed");
+	ok(ss.last_stream_seq == 100,
+		"consumer_config: attaching keeps the watermark");
+	ok(build(ALL ";api_prefix=JS.leaf.API", 1, 100, 1500, 1500, &s, &ss) == 0 &&
+		strcmp(nf.consumer_info_prefix, "JS.leaf.API") == 0,
+		"consumer_config: the lookup uses the handle's API prefix");
+
+	durable_policy = js_DeliverByStartSequence;
+	durable_start = 41;
+	ok(build(ALL, 1, 100, 1500, 1500, &s, &ss) == 0 &&
+		s.deliver == js_DeliverByStartSequence && s.start_seq == 41,
+		"consumer_config: a durable recreated earlier is asked for with its own start");
+
+	durable_status = NATS_TIMEOUT;
+	ok(build(ALL, 1, 100, 1500, 1500, &s, &ss) == -1 && !s.called &&
+		ss.last_stream_seq == 100,
+		"consumer_config: no answer about the durable fails the build, to be retried");
+
+	durable_status = NATS_OK;
+	ok(build(ALL, 0, 100, 1500, 1500, &s, &ss) == 0 &&
+		s.deliver == js_DeliverAll && nf.n_consumer_info == 0,
+		"consumer_config: a first build looks nothing up");
+	ok(build(EPHEMERAL, 1, 100, 1500, 1500, &s, &ss) == 0 &&
+		s.deliver == js_DeliverByStartSequence && s.start_seq == 101 &&
+		nf.n_consumer_info == 0,
+		"consumer_config: an ephemeral consumer is always new, and biased");
+	durable_status = NATS_NOT_FOUND;
+}
+
 static void stale_decision(void)
 {
 	ok(nats_rebuild_bias_stale(1000, 2000) == 1,
@@ -163,4 +217,5 @@ void nc_ut_consumer_config(void)
 	stale_decision();
 	replay_bias();
 	rebuild_bias();
+	existing_durable();
 }
