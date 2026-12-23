@@ -1411,12 +1411,12 @@ search_dialog:
 	ctx = b2b_get_context();
 	if (!ctx) {
 		LM_ERR("Failed to get b2b context\n");
-		B2BE_LOCK_RELEASE(server_htable, hash_index);
+		B2BE_LOCK_RELEASE(table, hash_index);
 		goto scb_drop_msg;
 	}
 	if (dlg->logic_key.s && pkg_str_dup(&ctx->b2bl_key, &dlg->logic_key) < 0) {
 		LM_ERR("Failed to copy b2b_logic key to b2b context\n");
-		B2BE_LOCK_RELEASE(server_htable, hash_index);
+		B2BE_LOCK_RELEASE(table, hash_index);
 		goto scb_drop_msg;
 	}
 
@@ -1428,14 +1428,19 @@ search_dialog:
 		}
 		else
 		{
-			B2BE_LOCK_RELEASE(table, hash_index);
 			LM_DBG("Received a PRACK - send 200 reply\n");
 			str reason={"OK", 2};
 			/* send 200 OK and exit */
-			tmb.t_newtran( msg );
+			ret = b2b_newtran(msg, dlg, table, hash_index, &dlg_deleted);
 			tm_tran = tmb.t_gett();
-			if (dlg)
+			if (ret > 0 && !dlg_deleted)
 				b2b_run_tracer(dlg, msg, tm_tran);
+			B2BE_LOCK_RELEASE(table, hash_index);
+			if (ret < 1) {
+				LM_DBG("%s\n", ret == 0 ? "It is a retransmission, drop" :
+					"Error when creating tm transaction");
+				goto scb_drop_msg;
+			}
 			run_tm_api(&tmb, t_reply, msg, 200, &reason);
 			if(tm_tran && tm_tran!=T_UNDEFINED)
 				tmb.unref_cell(tm_tran);
