@@ -1674,8 +1674,28 @@ int _b2b_pass_request(struct sip_msg *msg, b2bl_tuple_t *tuple,
 			tuple = 0;
 			goto done;
 		}
-		else
-			b2b_mark_todel(tuple);
+		if (tuple->to_del)
+		{
+			/* the BYE of the peer was passed on while the script handled
+			 * this one: each leg has hung up by itself, so neither BYE was
+			 * sent and none will get a reply from the other side */
+			memset(&rpl_data, 0, sizeof(b2b_rpl_data_t));
+			PREP_RPL_DATA(entity);
+			rpl_data.method =METHOD_BYE;
+			rpl_data.code =200;
+			rpl_data.text =&ok;
+			run_b2be_api(&b2b_api, send_reply, &rpl_data);
+			memset(&rpl_data, 0, sizeof(b2b_rpl_data_t));
+			PREP_RPL_DATA(peer);
+			rpl_data.method =METHOD_BYE;
+			rpl_data.code =200;
+			rpl_data.text =&ok;
+			run_b2be_api(&b2b_api, send_reply, &rpl_data);
+			b2bl_delete(tuple, cur_route_ctx.hash_index, 1, 1);
+			tuple = 0;
+			goto done;
+		}
+		b2b_mark_todel(tuple);
 		break;
 	}
 
