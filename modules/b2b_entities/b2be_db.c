@@ -605,6 +605,8 @@ void store_b2b_dlg(b2b_table htable, unsigned int hsize, int type, int no_lock)
 	}
 }
 
+/* returns 0 on success, -1 if the record is malformed (it is skipped) and -2
+ * if it could not be restored for lack of memory (the restore stops) */
 static int load_entity(int_str_t *vals)
 {
 	dlg_leg_t leg, *new_leg;
@@ -692,18 +694,18 @@ static int load_entity(int_str_t *vals)
 	if(shm_dlg == NULL)
 	{
 		LM_ERR("Failed to create new dialog structure\n");
-		return -1;
+		return -2;
 	}
 	if (!b2b_htable_insert(htable,shm_dlg,hash_index, b2b_key, type, 1, 0, 0))
 	{
 		LM_ERR("Failed to insert new record\n");
-		return -1;
+		return -2;
 	}
 
 	if (vals[14].s.len) {
 		if (shm_str_dup(&shm_dlg->storage, &vals[14].s) < 0) {
 			LM_ERR("oom!\n");
-			return -1;
+			return -2;
 		}
 	}
 
@@ -718,7 +720,7 @@ static int load_entity(int_str_t *vals)
 		if(new_leg== NULL)
 		{
 			LM_ERR("Failed to construct b2b leg structure\n");
-			return -1;
+			return -2;
 		}
 		shm_dlg->legs = new_leg;
 	}
@@ -734,6 +736,7 @@ int b2b_entities_restore_db(void)
 	int i;
 	int nr_rows;
 	int no_rows = 10;
+	int rc;
 	int_str_t vals[DB_COLS_NO];
 
 	if(b2be_db == NULL)
@@ -843,9 +846,15 @@ int b2b_entities_restore_db(void)
 				vals[26].s.len    = vals[26].s.s?strlen(vals[26].s.s):0;
 			}
 
-			if (load_entity(vals) < 0)
+			rc = load_entity(vals);
+			if (rc == -2) {
+				LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
+					vals[2].s.len, vals[2].s.s);
+				goto error;
+			} else if (rc < 0) {
 				LM_ERR("skipping malformed b2b_entities record [%.*s]\n",
 					vals[2].s.len, vals[2].s.s);
+			}
 		}
 
 		/* any more data to be fetched ?*/
@@ -914,10 +923,14 @@ int b2b_entities_restore_cdb(void)
 	struct list_head *_;
 	cdb_pair_t *pair;
 	int_str_t vals[DB_COLS_NO];
-	int bad;
+	int bad, rc;
 
-	if (b2be_cdbf.map_get(b2be_cdb, NULL, &res) != 0)
-		LM_ERR("Failed to retrieve map keys\n");
+	/* never start without the stored calls: b2b_logic would take them for
+	 * ended ones and remove them from the store */
+	if (b2be_cdbf.map_get(b2be_cdb, NULL, &res) != 0) {
+		LM_ERR("Failed to retrieve the stored entities\n");
+		return -1;
+	}
 
 	list_for_each (_, &res.rows) {
 		row = list_entry(_, cdb_row_t, list);
@@ -971,9 +984,16 @@ int b2b_entities_restore_cdb(void)
 		GET_VAL(26, 1);
 #undef GET_VAL
 
-		if (bad || load_entity(vals) < 0)
+		rc = bad ? -1 : load_entity(vals);
+		if (rc == -2) {
+			LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
+				pair->key.name.len, pair->key.name.s);
+			cdb_free_rows(&res);
+			return -1;
+		} else if (rc < 0) {
 			LM_ERR("skipping malformed b2b_entities record [%.*s]\n",
 				pair->key.name.len, pair->key.name.s);
+		}
 	}
 
 	cdb_free_rows(&res);

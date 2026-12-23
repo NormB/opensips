@@ -833,8 +833,10 @@ int b2b_logic_restore_cdb(void)
 	int rc;
 	str tkey;
 
-	if (b2bl_cdbf.map_get(b2bl_cdb, NULL, &res) != 0)
-		LM_ERR("Failed to retrieve map keys\n");
+	if (b2bl_cdbf.map_get(b2bl_cdb, NULL, &res) != 0) {
+		LM_ERR("Failed to retrieve the stored tuples\n");
+		return -1;
+	}
 
 	list_for_each (_, &res.rows) {
 		row = list_entry(_, cdb_row_t, list);
