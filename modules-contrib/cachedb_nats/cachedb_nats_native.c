@@ -1663,6 +1663,7 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	cdb_key_t ck;
 	kvEntry *entry;
 	const char *cur_enc = NULL;
+	natsStatus s;
 	int cur_enc_len = 0, ns_len = sizeof(NATS_MAP_NS) - 1;
 	int i, mlen, flen;
 
@@ -1740,8 +1741,14 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 			continue;
 		}
 		entry = NULL;
-		if (nats_dl.kvStore_Get(&entry, ncon->kv, k) != NATS_OK || !entry)
+		s = nats_dl.kvStore_Get(&entry, ncon->kv, k);
+		if (s == NATS_NOT_FOUND)
 			continue;   /* deleted since the listing */
+		if (s != NATS_OK || !entry) {
+			/* never a map without some of its fields */
+			LM_ERR("map_get: reading '%s' failed: %s\n", k, NATS_ERR_TEXT(s));
+			goto error;
+		}
 		ck.name.s = field;
 		ck.name.len = flen;
 		ck.is_pk = 0;
@@ -1766,8 +1773,10 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 
 oom:
 	LM_ERR("no more pkg memory\n");
+error:
 	map_keys_free(&keys);
 	cdb_free_rows(res);
+	cdb_res_init(res);
 	return -1;
 }
 

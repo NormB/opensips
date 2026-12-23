@@ -154,12 +154,17 @@ static natsStatus fake_PutString(uint64_t *rev, kvStore *kv, const char *k,
 	const char *v)
 { return fake_Put(rev, kv, k, v, (int)strlen(v)); }
 
+static int get_fail_after = -1;  /* reads of a value fail after N */
 struct fentry { char *key; char *val; int len; uint64_t rev; };
 static natsStatus fake_Get(kvEntry **out, kvStore *kv, const char *k)
 {
 	struct fkv *e;
 	struct fentry *fe;
 	(void)kv;
+	if (get_fail_after == 0)
+		return NATS_TIMEOUT;
+	if (get_fail_after > 0)
+		get_fail_after--;
 	if (!key_valid(k)) { bad_keys++; return NATS_INVALID_ARG; }
 	e = kv_find(k);
 	if (!e || !e->live)
@@ -718,6 +723,11 @@ void cn_ut_map_ops(void)
 		ASSERT(del("E", NULL) == -1 && kv_find("_map.E.p")->live,
 			"... and the map_remove, before deleting anything");
 		dg_fail_after = -1;
+		get_fail_after = 1;         /* the listing is good, a value is not */
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == -1 && res.count == 0 && list_empty(&res.rows),
+			"a value that cannot be read fails the map_get: no map in part");
+		get_fail_after = -1;
 		ASSERT(n_msg_live == 0, "no message left undestroyed by a failed listing");
 		ASSERT(del("E", NULL) == 0 && del("T", NULL) == 0 && del("H", NULL) == 0,
 			"remove the listing maps");
