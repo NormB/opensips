@@ -25,6 +25,7 @@
 #include <stdlib.h>
 
 #include "shm_mem.h"
+#include "mem_check.h"
 #include "../config.h"
 #include "../globals.h"
 
@@ -254,6 +255,10 @@ void *shm_getmem(int fd, void *force_addr, unsigned long size)
 		flags |= MAP_FIXED;
 	if (fd == -1)
 		flags |= MAP_ANON;
+#ifdef MEM_CHECK_ASAN
+	if (fd == -1 && !force_addr)
+		return mc_shm_map(size);
+#endif
 	ret_addr=mmap(force_addr, size, PROT_READ|PROT_WRITE,
 					 flags, fd, 0);
 #else /* USE_MMAP */

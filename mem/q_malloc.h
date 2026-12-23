@@ -74,7 +74,19 @@ struct qm_frag_dbg {
 #define qm_dbg_coords(_frag)
 #endif
 
-#ifdef DBG_MALLOC
+#ifdef MEM_CHECK
+/* no memmove() and memset(): the sanitizer checks those of the allocator too */
+#define qm_dbg_move(_frag) ((_frag)->dbg[1] = (_frag)->dbg[0])
+#define qm_dbg_clear(_frag) \
+       ((_frag)->dbg[1].file = (_frag)->dbg[1].func = NULL, (_frag)->dbg[1].line = 0)
+#define qm_dbg_fill(_frag, _file, _func, _line) \
+       do { \
+               qm_dbg_move(_frag); \
+               (_frag)->dbg[0].file = _file; \
+               (_frag)->dbg[0].func = _func; \
+               (_frag)->dbg[0].line = _line; \
+       } while(0)
+#elif defined(DBG_MALLOC)
 #if QM_DBG_MALLOC_HIST > 1
 #define qm_dbg_move(_frag) \
        memmove(&(_frag)->dbg[1], &(_frag)->dbg[0], \
@@ -145,6 +157,10 @@ struct qm_block {
 
 	struct qm_frag *first_frag;
 	struct qm_frag_end *last_frag_end;
+#ifdef MEM_CHECK
+	struct qm_frag *held_first, *held_last;	/* freed, the oldest first */
+	unsigned long held_size;
+#endif
 
 	struct qm_frag_lnk free_hash[QM_HASH_SIZE];
 } __attribute__ ((aligned (QM_ROUNDTO)));
@@ -184,6 +200,9 @@ void qm_info(struct qm_block*, struct mem_info*);
  */
 int qm_mem_check(struct qm_block *qm);
 
+#ifdef MEM_CHECK_ASAN
+__attribute__((no_sanitize_address))
+#endif
 static inline unsigned long qm_frag_size(void *p)
 {
 	if (!p)

@@ -23,6 +23,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "q_malloc.h"
 #include "../dprint.h"
@@ -34,6 +35,7 @@
 #endif
 
 #include "../lib/dbg/struct_hist.h"
+#include "mem_check.h"
 
 /*useful macros*/
 #define FRAG_END(f)  \
@@ -246,6 +248,10 @@ struct qm_block *qm_malloc_init(char *address, unsigned long size, char *name)
 	/* link initial fragment into the free list*/
 
 	qm_insert_free(qm, qm->first_frag);
+#ifdef MEM_CHECK_ASAN
+	__asan_poison_memory_region(qm->first_frag,
+		(char *)qm->last_frag_end - (char *)qm->first_frag);
+#endif
 
 	/*qm->first_frag->u.nxt_free=&(qm->free_lst);
 	  qm->last_frag_end->prev_free=&(qm->free_lst);
@@ -301,6 +307,80 @@ static inline struct qm_frag *qm_find_free(struct qm_block *qm,
 	/* not found */
 	return 0;
 }
+
+#ifdef MEM_CHECK
+/* Freed pieces are held back in a list, the oldest first, until they are
+ * MC_HOLD() bytes together. The list and the mark of a held piece are in the
+ * tail: reserved1 is the next piece with bit 0 set, reserved2 the process
+ * that freed it. A held piece is neither free nor joined with a free one. */
+#define MC_HOLD(_qm) ((_qm)->size / 4)
+#define MC_IS_HELD(_f) (FRAG_END(_f)->reserved1 & 1)
+
+static void mc_new(struct qm_frag *f, unsigned long size)
+{
+	char *p = (char *)(f + 1);
+
+#ifdef MEM_CHECK_ASAN
+	__asan_unpoison_memory_region(p, f->size);
+#endif
+	memset(p, MC_NEW, f->size);
+#ifdef MEM_CHECK_ASAN
+	__asan_poison_memory_region(p + ROUNDDOWN(size), f->size - ROUNDDOWN(size));
+	__asan_unpoison_memory_region(p, size);
+#endif
+	FRAG_END(f)->reserved1 = 0;
+	FRAG_END(f)->reserved2 = getpid();
+}
+
+static void mc_hold(struct qm_block *qm, struct qm_frag *f)
+{
+#ifdef MEM_CHECK_ASAN
+	__asan_poison_memory_region(f + 1, f->size);
+#else
+	memset(f + 1, MC_FREED, f->size);
+#endif
+	FRAG_END(f)->reserved1 = 1;
+	FRAG_END(f)->reserved2 = getpid();
+	if (qm->held_last)
+		FRAG_END(qm->held_last)->reserved1 = (unsigned long)f | 1;
+	else
+		qm->held_first = f;
+	qm->held_last = f;
+	qm->held_size += f->size + FRAG_OVERHEAD;
+}
+
+/* the oldest held piece when there are more than max bytes, else NULL */
+static struct qm_frag *mc_oldest(struct qm_block *qm, unsigned long max)
+{
+	struct qm_frag *f = qm->held_first;
+#ifndef MEM_CHECK_ASAN
+	unsigned char *p;
+	unsigned long i;
+#endif
+
+	if (!f || qm->held_size <= max)
+		return NULL;
+	qm->held_first = (struct qm_frag *)(FRAG_END(f)->reserved1 & ~1UL);
+	if (!qm->held_first)
+		qm->held_last = NULL;
+	qm->held_size -= f->size + FRAG_OVERHEAD;
+	FRAG_END(f)->reserved1 = 0;
+	qm_debug_frag(qm, f);
+#ifndef MEM_CHECK_ASAN
+	for (p = (unsigned char *)(f + 1), i = 0; i < f->size; i++)
+		if (p[i] != MC_FREED) {
+			mc_report("%s: written after free: byte %lu of %lu at %p is 0x%02x"
+				" (word 0x%lx); freed by pid=%lu at %s:%s:%lu, allocated at"
+				" %s:%s:%lu", qm->name, i, f->size, p, p[i],
+				*(unsigned long *)(p + ROUNDDOWN(i)), FRAG_END(f)->reserved2,
+				qm_dbg_coords(f), f->dbg[1].file ? f->dbg[1].file : "?",
+				f->dbg[1].func ? f->dbg[1].func : "?", f->dbg[1].line);
+			break;
+		}
+#endif
+	return f;
+}
+#endif /* MEM_CHECK */
 
 #include "q_malloc_dyn.h"
 

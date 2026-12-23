@@ -77,6 +77,57 @@ int qm_split_frag(struct qm_block *qm, struct qm_frag *f,
 
 
 
+#ifdef MEM_CHECK
+/* gives a piece that was held back to the free list */
+static void qm_join_free(struct qm_block *qm, struct qm_frag *f,
+	const char *file, const char *func, unsigned int line)
+{
+	struct qm_frag *prev;
+	struct qm_frag *next;
+	unsigned long size;
+
+	size=f->size;
+	/* join packets if possible*/
+	prev=next=0;
+	next=FRAG_NEXT(f);
+	if (((char*)next < (char*)qm->last_frag_end) &&( next->u.is_free)){
+		/* join */
+#ifdef DBG_MALLOC
+		qm_debug_frag(qm, next);
+#endif
+		qm_detach_free(qm, next);
+		size+=next->size+FRAG_OVERHEAD;
+#if defined(DBG_MALLOC) || defined(STATISTICS)
+		qm->used+=FRAG_OVERHEAD;
+#endif
+		qm->free_hash[GET_HASH(next->size)].no--; /* FIXME slow */
+	}
+
+	if (f > qm->first_frag){
+		prev=FRAG_PREV(f);
+		/*	(struct qm_frag*)((char*)f - (struct qm_frag_end*)((char*)f-
+								sizeof(struct qm_frag_end))->size);*/
+#ifdef DBG_MALLOC
+		qm_debug_frag(qm, prev);
+#endif
+		if (prev->u.is_free){
+			/*join*/
+			qm_detach_free(qm, prev);
+			size+=prev->size+FRAG_OVERHEAD;
+#if defined(DBG_MALLOC) || defined(STATISTICS)
+			qm->used+=FRAG_OVERHEAD;
+#endif
+			qm->free_hash[GET_HASH(prev->size)].no--; /* FIXME slow */
+			f=prev;
+		}
+	}
+	f->size=size;
+	FRAG_END(f)->size=f->size;
+	qm_dbg_fill(f, file, func, line);
+	qm_insert_free(qm, f);
+}
+#endif
+
 #if !defined INLINE_ALLOC && defined DBG_MALLOC
 void *qm_malloc_dbg(struct qm_block *qm, unsigned long size,
 					const char *file, const char *func, unsigned int line)
@@ -89,6 +140,9 @@ void *qm_malloc(struct qm_block *qm, unsigned long size,
 {
 	struct qm_frag *f;
 	int hash;
+#ifdef MEM_CHECK
+	unsigned long asked = size;
+#endif
 
 #if defined DBG_MALLOC || defined Q_MALLOC_DYN
 	unsigned int list_cntr;
@@ -102,6 +156,12 @@ void *qm_malloc(struct qm_block *qm, unsigned long size,
 
 	/*size must be a multiple of 8*/
 	size=ROUNDUP(size);
+#ifdef MEM_CHECK
+	/* the pieces held back are given up before a request is refused */
+	while (size + 2 * FRAG_OVERHEAD > qm->size - qm->real_used &&
+			(f = mc_oldest(qm, 0)))
+		qm_join_free(qm, f, file, func, line);
+#endif
 	if (size>(qm->size-qm->real_used)) {
 		LM_ERR(oom_errorf, qm->name, qm->size - qm->real_used, size,
 				qm->name[0] == 'p' ? "M" : "m");
@@ -149,6 +209,9 @@ void *qm_malloc(struct qm_block *qm, unsigned long size,
 			 qm->name, size, (char*)f+sizeof(struct qm_frag), f, f->size, list_cntr );
 #endif
 
+#ifdef MEM_CHECK
+		mc_new(f, asked);
+#endif
 		pkg_threshold_check();
 		qm->fragments += 1;
 		return (char*)f+sizeof(struct qm_frag);
@@ -173,9 +236,11 @@ void qm_free(struct qm_block *qm, void *p,
 #endif
 {
 	struct qm_frag *f;
+#ifndef MEM_CHECK
 	struct qm_frag *prev;
 	struct qm_frag *next;
 	unsigned long size;
+#endif
 
 #ifdef DBG_MALLOC
 	LM_GEN1(memlog, "%s_free(%p), called from %s: %s(%d)\n",
@@ -200,10 +265,26 @@ void qm_free(struct qm_block *qm, void *p,
 				qm_dbg_coords(f));
 		abort();
 	}
+#ifdef MEM_CHECK
+	if (MC_IS_HELD(f)) {
+		mc_report("%s: freed twice: %p, %lu bytes, now at %s:%s:%u, first by"
+			" pid=%lu at %s:%s:%lu, allocated at %s:%s:%lu", qm->name, p,
+			f->size, file, func, line, FRAG_END(f)->reserved2,
+			qm_dbg_coords(f), f->dbg[1].file ? f->dbg[1].file : "?",
+			f->dbg[1].func ? f->dbg[1].func : "?", f->dbg[1].line);
+		return;
+	}
+#endif
 	LM_GEN1( memlog, "freeing frag. %p alloc'ed from %s: %s(%ld)\n",
 			f, qm_dbg_coords(f));
 #endif
 
+#ifdef MEM_CHECK
+	qm_dbg_fill(f, file, func, line);
+	mc_hold(qm, f);
+	while ((f = mc_oldest(qm, MC_HOLD(qm))))
+		qm_join_free(qm, f, file, func, line);
+#else
 	size=f->size;
 	/* join packets if possible*/
 	prev=next=0;
@@ -245,6 +326,7 @@ void qm_free(struct qm_block *qm, void *p,
 	qm_dbg_fill(f, file, func, line);
 #endif
 	qm_insert_free(qm, f);
+#endif
 	qm->fragments -= 1;
 	pkg_threshold_check();
 }
@@ -310,6 +392,25 @@ void *qm_realloc(struct qm_block *qm, void *p, unsigned long size,
 		abort();
 	}
 	#endif
+
+#ifdef MEM_CHECK
+	/* always moved: a pointer to the old piece must not go on working */
+	if (MC_IS_HELD(f)) {
+		mc_report("%s: realloc of freed %p at %s:%s:%u, freed by pid=%lu at"
+			" %s:%s:%lu", qm->name, p, file, func, line,
+			FRAG_END(f)->reserved2, qm_dbg_coords(f));
+		return NULL;
+	}
+	ptr = qm_malloc(qm, size, file, func, line);
+	if (!ptr)
+		return NULL;
+#ifdef MEM_CHECK_ASAN
+	__asan_unpoison_memory_region(p, f->size);
+#endif
+	memcpy(ptr, p, f->size < size ? f->size : size);
+	qm_free(qm, p, file, func, line);
+	return ptr;
+#endif
 
 	/* find first acceptable size */
 	size=ROUNDUP(size);
@@ -429,6 +530,10 @@ void qm_status(struct qm_block *qm)
 
 	for (f = qm->first_frag; f >= qm->first_frag &&
 	        (void *)f < (void *)qm->last_frag_end; f = FRAG_NEXT(f)) {
+#ifdef MEM_CHECK
+		if (MC_IS_HELD(f))
+			continue;
+#endif
 		if (!f->u.is_free && f->dbg[0].file)
 			if (dbg_ht_update(allocd, qm_dbg_coords(f), f->size) < 0) {
 				LM_ERR("Unable to update alloc'ed. memory summary\n");

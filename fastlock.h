@@ -65,7 +65,18 @@ typedef struct fl_lock_t_{
 	char* file;
 	char* func;
 	unsigned long line;
+#ifdef MEM_CHECK
+	int pid;
+#endif
 } fl_lock_t;
+
+#ifdef MEM_CHECK
+#include <unistd.h>
+void lc_report(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+long lc_waits(long next, volatile void *lock, const char *file,
+	const char *func, unsigned int line, const char *hfile, const char *hfunc,
+	unsigned long hline, int holder);
+#endif
 #endif
 
 /*! Initialize a lock, zero is unlocked. */
@@ -224,6 +235,9 @@ inline static void get_lock(fl_lock_t* lock)
 inline static void get_lock(fl_lock_t* lock_struct,  const char* file, const char* func, unsigned int line)
 {
 	volatile int *lock = &lock_struct->lock;
+#ifdef MEM_CHECK
+	long next = 0;
+#endif
 #endif
 
 #ifdef ADAPTIVE_WAIT
@@ -231,6 +245,12 @@ inline static void get_lock(fl_lock_t* lock_struct,  const char* file, const cha
 #endif
 
 	while(tsl(lock)){
+#if defined(DBG_LOCK) && defined(MEM_CHECK)
+		if (i <= 0)
+			next = lc_waits(next, lock_struct, file, func, line,
+				lock_struct->file, lock_struct->func, lock_struct->line,
+				lock_struct->pid);
+#endif
 #ifdef BUSY_WAIT
 #elif defined ADAPTIVE_WAIT
 		if (i>0) i--;
@@ -244,6 +264,9 @@ inline static void get_lock(fl_lock_t* lock_struct,  const char* file, const cha
 	lock_struct->file = (char*)file;
 	lock_struct->func = (char*)func;
 	lock_struct->line = line;
+#ifdef MEM_CHECK
+	lock_struct->pid = getpid();
+#endif
 #endif
 
 }
@@ -260,6 +283,16 @@ inline static void release_lock(fl_lock_t* lock)
 inline static void release_lock(fl_lock_t* lock_struct)
 {
 	volatile int *lock = &lock_struct->lock;
+#ifdef MEM_CHECK
+	if (!*lock)
+		lc_report("lock %p is released and nobody holds it", lock_struct);
+	else if (lock_struct->pid != getpid())
+		lc_report("lock %p is released by another process than its holder,"
+			" pid=%d, taken at %s:%s:%lu", lock_struct, lock_struct->pid,
+			lock_struct->file ? lock_struct->file : "?",
+			lock_struct->func ? lock_struct->func : "?", lock_struct->line);
+	lock_struct->pid = 0;
+#endif
 	lock_struct->file = 0;
 	lock_struct->func = 0;
 	lock_struct->line = 0;
