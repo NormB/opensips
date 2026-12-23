@@ -1650,7 +1650,8 @@ static int map_field_value(cdb_pair_t *pair, const char *v, int len)
  * The keys come sorted from map_list(), so the fields of each map are
  * consecutive.
  *
- * Returns: 0 on success (even if nothing matches), -1 on error.
+ * Returns: 0 on success (even if nothing matches), -2 without a connection
+ * to NATS, -1 on error.
  */
 int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 {
@@ -1663,6 +1664,7 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	cdb_key_t ck;
 	kvEntry *entry;
 	const char *cur_enc = NULL;
+	natsStatus s;
 	int cur_enc_len = 0, ns_len = sizeof(NATS_MAP_NS) - 1;
 	int i, mlen, flen;
 
@@ -1681,7 +1683,7 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	}
 	if (nats_con_refresh_kv(ncon) < 0 || !ncon->kv) {
 		LM_DBG("NATS unavailable — operation deferred (fast-fail)\n");
-		return -1;
+		return -2;
 	}
 	if (map_subject(filter, sizeof(filter), NATS_MAP_NS, key, NULL, 0, 1) < 0) {
 		LM_ERR("map_get: invalid or too long map key\n");
@@ -1740,8 +1742,14 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 			continue;
 		}
 		entry = NULL;
-		if (nats_dl.kvStore_Get(&entry, ncon->kv, k) != NATS_OK || !entry)
+		s = nats_dl.kvStore_Get(&entry, ncon->kv, k);
+		if (s == NATS_NOT_FOUND)
 			continue;   /* deleted since the listing */
+		if (s != NATS_OK || !entry) {
+			/* never a map without some of its fields */
+			LM_ERR("map_get: reading '%s' failed: %s\n", k, NATS_ERR_TEXT(s));
+			goto error;
+		}
 		ck.name.s = field;
 		ck.name.len = flen;
 		ck.is_pk = 0;
@@ -1766,8 +1774,10 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 
 oom:
 	LM_ERR("no more pkg memory\n");
+error:
 	map_keys_free(&keys);
 	cdb_free_rows(res);
+	cdb_res_init(res);
 	return -1;
 }
 

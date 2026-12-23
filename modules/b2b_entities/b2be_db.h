@@ -30,6 +30,7 @@
 #include "dlg.h"
 
 void b2b_entities_dump(int no_lock);
+extern int b2be_store_unread;
 int b2b_entities_restore(void);
 int b2be_db_insert(b2b_dlg_t* dlg, int type);
 int b2be_db_update(b2b_dlg_t* dlg, int type);

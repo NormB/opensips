@@ -152,6 +152,9 @@ typedef struct cachedb_funcs_t {
 	 * Support for these endpoints can be verified via CACHEDB_CAP_MAP
 	 */
 
+	/* key NULL: every map.  Return: 0 on success, also when nothing matches;
+	 * -2 if the store cannot be reached (an engine that cannot tell returns
+	 * -1); -1 if the reading failed */
 	int (*map_get) (cachedb_con *con, const str *key, cdb_res_t *res);
 	int (*map_set) (cachedb_con *con, const str *key, const str *subkey,
 		const cdb_dict_t *pairs);

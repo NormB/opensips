@@ -838,11 +838,21 @@ int b2b_logic_restore_cdb(void)
 	struct list_head *_;
 	cdb_pair_t *pair;
 	int_str_t vals[DB_COLS_NO];
-	int rc;
+	int rc, stored = 0, restored = 0;
 	str tkey;
 
-	if (b2bl_cdbf.map_get(b2bl_cdb, NULL, &res) != 0)
-		LM_ERR("Failed to retrieve map keys\n");
+	/* without the entities every stored tuple looks like an ended call, and
+	 * would be removed */
+	rc = b2b_api.store_unread ? -2 : b2bl_cdbf.map_get(b2bl_cdb, NULL, &res);
+	if (rc == -2) {
+		LM_ERR("the store cannot be reached: starting without the stored "
+			"tuples\n");
+		return 0;
+	}
+	if (rc != 0) {
+		LM_ERR("Failed to retrieve the stored tuples\n");
+		return -1;
+	}
 
 	list_for_each (_, &res.rows) {
 		row = list_entry(_, cdb_row_t, list);
@@ -885,10 +895,12 @@ int b2b_logic_restore_cdb(void)
 		GET_VAL(20, 1);
 #undef GET_VAL
 
+		stored++;
 		rc = load_tuple(vals);
 		if (rc == -2) {
-			LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
-				pair->key.name.len, pair->key.name.s);
+			LM_ERR("out of memory, stopping the restore at record [%.*s], "
+				"after %d tuples\n",
+				pair->key.name.len, pair->key.name.s, restored);
 			cdb_free_rows(&res);
 			bad_rec_flush(0);
 			return -1;
@@ -900,11 +912,18 @@ int b2b_logic_restore_cdb(void)
 			tkey.s = pair->key.name.s + cdb_key_prefix.len;
 			tkey.len = pair->key.name.len - cdb_key_prefix.len;
 			bad_rec_add(&tkey);
+		} else {
+			restored++;
 		}
 	}
 
 	cdb_free_rows(&res);
 	bad_rec_flush(1);
+
+	if (restored < stored)
+		LM_ERR("%d of %d stored tuples restored\n", restored, stored);
+	else if (stored)
+		LM_NOTICE("%d of %d stored tuples restored\n", restored, stored);
 
 	return 0;
 }

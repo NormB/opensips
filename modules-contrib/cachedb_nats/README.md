@@ -294,7 +294,9 @@ the map are kept); with a group, also records the map as a member of
 it.
 - *map_get(key)* - returns one row per map: a single pair named after
 the map key, holding the fields.  Without a key it returns every map in
-the bucket (what b2b does at startup).
+the bucket (what b2b does at startup).  Without a connection to NATS it
+returns -2, and `b2b_entities` and `b2b_logic` start without their stored
+calls; when the reading breaks off they do not start.
 - *map_remove(key)* deletes a map; *map_remove(key, group)* also drops
 its group membership; *map_remove(NULL, group)* deletes every map of the
 group.  Removing what does not exist succeeds.

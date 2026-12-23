@@ -100,7 +100,7 @@ void cn_ut_disconnected_ops(void)
 		"disconnected_ops: ... with *reply NULL and *reply_no 0");
 
 	memset(&res, 0x5a, sizeof res);
-	ok(nats_cache_map_get(&con, &key, &res) == -1, "disconnected_ops: map_get fails fast");
+	ok(nats_cache_map_get(&con, &key, &res) == -2, "disconnected_ops: map_get fails fast and says why");
 	ok(nats_cache_map_set(&con, &key, &sub, &pairs) == -1, "disconnected_ops: map_set fails fast");
 	ok(nats_cache_map_remove(&con, &key, &sub) == -1, "disconnected_ops: map_remove fails fast");
 

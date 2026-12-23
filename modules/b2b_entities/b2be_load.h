@@ -196,6 +196,9 @@ typedef struct b2b_api
 	b2b_get_context_t		  get_context;
 	b2b_get_reply_leg_t       get_reply_leg;
 	b2b_has_leg_idx_t         has_leg_idx;
+	/* 1 if the store could not be reached at the start: its entities, which
+	 * may be of calls that are up, are not here */
+	int                       store_unread;
 }b2b_api_t;
 
 typedef int(*load_b2b_f) (b2b_api_t* api);
