@@ -165,6 +165,7 @@ static struct rtp_relay_ctx *rtp_relay_new_ctx(void)
 	ctx->ref = 1;
 	lock_init(&ctx->lock);
 	INIT_LIST_HEAD(&ctx->sessions);
+	INIT_LIST_HEAD(&ctx->released);
 	INIT_LIST_HEAD(&ctx->list);
 	INIT_LIST_HEAD(&ctx->copy_contexts);
 	INIT_LIST_HEAD(&ctx->legs);
@@ -246,10 +247,24 @@ static void rtp_copy_ctx_free(struct rtp_copy_ctx *copy_ctx)
 	shm_free(copy_ctx);
 };
 
-static void rtp_relay_ctx_free_sess(struct rtp_relay_ctx *ctx, struct rtp_relay_sess *s)
+/* Ends a session: it is no longer found in the context, but its memory stays
+ * until the context is freed. The transactions of the call keep pointers to
+ * the session in their callbacks, together with a reference to the context,
+ * and a transaction may still get a reply after the one that ended the
+ * session, e.g. a late 200 OK after the 408 of the fr_timer */
+static void rtp_relay_ctx_release_sess(struct rtp_relay_ctx *ctx, struct rtp_relay_sess *s)
 {
+	if (rtp_sess_released(s))
+		return;
+	rtp_sess_set_released(s);
 	if (ctx->established == s)
 		ctx->established = NULL;
+	list_del(&s->list);
+	list_add(&s->list, &ctx->released);
+}
+
+static void rtp_relay_ctx_free_sess(struct rtp_relay_sess *s)
+{
 	rtp_relay_ctx_release_leg(s->legs[RTP_RELAY_CALLER]);
 	rtp_relay_ctx_release_leg(s->legs[RTP_RELAY_CALLEE]);
 	if (s->server.node.s)
@@ -282,7 +297,9 @@ static void rtp_relay_ctx_free(struct rtp_relay_ctx *ctx)
 		shm_free(ctx->node.s);
 
 	list_for_each_safe(it, safe, &ctx->sessions)
-		rtp_relay_ctx_free_sess(ctx, list_entry(it, struct rtp_relay_sess, list));
+		rtp_relay_ctx_free_sess(list_entry(it, struct rtp_relay_sess, list));
+	list_for_each_safe(it, safe, &ctx->released)
+		rtp_relay_ctx_free_sess(list_entry(it, struct rtp_relay_sess, list));
 	list_for_each_safe(it, safe, &ctx->copy_contexts)
 		rtp_copy_ctx_free(list_entry(it, struct rtp_copy_ctx, list));
 
@@ -362,8 +379,15 @@ static void rtp_relay_b2b_end(void *param)
 static int rtp_relay_sess_b2b_success(struct rtp_relay_ctx *ctx,
 	struct rtp_relay_sess *sess)
 {
+	RTP_RELAY_CTX_LOCK(ctx);
+	if (rtp_sess_released(sess)) {
+		/* a negative reply ended it meanwhile */
+		RTP_RELAY_CTX_UNLOCK(ctx);
+		return -1;
+	}
 	rtp_sess_set_success(sess);
 	ctx->established = sess;
+	RTP_RELAY_CTX_UNLOCK(ctx);
 	if (!rtp_relay_ctx_established(ctx)) {
 		lock_start_write(rtp_relay_contexts_lock);
 		list_add(&ctx->list, rtp_relay_contexts);
@@ -427,6 +451,7 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 		LM_DBG("leg not part of the session\n");
 		goto release;
 	}
+	/* the session stays valid as long as we hold ctx */
 	RTP_RELAY_CTX_UNLOCK(ctx);
 	memset(&info, 0, sizeof info);
 	info.body = body;
@@ -596,7 +621,7 @@ static struct rtp_relay_sess *rtp_relay_new_sess(struct rtp_relay_ctx *ctx,
 	if (set)
 		sess->server.set = *set;
 	if (ctx->node.len && shm_str_dup(&sess->server.node, &ctx->node) < 0) {
-		rtp_relay_ctx_free_sess(ctx, sess);
+		rtp_relay_ctx_free_sess(sess);
 		return NULL;
 	}
 	rtp_relay_fill_sess_leg(ctx, sess, RTP_RELAY_CALLER, tag, index);
@@ -632,9 +657,13 @@ static struct rtp_relay_sess *rtp_relay_dup_sess(struct rtp_relay_ctx *ctx,
 struct rtp_relay_b2b_reply {
 	struct rtp_relay_ctx *ctx;
 	struct rtp_relay_sess *sess;
+	/* the leg the request was sent to */
+	struct rtp_relay_leg *leg;
 	int type;
 	/* the request was sent on the session the call had established */
 	int established;
+	/* the transaction got its negative reply */
+	int failed;
 };
 
 static void rtp_relay_b2b_reply_free(void *param)
@@ -646,19 +675,53 @@ static void rtp_relay_b2b_reply_free(void *param)
 static void rtp_relay_b2b_tm_reply(struct cell* t, int type, struct tmcb_params *p)
 {
 	struct rtp_relay_b2b_reply *rpl = (*p->param);
+	struct rtp_relay_ctx *ctx = rpl->ctx;
+	struct rtp_relay_sess *sess = rpl->sess;
+	struct rtp_relay_session info;
+	int late;
 
-	if ((p->rpl == FAKED_REPLY || p->rpl->REPLY_STATUS >= 300) &&
-			rpl->established && rpl->sess == rpl->ctx->established) {
+	/* tm runs this without a lock, so replies of the transaction, and its
+	 * timeout, may get here at the same time */
+	RTP_RELAY_CTX_LOCK(ctx);
+	if (rpl->failed || rtp_sess_released(sess) ||
+			sess->legs[rpl->type] != rpl->leg) {
+		/* e.g. a 200 OK after the local 408: the media of this leg is
+		 * gone, and the session may already serve the next leg */
+		RTP_RELAY_CTX_UNLOCK(ctx);
+		LM_DBG("reply from a leg that the session no longer has\n");
+		return;
+	}
+	if (p->rpl != FAKED_REPLY && p->rpl->REPLY_STATUS < 300) {
+		handle_rtp_relay_ctx_leg_reply(ctx, p->rpl, NULL, sess, rpl->type);
+		RTP_RELAY_CTX_UNLOCK(ctx);
+		return;
+	}
+	rpl->failed = 1;
+	if (rpl->established && sess == ctx->established) {
 		/* a refused re-INVITE (e.g. 488, 408, 481) does not end the
 		 * call: it goes on with the media it had, so the session
 		 * must stay to be deleted when the call ends. Only forget
 		 * what the re-INVITE's offer started */
 		LM_DBG("negative reply on the established session\n");
-		rtp_sess_reset_late(rpl->sess);
-		rtp_sess_reset_ongoing(rpl->sess);
+		rtp_sess_reset_late(sess);
+		rtp_sess_reset_ongoing(sess);
+		RTP_RELAY_CTX_UNLOCK(ctx);
 		return;
 	}
-	handle_rtp_relay_ctx_leg_reply(rpl->ctx, p->rpl, NULL, rpl->sess, rpl->type);
+	late = rtp_sess_late(sess);
+	if (sess->index == RTP_RELAY_ALL_BRANCHES)
+		/* it also covers the leg that may be tried next, which makes a
+		 * fresh offer; see rtp_relay_sess_failed_branch() */
+		rtp_sess_reset_ongoing(sess);
+	else
+		rtp_relay_ctx_release_sess(ctx, sess);
+	RTP_RELAY_CTX_UNLOCK(ctx);
+	if (late)
+		return; /* nothing was offered to the media server */
+	/* do not hold the lock while waiting for the media server */
+	memset(&info, 0, sizeof info);
+	info.msg = p->rpl == FAKED_REPLY ? NULL : p->rpl;
+	rtp_relay_delete(&info, ctx, sess, rpl->type);
 }
 
 static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p)
@@ -671,6 +734,7 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 	struct rtp_relay_b2b_reply *param;
 	str dummy_from_tag = str_init("from_tag");
 	str dummy_to_tag = str_init("to_tag");
+	str *b2bl_key;
 	str *body;
 
 	if (!ctx)
@@ -699,13 +763,16 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 		LM_ERR("could not find a pending peer leg!\n");
 		return;
 	}
+	/* the b2b_logic functions take its lock, which is never taken inside ours */
+	b2bl_key = ctx->from_tag.len ? NULL : rtp_relay_b2b.get_key();
+	RTP_RELAY_CTX_LOCK(ctx);
 	/* if there is a tag, we should find the leg based on the tag */
 	if (get_to(p->req)->tag_value.len) {
 		leg = rtp_relay_get_leg(ctx, &get_to(p->req)->tag_value,
 				RTP_RELAY_ALL_BRANCHES);
 		if (!leg) {
 			LM_DBG("no leg involved\n");
-			return;
+			goto unlock;
 		}
 	} else {
 		leg = rtp_relay_get_leg(ctx, NULL, last_branch);
@@ -713,7 +780,7 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 			leg = rtp_relay_new_leg(ctx, NULL, last_branch);
 			if (!leg) {
 				LM_ERR("could not create a new leg\n");
-				return;
+				goto unlock;
 			}
 		}
 	}
@@ -733,7 +800,7 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 		sess = rtp_relay_get_sess(ctx, last_branch);
 		if (!sess) {
 			LM_ERR("unknown session\n");
-			return;
+			goto unlock;
 		}
 		if (sess->legs[RTP_RELAY_CALLEE] == peer_leg) {
 			ltype = RTP_RELAY_CALLEE;
@@ -749,23 +816,28 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 	/* force the to&from tags */
 	if (!ctx->from_tag.len) {
 		/* to-tag is always the B2B key */
-		rtp_relay_fill_dlg(ctx, rtp_relay_b2b.get_key(), 0, 0, NULL, &dummy_from_tag, &dummy_to_tag);
+		rtp_relay_fill_dlg(ctx, b2bl_key, 0, 0, NULL, &dummy_from_tag, &dummy_to_tag);
 	}
 
 	/* register our own callback to be able to answer the session */
 	param = shm_malloc(sizeof *param);
 	if (!param) {
 		LM_ERR("no more shm memory!\n");
-		return;
+		goto unlock;
 	}
-	RTP_RELAY_CTX_REF(ctx);
+	RTP_RELAY_CTX_REF_UNSAFE(ctx, 1);
 	param->ctx = ctx;
 	param->sess = sess;
+	param->leg = leg;
+	param->failed = 0;
 	param->type = RTP_RELAY_PEER(ltype);
 	param->established = (sess == ctx->established);
+	/* the session stays valid as long as we hold ctx */
+	RTP_RELAY_CTX_UNLOCK(ctx);
 	if (rtp_relay_tmb.register_tmcb(p->req, t, TMCB_LOCAL_RESPONSE_OUT|TMCB_LOCAL_COMPLETED,
 				rtp_relay_b2b_tm_reply, param, rtp_relay_b2b_reply_free)!=1) {
 		RTP_RELAY_CTX_UNREF(ctx);
+		shm_free(param);
 		LM_ERR("cannot register new callback!\n");
 		return;
 	}
@@ -789,6 +861,9 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 		rtp_relay_offer(&info, ctx, sess, ltype, NULL);
 	else
 		rtp_relay_answer(&info, ctx, sess, ltype, NULL);
+	return;
+unlock:
+	RTP_RELAY_CTX_UNLOCK(ctx);
 }
 
 static void rtp_relay_b2b_new_local(struct cell* t, int type, struct tmcb_params *ps)
@@ -1880,7 +1955,7 @@ static int handle_rtp_relay_ctx_leg_reply(struct rtp_relay_ctx *ctx,
 			/* nothing to do */
 			LM_DBG("negative reply on late branch\n");
 		}
-		rtp_relay_ctx_free_sess(ctx, sess);
+		rtp_relay_ctx_release_sess(ctx, sess);
 		return 1;
 	}
 	/* fill in tag's tag */
@@ -2318,6 +2393,7 @@ static struct rtp_relay_tmp *rtp_relay_new_tmp(struct rtp_relay_ctx *ctx,
 		goto error;
 	s = ctx->established;
 	memcpy(tmp->sess, s, sizeof *s);
+	INIT_LIST_HEAD(&tmp->sess->list);
 	if (set != -1)
 		tmp->sess->server.set = set;
 	if (!node)
@@ -2330,7 +2406,7 @@ static struct rtp_relay_tmp *rtp_relay_new_tmp(struct rtp_relay_ctx *ctx,
 	return tmp;
 error:
 	if (tmp->sess)
-		rtp_relay_ctx_free_sess(ctx, tmp->sess);
+		rtp_relay_ctx_release_sess(ctx, tmp->sess);
 	lock_destroy(&tmp->lock);
 	shm_free(tmp);
 	return NULL;
@@ -2354,9 +2430,9 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 	rtp_relay_ctx_reset_pending(tmp->ctx);
 	tmp->ctx->ref--;
 	if (tmp->ctx->ref == 0) {
+		rtp_relay_ctx_release_sess(tmp->ctx, tmp->sess);
 		RTP_RELAY_CTX_UNLOCK(tmp->ctx);
 		rtp_relay_ctx_free(tmp->ctx);
-		rtp_relay_ctx_free_sess(tmp->ctx, tmp->sess);
 		tmp->ctx = NULL;
 	} else {
 		if (success) {
@@ -2370,12 +2446,12 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 				INIT_LIST_HEAD(&del_sess->list);
 			} else {
 				/* otherwise cleanup the structure now */
-				rtp_relay_ctx_free_sess(tmp->ctx, tmp->ctx->established);
+				rtp_relay_ctx_release_sess(tmp->ctx, tmp->ctx->established);
 			}
 			tmp->ctx->established = tmp->sess;
 			list_add(&tmp->sess->list, &tmp->ctx->sessions);
 		} else {
-			rtp_relay_ctx_free_sess(tmp->ctx, tmp->sess);
+			rtp_relay_ctx_release_sess(tmp->ctx, tmp->sess);
 		}
 		RTP_RELAY_CTX_UNLOCK(tmp->ctx);
 	}
@@ -2402,7 +2478,7 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 		if (tmp->dlg)
 			rtp_relay_delete_ctx(tmp->ctx, del_sess,
 					(tmp->state == RTP_RELAY_TMP_OFFER?RTP_RELAY_CALLER:RTP_RELAY_CALLEE));
-		rtp_relay_ctx_free_sess(tmp->ctx, del_sess);
+		rtp_relay_ctx_release_sess(tmp->ctx, del_sess);
 	}
 	if (tmp->dlg)
 		rtp_relay_dlg.dlg_unref(tmp->dlg, 1);

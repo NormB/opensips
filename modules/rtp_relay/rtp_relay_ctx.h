@@ -39,6 +39,7 @@
 #define RTP_RELAY_SESS_STATE_SUCCESS	(1<<2)
 #define RTP_RELAY_SESS_STATE_LATE		(1<<3)
 #define RTP_RELAY_SESS_STATE_ONGOING	(1<<4)
+#define RTP_RELAY_SESS_STATE_RELEASED	(1<<5)
 
 #define rtp_relay_ctx_engaged(_s) ((_s)->state & RTP_RELAY_CTX_STATE_ENGAGED)
 #define rtp_relay_ctx_set_engaged(_s) (_s)->state |= RTP_RELAY_CTX_STATE_ENGAGED
@@ -76,6 +77,9 @@
 #define rtp_sess_ongoing(_s) ((_s)->state & RTP_RELAY_SESS_STATE_ONGOING)
 #define rtp_sess_set_ongoing(_s) (_s)->state |= RTP_RELAY_SESS_STATE_ONGOING
 #define rtp_sess_reset_ongoing(_s) (_s)->state &= (~RTP_RELAY_SESS_STATE_ONGOING)
+
+#define rtp_sess_released(_s) ((_s)->state & RTP_RELAY_SESS_STATE_RELEASED)
+#define rtp_sess_set_released(_s) (_s)->state |= RTP_RELAY_SESS_STATE_RELEASED
 
 enum rtp_relay_var_flags {
 	RTP_RELAY_FLAGS_FIRST = 0,
@@ -125,6 +129,8 @@ struct rtp_relay_ctx {
 	unsigned int state;
 	struct rtp_relay_sess *established;
 	struct list_head sessions;
+	/* ended sessions, freed together with the context */
+	struct list_head released;
 	struct list_head legs;
 	struct list_head list;
 	struct list_head copy_contexts;
