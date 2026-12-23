@@ -106,12 +106,17 @@ struct b2b_entity_info_t {
  * Retrieves information about an entity
  * Params:
  *  * key: the key of the b2b logic - if NULL, the current logic is retrieved
- *  * msg: message to retrieve the peer from
+ *  * msg: for -1 and -2: the entity involved is the one the message belongs
+ *         to (by its Call-ID), also inside a b2b_logic route; only if NULL,
+ *         it is the entity that route runs for
  *  * entity:
  *     1: second entity according to the b2b logic
  *     0: first entity according to the b2b logic
  *    -1: current entity involved (if exists)
  *    -2: current entity's peer (if exists)
+ *        If the message belongs to no bridged entity yet, as for a client
+ *        that is just being created, or that entity has no peer, the first
+ *        server entity is returned
  *  * info: structure to filled in with information
  *
  *  Returns:
