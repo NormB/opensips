@@ -402,6 +402,47 @@ static int presize_msg_ref_row(nats_handle_t *h)
 	return 0;
 }
 
+/* What the broker says about the handle's durable. */
+enum durable_state { DURABLE_GONE, DURABLE_EXISTS, DURABLE_UNKNOWN };
+
+/* Looks the durable up, through the same JS domain or API prefix as the
+ * subscribe that follows.  When it exists, the start it was created with
+ * goes into *cc: nats.c attaches to a durable only if the config asks for
+ * what the durable has, and a durable this module recreated has the biased
+ * start, not the handle's. */
+static enum durable_state lookup_durable(const char *stream_c,
+	const char *durable_c, char *domain_c, char *api_prefix_c,
+	jsConsumerConfig *cc)
+{
+	jsConsumerInfo *ci = NULL;
+	jsOptions       opts;
+	natsStatus      s;
+
+	nats_dl.jsOptions_Init(&opts);
+	if (domain_c)
+		opts.Domain = domain_c;
+	if (api_prefix_c)
+		opts.Prefix = api_prefix_c;
+
+	s = nats_dl.js_GetConsumerInfo(&ci, g_js, stream_c, durable_c, &opts,
+		NULL);
+	if (s == NATS_NOT_FOUND)
+		return DURABLE_GONE;
+	if (s != NATS_OK || !ci) {
+		LM_WARN("nats_consumer_proc: no answer about the durable '%s' of "
+			"stream '%s': %s\n", durable_c, stream_c,
+			nats_dl.natsStatus_GetText(s));
+		return DURABLE_UNKNOWN;
+	}
+	if (ci->Config &&
+	    ci->Config->DeliverPolicy == js_DeliverByStartSequence) {
+		cc->DeliverPolicy = js_DeliverByStartSequence;
+		cc->OptStartSeq   = ci->Config->OptStartSeq;
+	}
+	nats_dl.jsConsumerInfo_Destroy(ci);
+	return DURABLE_EXISTS;
+}
+
 /* Fill *cc from the full handle-config matrix, allocating the C strings
  * and arrays nats.c will borrow into *a (zeroed by the caller).  On
  * failure everything allocated so far is freed and *a stays zeroed. */
@@ -418,6 +459,7 @@ static int build_consumer_config(nats_handle_t *h, proc_sub_state_t *ss,
 	int               backoff_len   = 0;
 	const char      **filters_arr   = NULL;
 	int               filters_len   = 0;
+	enum durable_state durable      = DURABLE_GONE;
 
 	/* Build jsConsumerConfig with the full handle-config matrix. */
 	nats_dl.jsConsumerConfig_Init(cc);
@@ -520,6 +562,15 @@ static int build_consumer_config(nats_handle_t *h, proc_sub_state_t *ss,
 	 * proportional to stream size.  If we have already delivered messages,
 	 * bias the recreate to resume just past the last one instead.
 	 *
+	 * Only when it really is gone.  A rebuild after a reconnect finds the
+	 * durable as it was, and the broker keeps its position; a biased start
+	 * would then differ from the durable's own, nats.c would refuse the
+	 * subscribe ("configuration requests deliver policy to be ...") on
+	 * every retry, and the handle would never receive again.  Without an
+	 * answer neither start is safe, so the build fails and the reconcile
+	 * retries it.  An ephemeral consumer has no name to look up and is
+	 * always created anew.
+	 *
 	 * The watermark is only meaningful for the SAME stream incarnation:
 	 * if the broker lost the stream since we last delivered (restart on
 	 * memory storage, operator rm + re-create, backup restore), its
@@ -529,7 +580,16 @@ static int build_consumer_config(nats_handle_t *h, proc_sub_state_t *ss,
 	 * mismatch drop the watermark and let the configured policy replay
 	 * -- correct for a recreated stream. */
 	if (is_rebuild && ss && ss->last_stream_seq > 0 &&
-	    h->deliver_policy == NATS_DELIVER_ALL) {
+	    h->deliver_policy == NATS_DELIVER_ALL &&
+	    h->type == NATS_CONSUMER_DURABLE) {
+		durable = lookup_durable(stream_c, durable_c, domain_c,
+			api_prefix_c, cc);
+		if (durable == DURABLE_UNKNOWN)
+			goto fail;
+	}
+	if (is_rebuild && ss && ss->last_stream_seq > 0 &&
+	    h->deliver_policy == NATS_DELIVER_ALL &&
+	    durable == DURABLE_GONE) {
 		int64_t cur_created = 0;
 		jsStreamInfo *si = NULL;
 
