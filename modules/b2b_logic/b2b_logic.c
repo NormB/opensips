@@ -2303,7 +2303,10 @@ static int b2bl_get_entity_info(str *key, struct sip_msg *msg, int entity, struc
 		return -2;
 
 	if (entity < 0) {
-		if (cur_route_ctx.flags & (B2BL_RT_REQ_CTX|B2BL_RT_RPL_CTX)) {
+		/* a message names its entity itself: one that is sent from within a
+		 * b2b route does not belong to the entity the route runs for, but
+		 * to its peer */
+		if (!msg && cur_route_ctx.flags & (B2BL_RT_REQ_CTX|B2BL_RT_RPL_CTX)) {
 			if (tuple->bridge_entities[0]) {
 				if (!b2bl_entity_key_cmp(tuple->bridge_entities[0]->type,
 						&cur_route_ctx.entity_key,
@@ -2338,7 +2341,7 @@ static int b2bl_get_entity_info(str *key, struct sip_msg *msg, int entity, struc
 		}
 		/* if we still don't have an entity, most likely we are in a
 		 * client_new callback, with a single server entity */
-		if (entity == -2)
+		if (!bentity && entity == -2)
 			bentity = tuple->servers[0];
 
 	} else {
