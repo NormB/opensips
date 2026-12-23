@@ -407,6 +407,7 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 		LM_ERR("bad request or missing From header\n");
 		return;
 	}
+	RTP_RELAY_CTX_LOCK(ctx);
 	leg = rtp_relay_get_leg(ctx, &get_from(msg)->tag_value,
 			RTP_RELAY_ALL_BRANCHES);
 	if (!leg) {
@@ -426,6 +427,7 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 		LM_DBG("leg not part of the session\n");
 		goto release;
 	}
+	RTP_RELAY_CTX_UNLOCK(ctx);
 	memset(&info, 0, sizeof info);
 	info.body = body;
 	info.msg = ps->rpl;
@@ -449,6 +451,7 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 	} else {
 		LM_DBG("could not engage rtp relay on reply!\n");
 	}
+	return;
 release:
 	RTP_RELAY_CTX_UNLOCK(ctx);
 }
