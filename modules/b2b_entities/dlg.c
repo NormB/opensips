@@ -1630,10 +1630,12 @@ logic_notify:
 					tmb.t_setkr(REQ_FWDED);
 				}
 
-				if(dlg->uac_tran && dlg->uac_tran!=T_UNDEFINED)
+				if(method_value != METHOD_BYE &&
+				dlg->uac_tran && dlg->uac_tran!=T_UNDEFINED)
 				{
 					/* We have an UAC ongoing transaction in the dialog
-					 * -> reject with 491 Request Pending */
+					 * -> reject with 491 Request Pending; a BYE ends the
+					 * dialog whatever is open in it */
 					/* send reply */
 					LM_DBG("Received a request while having an ongoing "
 						"outbound/UAC one\n");
