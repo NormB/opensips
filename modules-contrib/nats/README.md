@@ -205,6 +205,56 @@ lsof -p "$(pgrep -o opensips)" | grep -E 'libnats|libssl|libwolfssl'
 Switching to a different libnats build needs a restart.
 
 
+### Post-quantum cryptography
+
+
+Two parts of a NATS connection can be post-quantum, independently of each
+other.
+
+**Client authentication (ML-DSA).** nats-server 2.15.4 and later accept
+ML-DSA-44, ML-DSA-65 and ML-DSA-87 user keys, as NKeys and in operator
+(JWT) mode. Use them like the Ed25519 ones, with
+[creds_file](#creds_file-string) or with [nkey](#nkey-string) and
+[nkey_seed_file](#nkey_seed_file-string): the module recognizes the seed
+(`SUPQ2...`, `SUPQ3...`, `SUPQ5...`) and logs the algorithm at startup.
+
+- libnats 3.15 signs with Ed25519 only, so the *nats* module signs with
+  ML-DSA itself, using OpenSSL. It must be **built and run with OpenSSL
+  3.5 or later**; otherwise OpenSIPS refuses to start with such a seed,
+  and says why.
+- [nkey](#nkey-string) takes the full public key (`UPQ...`, 2108 to 4156
+  characters), not its short ID.
+- Changing between an Ed25519 and an ML-DSA key needs a restart of
+  OpenSIPS. A renewed file with the same kind of key does not.
+
+**TLS key exchange (ML-KEM).** libnats uses the key exchange groups its
+TLS library offers by default. With OpenSSL 3.5 or later that includes
+the hybrid `X25519MLKEM768`, which nats-server prefers too, so `tls://`
+connections use it without any setting. Two limits:
+
+- libnats has no option for the groups, and *ec_curve* of the *tls_mgm*
+  domain does not apply to NATS. For a server that takes only another
+  group, for example `SecP384r1MLKEM1024`, set the groups in the OpenSSL
+  configuration of the OpenSIPS process (`OPENSSL_CONF`):
+
+  ```ini title="openssl.cnf: more key exchange groups"
+  openssl_conf = openssl_init
+  [openssl_init]
+  ssl_conf = ssl_sect
+  [ssl_sect]
+  system_default = tls_defaults
+  [tls_defaults]
+  Groups = X25519MLKEM768:SecP384r1MLKEM1024:X25519
+  ```
+
+  It applies to everything in the process that uses OpenSSL's defaults,
+  not to NATS alone.
+- nats-server can use an ML-DSA certificate. An ML-DSA client certificate
+  (`certificate` of the *tls_mgm* domain) was not accepted in tests with
+  OpenSSL 3.5.9 and nats-server 2.15.4: use an ECDSA or RSA one for
+  mutual TLS.
+
+
 ### How the modules share a connection
 
 
@@ -367,6 +417,7 @@ connection itself uses the real URL. The credential parameters
 | `nats_js_retry.h` + `nats_js_retry.c` | JetStream async publish retry policy (which ack errors are resent, how often) and the table counting the resends of each message |
 | `nats_srv.c/.h` | DNS SRV server discovery: RFC 2782 order, target URLs, server-list expansion (pure, unit-tested by `test/test_srv_order.c`) |
 | `nats_srv_core.c` | The SRV lookup through the OpenSIPS core resolver (`get_record()`) |
+| `nats_pq.c/.h` | Signs the server's nonce for ML-DSA (post-quantum) user seeds, which libnats cannot |
 | `nats_auth.h` | Credential parameters of the shared connection: merge, validation, which method; the URL user-info and insecure-URL rules |
 | `Makefile.nats` | `pkg-config` probe that gates the module builds on libnats |
 
@@ -735,7 +786,9 @@ Path of a NATS credentials file (`.creds`, holding the user JWT and its
 NKey seed) for servers in operator (JWT) mode.  libnats reads it at
 each connect and signs the server's nonce with the seed; no secret is
 sent.  The file must be readable when OpenSIPS starts.  Not combinable
-with the other credential parameters (see [user](#user-string)).
+with the other credential parameters (see [user](#user-string)).  ML-DSA
+credentials work too, see
+[Post-quantum cryptography](#post-quantum-cryptography).
 
 
 *Default value is "NULL" (no credentials file).*
@@ -755,7 +808,9 @@ Public NKey of the user (`U...`), for servers that list it in
 `authorization { users = [ { nkey: ... } ] }`.  Set with
 [nkey_seed_file](#nkey_seed_file-string); libnats signs the server's
 nonce with the seed, no secret is sent.  Not combinable with the other
-credential parameters (see [user](#user-string)).
+credential parameters (see [user](#user-string)).  For an ML-DSA key it
+is the full public key (`UPQ...`), see
+[Post-quantum cryptography](#post-quantum-cryptography).
 
 
 *Default value is "NULL" (no NKey).*

@@ -60,6 +60,8 @@ struct nats_ut_fake {
 	int n_auth_calls;
 	char a_user[64], a_pw[64], a_token[64], a_nkey[64];
 	char a_creds[256], a_creds_seed[256], a_seed[256];
+	natsUserJWTHandler a_jwt_cb;   /* the callback calls (ML-DSA seeds) */
+	natsSignatureHandler a_sig_cb;
 
 	/* library and connection life cycle */
 	int n_open, n_close, n_connect, n_sleep;

@@ -126,6 +126,17 @@ static natsStatus f_NKey(natsOptions *o, const char *k, const char *f)
 { (void)o; nf.n_auth_calls++; cp(nf.a_nkey, sizeof nf.a_nkey, k);
   cp(nf.a_seed, sizeof nf.a_seed, f); return nf.auth_status; }
 
+static natsStatus f_CredsCb(natsOptions *o, natsUserJWTHandler j, void *jc,
+	natsSignatureHandler s, void *sc)
+{ (void)o; nf.n_auth_calls++; nf.a_jwt_cb = j; nf.a_sig_cb = s;
+  cp(nf.a_creds, sizeof nf.a_creds, jc);
+  cp(nf.a_creds_seed, sizeof nf.a_creds_seed, sc); return nf.auth_status; }
+static natsStatus f_NKeyCb(natsOptions *o, const char *k,
+	natsSignatureHandler s, void *sc)
+{ (void)o; nf.n_auth_calls++; nf.a_sig_cb = s;
+  cp(nf.a_nkey, sizeof nf.a_nkey, k);
+  cp(nf.a_seed, sizeof nf.a_seed, sc); return nf.auth_status; }
+
 static natsStatus f_Connect(natsConnection **nc, natsOptions *o)
 {
 	(void)o;
@@ -233,6 +244,8 @@ static void fill_table(void)
 	nats_dl.natsOptions_SetToken = f_Token;
 	nats_dl.natsOptions_SetUserCredentialsFromFiles = f_Creds;
 	nats_dl.natsOptions_SetNKeyFromSeed = f_NKey;
+	nats_dl.natsOptions_SetUserCredentialsCallbacks = f_CredsCb;
+	nats_dl.natsOptions_SetNKey = f_NKeyCb;
 	nats_dl.natsConnection_Connect = f_Connect;
 	nats_dl.natsConnection_GetConnectedUrl = f_ConnUrl;
 	nats_dl.natsConnection_DrainTimeout = f_DrainTimeout;

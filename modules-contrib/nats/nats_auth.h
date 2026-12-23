@@ -31,6 +31,8 @@
  *   creds_file           natsOptions_SetUserCredentialsFromFiles()
  *                        (a .creds file holding the user JWT and seed)
  *   nkey + nkey_seed_file natsOptions_SetNKeyFromSeed()
+ * With an ML-DSA (post-quantum) seed the last two go through the
+ * credential callbacks of libnats instead (nats_pq.h).
  * TLS client certificates come from the tls_mgm "nats" domain and can
  * be combined with any of them.
  *

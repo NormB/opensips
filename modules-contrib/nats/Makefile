@@ -20,6 +20,15 @@ auto_gen=
 NAME=nats.so
 LIBS += -lpthread
 
+# ML-DSA (post-quantum) credentials are signed with OpenSSL 3.5 or later
+# (nats_pq.c); without it the module builds and refuses such a seed.
+ifeq ($(CROSS_COMPILE),)
+ifeq ($(shell pkg-config --atleast-version=3.5 libcrypto 2>/dev/null && echo yes),yes)
+DEFS += -DNATS_HAVE_MLDSA $(shell pkg-config --cflags libcrypto)
+LIBS += $(shell pkg-config --libs libcrypto)
+endif
+endif
+
 include ../../Makefile.modules
 
 endif

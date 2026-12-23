@@ -86,6 +86,7 @@
 #include "nats_js_opts.h"
 #include "nats_js_retry.h"
 #include "nats_auth.h"
+#include "nats_pq.h"
 #include "nats_srv.h"
 #include "nats_rl.h"
 #include <time.h>
@@ -314,6 +315,8 @@ int nats_pool_js_publish_retries = NATS_JS_PUBLISH_RETRIES_DEFAULT;
  * the strings are the modparam values, which live as long as the
  * process. */
 static nats_auth_cfg _auth;
+/* the seed is an ML-DSA one: the module signs, not libnats (nats_pq.h) */
+static int _auth_pq;
 
 static int auth_set(const char *name, const char **slot, modparam_t type,
 	void *val)
@@ -363,7 +366,7 @@ int nats_pool_auth_configured(void)
  * the files readable now (libnats reads them at each connect). */
 static int pool_auth_check(const char *module)
 {
-	const char *err = NULL;
+	const char *err = NULL, *file, *alg;
 
 	if (nats_auth_validate(&_auth, &err) < 0) {
 		LM_ERR("[%s] NATS credentials: %s\n", module, err);
@@ -378,6 +381,19 @@ static int pool_auth_check(const char *module)
 		LM_ERR("[%s] NATS nkey_seed_file '%s' cannot be read\n", module,
 			_auth.nkey_seed_file);
 		return -1;
+	}
+
+	file = _auth.creds_file ? _auth.creds_file : _auth.nkey_seed_file;
+	if (file) {
+		alg = nats_pq_check_file(file, &err);
+		if (err) {
+			LM_ERR("[%s] NATS credentials in '%s': %s\n", module, file, err);
+			return -1;
+		}
+		_auth_pq = alg != NULL;
+		if (alg)
+			LM_INFO("[%s] NATS credentials: post-quantum user key (%s)\n",
+				module, alg);
 	}
 	return 0;
 }
@@ -402,11 +418,24 @@ static int pool_auth_apply(natsOptions *opts)
 		s = nats_dl.natsOptions_SetToken(opts, _auth.token);
 		break;
 	case NATS_AUTH_CREDS:
+		if (_auth_pq) {
+			what = "natsOptions_SetUserCredentialsCallbacks";
+			s = nats_dl.natsOptions_SetUserCredentialsCallbacks(opts,
+				nats_pq_jwt_cb, (void *)_auth.creds_file,
+				nats_pq_sign_cb, (void *)_auth.creds_file);
+			break;
+		}
 		what = "natsOptions_SetUserCredentialsFromFiles";
 		s = nats_dl.natsOptions_SetUserCredentialsFromFiles(opts,
 			_auth.creds_file, NULL);
 		break;
 	case NATS_AUTH_NKEY:
+		if (_auth_pq) {
+			what = "natsOptions_SetNKey";
+			s = nats_dl.natsOptions_SetNKey(opts, _auth.nkey,
+				nats_pq_sign_cb, (void *)_auth.nkey_seed_file);
+			break;
+		}
 		what = "natsOptions_SetNKeyFromSeed";
 		s = nats_dl.natsOptions_SetNKeyFromSeed(opts, _auth.nkey,
 			_auth.nkey_seed_file);
@@ -2073,6 +2102,7 @@ void nats_pool_test_reset(void)
 	_srv_resolve = NULL;
 	_srv_resolve_ctx = NULL;
 	memset(&_auth, 0, sizeof(_auth));
+	_auth_pq = 0;
 	nats_pool_drain_timeout_ms = 5000;
 	_drain_explicit = 0;
 	nats_pool_no_randomize = 0;

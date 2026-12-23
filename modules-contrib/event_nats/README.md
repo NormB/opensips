@@ -775,7 +775,9 @@ Path of a NATS credentials file (`.creds`, holding the user JWT and its
 NKey seed) for servers in operator (JWT) mode.  libnats reads it at
 each connect and signs the server's nonce with the seed; no secret is
 sent.  The file must be readable when OpenSIPS starts.  Not combinable
-with the other credential parameters (see [user](#user-string)).
+with the other credential parameters (see [user](#user-string)).  ML-DSA
+credentials work too, see
+[Post-quantum cryptography](../nats/README.md#post-quantum-cryptography).
 
 
 *Default value is "NULL" (no credentials file).*
@@ -795,7 +797,9 @@ Public NKey of the user (`U...`), for servers that list it in
 `authorization { users = [ { nkey: ... } ] }`.  Set with
 [nkey_seed_file](#nkey_seed_file-string); libnats signs the server's
 nonce with the seed, no secret is sent.  Not combinable with the other
-credential parameters (see [user](#user-string)).
+credential parameters (see [user](#user-string)).  For an ML-DSA key it
+is the full public key (`UPQ...`), see
+[Post-quantum cryptography](../nats/README.md#post-quantum-cryptography).
 
 
 *Default value is "NULL" (no NKey).*

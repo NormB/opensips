@@ -40,6 +40,7 @@ void mod_tests(void)
 	nats_ut_nats_auth();
 	nats_ut_nats_bind();
 	nats_ut_nats_ca_dir();
+	nats_ut_nats_pq();
 	nats_ut_nats_rank();
 	nats_ut_pool_auth_opts();
 	nats_ut_pool_connect();

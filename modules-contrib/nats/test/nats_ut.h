@@ -35,6 +35,7 @@ void nats_ut_key_redaction(void);
 void nats_ut_nats_auth(void);
 void nats_ut_nats_bind(void);
 void nats_ut_nats_ca_dir(void);
+void nats_ut_nats_pq(void);
 void nats_ut_nats_rank(void);
 void nats_ut_pool_auth_opts(void);
 void nats_ut_pool_connect(void);
