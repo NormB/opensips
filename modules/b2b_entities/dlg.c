@@ -1377,6 +1377,7 @@ search_dialog:
 			dlg = NULL;
 		if(dlg== NULL)
 		{
+			B2BE_LOCK_RELEASE(table, hash_index);
 			/* this is a requests which is 100% for the B2B engine, but
 			 * it is not matching any ongoing/active dialogs ->
 			 * -> we should reject with 481 and discard */
@@ -1398,7 +1399,6 @@ search_dialog:
 			tm_tran = tmb.t_gett();
 			if (tm_tran && tm_tran!=T_UNDEFINED)
 				tmb.unref_cell(tm_tran);
-			B2BE_LOCK_RELEASE(table, hash_index);
 			goto scb_drop_msg;
 		}
 	}
