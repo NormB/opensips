@@ -2157,6 +2157,9 @@ static void mod_destroy(void)
 	free_rtpe_sets();
 	shm_free(*rtpe_set_list);
 	shm_free(rtpe_set_list);
+	/* the calls that other modules end after us, e.g. b2b_logic, still
+	 * look for a set */
+	rtpe_set_list = NULL;
 
 	if (rtpe_lock) {
 		lock_destroy_rw(rtpe_lock);
