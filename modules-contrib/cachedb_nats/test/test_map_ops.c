@@ -189,10 +189,12 @@ static natsStatus fake_Get(kvEntry **out, kvStore *kv, const char *k)
 	*out = (kvEntry *)fe;
 	return NATS_OK;
 }
+static int n_delete, n_purge_ttl;
 static natsStatus fake_Delete(kvStore *kv, const char *k)
 {
 	struct fkv *e;
 	(void)kv;
+	n_delete++;
 	if (!key_valid(k)) { bad_keys++; return NATS_INVALID_ARG; }
 	e = kv_find(k);
 	if (e) e->live = 0;
@@ -208,8 +210,18 @@ static void stream_tombstone(const char *k, int op)
 	stream_append(k, ++kv_rev, op);
 }
 
-/* the bucket's stream, from its leader: whether it takes direct
- * gets, the keys of a filter and the last sequence */
+static natsStatus fake_Purge(kvStore *kv, const char *k,
+	const kvPurgeOptions *o)
+{
+	(void)kv;
+	if (!key_valid(k)) { bad_keys++; return NATS_INVALID_ARG; }
+	n_purge_ttl += o && o->TTL > 0;
+	stream_tombstone(k, OP_PURGE);
+	return NATS_OK;
+}
+/* the bucket's stream, from its leader: whether it takes per-message TTLs
+ * and direct gets, the keys of a filter and the last sequence */
+static int stream_msg_ttl, n_stream_info;
 static int allow_direct = 1;
 static int n_names, n_info_live;
 static int names_fail;
@@ -230,19 +242,25 @@ static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
 	(void)js; (void)e;
 	if (strcmp(stream, "KV_b2b"))
 		return NATS_NOT_FOUND;
+	cfg.AllowMsgTTL = stream_msg_ttl;
+	cfg.AllowRollup = 1;
 	cfg.AllowDirect = allow_direct;
-	n_names++;
-	if (at_names)
-		at_names();
-	if (names_fail)
-		return NATS_TIMEOUT;
+	if (!o) {
+		n_stream_info++;
+	} else {
+		n_names++;
+		if (at_names)
+			at_names();
+		if (names_fail)
+			return NATS_TIMEOUT;
+	}
 	info = calloc(1, sizeof *info);
 	info->Config = &cfg;
 	info->State.LastSeq = kv_rev;
 	info->State.Msgs = nslog;
 	n_info_live++;
 	*si = info;
-	f = o->Stream.Info.SubjectsFilter;
+	f = o ? o->Stream.Info.SubjectsFilter : NULL;
 	if (!f || strncmp(f, "$KV.b2b.", 8))
 		return NATS_OK;
 	for (f += 8; *f; f++) {   /* it goes into a JSON string as it is */
@@ -750,6 +768,7 @@ void cn_ut_map_ops(void)
 	nats_dl.kvEntry_Revision = fake_Revision;
 	nats_dl.kvEntry_Destroy = fake_Destroy;
 	nats_dl.natsStatus_GetText = fake_GetText;
+	nats_dl.kvStore_Purge = fake_Purge;
 	nats_dl.jsOptions_Init = fake_OptionsInit;
 	nats_dl.js_GetStreamInfo = fake_StreamInfo;
 	nats_dl.jsStreamInfo_Destroy = fake_StreamInfo_Destroy;
@@ -1127,6 +1146,28 @@ void cn_ut_map_ops(void)
 			n_info_live == 0, "nothing left of the replicas that are behind");
 	}
 	{
+		/* a marker expires where the bucket takes per-message TTLs */
+		const char *pm[] = { "s:a=1", "s:b=2" };
+		int info = n_stream_info, dels = n_delete;
+		set("M", 1, NULL, 2, pm);
+		ASSERT(del("M", NULL) == 0 && n_delete == dels + 2 &&
+			n_purge_ttl == 0 && n_stream_info == info,
+			"no per-message TTL: plain deletes, the stream not asked again");
+		set("M", 1, "GM", 2, pm);
+		stream_msg_ttl = 1;
+		ncon.msg_ttl = 0;   /* as after a refresh of the KV handle */
+		dels = n_delete;
+		ASSERT(del(NULL, "GM") == 0 && n_delete == dels && n_purge_ttl == 3,
+			"per-message TTL: each key and the membership purged with a TTL");
+		k.s = "M"; k.len = 1;
+		nats_cache_map_get(con, &k, &res);
+		ASSERT(res.count == 0, "... and the map is gone");
+		cdb_free_rows(&res);
+		ASSERT(n_stream_info == info + 1, "the stream asked once again");
+		stream_msg_ttl = 0;
+		ncon.msg_ttl = 0;
+	}
+	{
 		const char *pf[] = { "s:a=1", "s:b=2" };
 		cdb_dict_t d;
 		cdb_pair_t *p;
@@ -1179,7 +1220,7 @@ void cn_ut_map_ops(void)
 		srv_error = NULL;
 		{
 			/* two keys a request: it breaks off after a map was read */
-			int dels = n_delete, seq = nslog;
+			int dels = n_delete, purges = n_purge_ttl, seq = nslog;
 			memset(&fe, 0, sizeof fe);
 			cn_ut_map_limits(100000, 2, 0);
 			at_read = refuse_nth;
@@ -1190,7 +1231,7 @@ void cn_ut_map_ops(void)
 			cn_ut_map_limits(100000, 1000, 100 * 1000);
 			ASSERT(rc == -1 && fe.n >= 1 && fe.n < 4,
 				"map_foreach: a reading that breaks off in the middle fails it");
-			ASSERT(n_delete == dels && nslog == seq,
+			ASSERT(n_delete == dels && n_purge_ttl == purges && nslog == seq,
 				"... and nothing is written or deleted");
 		}
 		memset(&fe, 0, sizeof fe);

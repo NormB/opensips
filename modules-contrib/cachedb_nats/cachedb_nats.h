@@ -91,6 +91,9 @@ typedef struct _nats_cachedb_con {
     nats_epoch_t kv_epoch;              /* epoch tag of the kv
                                          * handle (modules-contrib/nats/nats_epoch.h);
                                          * see nats_con_refresh_kv(). */
+    int msg_ttl;                        /* the bucket takes per-message TTLs:
+                                         * 1 yes, -1 no, 0 not asked yet for
+                                         * this kv handle */
 } nats_cachedb_con;
 
 /*
