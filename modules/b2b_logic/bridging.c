@@ -70,7 +70,7 @@ mi_response_t *mi_b2b_bridge(const mi_params_t *params,
 	str key;
 	b2bl_tuple_t* tuple;
 	str new_dest;
-	b2bl_entity_id_t* entity, *old_entity, *bridging_entity, *prov_entity = 0;
+	b2bl_entity_id_t* entity = NULL, *old_entity, *bridging_entity, *prov_entity = 0;
 	struct sip_uri uri;
 	str meth_inv = {INVITE, INVITE_LEN};
 	str meth_bye = {BYE, BYE_LEN};
@@ -209,27 +209,13 @@ mi_response_t *mi_b2b_bridge(const mi_params_t *params,
 		memset(&req_data, 0, sizeof(b2b_req_data_t));
 		PREP_REQ_DATA(old_entity);
 		req_data.method =&meth_bye;
+		req_data.no_cb = 1;
 		run_b2be_api(&b2b_api, send_request, &req_data);
 	}
 
-	if (0 == b2bl_drop_entity(old_entity, tuple))
-	{
-		LM_ERR("Inconsistent tuple [%p]\n", tuple);
-		b2bl_print_tuple(tuple, L_ERR);
-		goto error;
-	}
-
-	if (old_entity->peer) {
-		if (old_entity->peer->peer == old_entity)
-			old_entity->peer->peer = NULL;
-		else
-		{
-			LM_ERR("Unexpected chain: old_entity=[%p] and old_entity->peer->peer=[%p]\n",
-				old_entity, old_entity->peer->peer);
-			goto error;
-		}
-		old_entity->peer = NULL;
-	}
+	/* the session forgets this entity here, so the reply to the BYE could
+	 * not delete it any more */
+	b2bl_delete_entity(old_entity, tuple, hash_index, 1);
 
 	tuple->bridge_entities[0]= bridging_entity;
 
@@ -269,6 +255,8 @@ error:
 	local_ctx_tuple = NULL;
 	B2BL_LOCK_RELEASE(hash_index);
 free:
+	if (entity)
+		shm_free(entity);
 	if (prov_entity)
 		shm_free(prov_entity);
 	return 0;
