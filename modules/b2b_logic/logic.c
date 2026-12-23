@@ -1220,6 +1220,18 @@ int _b2b_handle_reply(struct sip_msg *msg, b2bl_tuple_t *tuple,
 	if(!peer)
 	{
 		LM_DBG("No peer found\n");
+		if (tuple->to_del && method_value == METHOD_BYE && statuscode >= 200)
+		{
+			/* the last leg has ended too: do not keep it, and a request it
+			 * may still have open, until the session times out */
+			b2bl_delete_entity(entity, tuple, tuple->hash_index, 1);
+			if (tuple->clients[0]==NULL && tuple->clients[1]==NULL &&
+				tuple->servers[0]==NULL && tuple->servers[1]==NULL)
+			{
+				b2bl_delete(tuple, tuple->hash_index, 1, 1);
+				tuple = 0;
+			}
+		}
 		goto done;
 	}
 
