@@ -68,6 +68,9 @@ make modules="modules-contrib/nats modules-contrib/event_nats modules-contrib/ca
   structs change size between minor releases). A mismatch stops
   OpenSIPS with an error naming both versions. Rebuild the NATS modules
   after upgrading libnats.
+- **Build and install all NATS modules together,** from the same OpenSIPS
+  source. They share internal structures that can change between
+  versions, so after updating one of them, rebuild the others too.
 - **TLS** needs a libnats built with TLS (`-DNATS_BUILD_WITH_TLS=ON`,
   `LIBNATS_TLS=ON` above) and the *tls_mgm* module; see [TLS](#tls).
 
