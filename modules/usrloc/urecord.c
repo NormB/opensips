@@ -443,8 +443,12 @@ int timer_urecord(urecord_t* _r,query_list_t **ins_list)
 
 int cdb_delete_urecord(urecord_t* _r)
 {
-	/* TODO: refactor; this looks incompatible with Cassandra */
-	if (cdbf.remove(cdbc, &_r->aor) < 0) {
+	static const str aor_key = str_init("aor");
+
+	/* the row is the one of update(), not a plain key: some backends keep
+	 * the two apart */
+	if ((cdbf._remove ? cdbf._remove(cdbc, &_r->aor, &aor_key) :
+			cdbf.remove(cdbc, &_r->aor)) < 0) {
 		LM_ERR("delete failed for AoR %.*s\n", _r->aor.len, _r->aor.s);
 		return -1;
 	}
