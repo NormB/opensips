@@ -119,8 +119,8 @@ static int core_subject_cnt = 0;
 char *nats_url = NULL;   /* unset: NATS_DEFAULT_URL, unless another
                           * NATS module configures servers */
 int nats_jetstream = 0;
-int nats_reconnect_wait = 2000;   /* ms */
-int nats_max_reconnect = 60;
+int nats_reconnect_wait = 0;      /* ms; 0: not set, the pool's 2000 */
+int nats_max_reconnect = 0;       /* 0: not set, the pool's 60 */
 
 /* TLS configuration is sourced from the tls_mgm "nats" client domain
  * at connect time (see modules-contrib/nats/nats_pool.c: apply_tls_from_mgm).

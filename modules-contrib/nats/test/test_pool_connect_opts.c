@@ -448,12 +448,22 @@ static int s_has_no_servers(void)
 	return nats_pool_has_servers() == 0;
 }
 
-static int s_not_srv_needs_nothing(void)
+static int s_not_srv_refused(void)
 {
-	if (nats_pool_register("nats+srvx://example.test:4222,tls+srv:/x", "test",
-	    2000, 3) != 0)
-		return 0;
-	return nats_pool_get() != NULL && nf.last_secure == -1;
+	/* libnats would take both as plain nats:// */
+	return nats_pool_register("nats+srvx://example.test:4222", "test", 2000,
+			3) == -1
+		&& nats_pool_register("tls+srv:/x", "test", 2000, 3) == -1;
+}
+
+static int s_no_randomize_zero_partial(void)
+{
+	/* next to an SRV URL the list keeps its order whatever is set */
+	return nats_pool_no_randomize_setter(INT_PARAM, (void *)0L) == 0
+		&& nats_pool_register("nats://h1:1", "first", 0, 0) == 0
+		&& strstr(nats_ut_log(), "no_randomize=0") == NULL
+		&& nats_pool_register("nats+srv://example.test", "second", 0, 0) == 0
+		&& strstr(nats_ut_log(), "no_randomize=0 does not") != NULL;
 }
 
 /* the scenarios below run with the fake resolver */
@@ -502,7 +512,9 @@ void nats_ut_pool_connect_opts(void)
 	run_srv("no_randomize: the deterministic RFC 2782 order", s_srv_no_randomize);
 	run_srv("an SRV URL in the list: libnats keeps the RFC 2782 order", s_srv_keeps_rfc_order);
 	run_srv("plain URLs only: libnats still shuffles them", s_plain_still_randomized);
-	run_srv("look-alike schemes are not SRV URLs", s_not_srv_needs_nothing);
+	run_srv("look-alike schemes are refused", s_not_srv_refused);
+	run_srv("no_randomize=0 next to an SRV URL: a warning",
+		s_no_randomize_zero_partial);
 	run_srv("SRV URL without a usable domain skipped, others kept", s_srv_unusable_skipped);
 	run_srv("only unusable SRV URLs: startup goes on, no connection", s_srv_unusable_only);
 	run_srv("only unusable SRV URLs: warned once, not per process",

@@ -184,6 +184,13 @@ void nats_ut_url_scheme(void)
 			"token bounded by its length, not by the list");
 	}
 
+	/* a scheme libnats would take as plain nats:// */
+	CHECK(nats_url_scheme_ok("NATS://h", 8) && nats_url_scheme_ok("h:4222", 6)
+		&& nats_url_scheme_ok("tls://h", 7)
+		&& nats_url_scheme_ok("nats+srv://h", 12), "schemes that are taken");
+	CHECK(!nats_url_scheme_ok("ssl://h", 7) && !nats_url_scheme_ok("tls:/h", 6)
+		&& nats_url_scheme_ok("h1,ssl://h", 2), "schemes that are refused");
+
 	/* Redaction of SRV URLs: libnats takes everything up to the LAST '@'
 	 * as credentials (an SRV URL has no path), so the redaction does too
 	 * -- the generic URL redaction ends them at a '/'. */

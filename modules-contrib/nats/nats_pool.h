@@ -122,9 +122,11 @@
  * @param module          Module name string, used in log messages
  *                        (e.g., "event_nats" or "cachedb_nats").
  * @param reconnect_wait  Milliseconds to wait between reconnect attempts.
- *                        Pass 0 to use the default (2000 ms).
- * @param max_reconnect   Maximum number of reconnect attempts before
- *                        giving up.  Pass 0 to use the default (60).
+ *                        0: not set by this module (default 2000 ms).
+ * @param max_reconnect   Failed attempts to set up the connection at
+ *                        startup before giving up; libnats reconnects
+ *                        without a limit.  0: not set by this module
+ *                        (default 60).
  * @return                0 on success, -1 on error (logged internally).
  *
  * Thread safety: NOT thread-safe.  Call only from mod_init.

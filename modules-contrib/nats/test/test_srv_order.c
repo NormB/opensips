@@ -211,6 +211,12 @@ static int fake_resolve(const char *qname, nats_srv_rec *out, int max, void *ctx
 		}
 		return i;
 	}
+	if (!strcmp(qname, "_nats._tcp.huge.test")) {
+		int i;
+		for (i = 0; i < max; i++)
+			rec(&out[i], 10, 10, 4222, "h.huge.test");
+		return max + 8;   /* found more than fit */
+	}
 	if (!strcmp(qname, "_nats._tcp.none.test")) {
 		rec(&out[0], 0, 0, 0, ".");
 		return 1;
@@ -254,6 +260,25 @@ static void test_expand(void)
 	ASSERT(n == 16 && capped == 5,
 		"21 servers for a cap of 16: 16 kept, 5 counted as left out");
 	nats_srv_free_list(out, n);
+
+	in[0] = "nats+srv://huge.test";
+	n = nats_srv_expand(in, 1, out, 16, 1, fake_resolve, NULL, NULL, NULL,
+		&capped, &failed);
+	ASSERT(n == 16 && capped == NATS_SRV_MAX_RECORDS - 16 + 8,
+		"records past the 32nd are counted as left out");
+	nats_srv_free_list(out, n);
+
+	{
+		static char longurl[1100] = "nats+srv://";
+
+		memset(longurl + 11, 'u', 1010);
+		strcpy(longurl + 11 + 1010, ":p@two.test");
+		in[0] = longurl;
+		n = nats_srv_expand(in, 1, out, 16, 1, fake_resolve, NULL, NULL,
+			NULL, &capped, &failed);
+		ASSERT(n == 0 && capped == 2, "servers whose URL is too long too");
+		nats_srv_free_list(out, n);
+	}
 
 	in[0] = "nats+srv://broken.test";
 	n = nats_srv_expand(in, 1, out, 16, 1, fake_resolve, NULL, NULL, NULL,

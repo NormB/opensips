@@ -509,8 +509,9 @@ modparam("event_nats", "jetstream", 1)
 Time in milliseconds to wait between connection attempts, both in
 the `child_init()` startup loop and for runtime reconnects after a
 connection drop (nats.c adds up to one more wait of random jitter).
-A value of 0 or less means 2000.  The pool is shared, so the largest
-value set by any NATS module wins.
+0 keeps the default; a negative value refuses startup.  The connection is
+shared by the NATS modules: the first value set replaces the default (even
+a lower one), after that the largest value wins, with a warning.
 
 
 *Default value is "2000" (2 seconds).*
@@ -538,8 +539,9 @@ becomes reachable.  A broker that refuses the connection
 (authentication, TLS handshake) looks the same, since the first
 connect is asynchronous, and so does a connection that cannot be set
 up with the configured servers (a `tls://` URL without *tls_mgm*, for
-instance): event_nats starts degraded and logs why.  The pool is
-shared, so the largest value set by any NATS module wins.
+instance): event_nats starts degraded and logs why.  So the parameter
+has almost no effect, and setting it gives a warning.  0 keeps the
+default; a negative value refuses startup.
 
 
 This limit applies only to the *startup*

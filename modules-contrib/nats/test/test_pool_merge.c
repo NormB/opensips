@@ -120,6 +120,69 @@ static int s_tls_url_from_later_module(void)
 	return nf.last_secure == 1;
 }
 
+static int s_unknown_scheme_refused(void)
+{
+	/* libnats would connect without TLS */
+	return reg("ssl://h1:1", "test") == -1
+		&& reg("nats://h1:1,wss://h2:1", "test") == -1
+		&& strstr(nats_ut_log(), "starts with 'wss:'") != NULL
+		&& reg("h1:4222", "test") == 0;
+}
+
+static int s_path_and_options_warned(void)
+{
+	return reg("nats://h1:1/", "test") == 0
+		&& strstr(nats_ut_log(), "no options") == NULL
+		&& reg("nats://u:s3cr3t@h2:1/x?tls=1", "test") == 0
+		&& strstr(nats_ut_log(), "[redacted]@h2:1/x?tls=1") != NULL
+		&& strstr(nats_ut_log(), "s3cr3t") == NULL;
+}
+
+static int s_password_without_user_refused(void)
+{
+	return reg("nats://:s3cr3t@h1:1", "test") == -1
+		&& strstr(nats_ut_log(), "password without a user") != NULL;
+}
+
+static int s_two_accounts_on_one_server(void)
+{
+	return reg("nats://a:x@h1:4222", "first") == 0
+		&& reg("nats://b:y@H1", "second") == -1
+		&& strstr(nats_ut_log(), "configured twice") != NULL;
+}
+
+static int s_different_accounts_warned(void)
+{
+	return reg("nats://a:x@h1:1,nats://a:x@h2:1", "first") == 0
+		&& strstr(nats_ut_log(), "different credentials") == NULL
+		&& reg("nats://h3:1", "second") == 0
+		&& strstr(nats_ut_log(), "different credentials") != NULL;
+}
+
+static int s_reconnect_first_value_wins_over_default(void)
+{
+	/* below the default of 2000, and next to a module that sets nothing */
+	return nats_pool_register("nats://h1:1", "first", 0, 0) == 0
+		&& nats_pool_register("nats://h1:1", "second", 500, 0) == 0
+		&& nats_pool_register("nats://h1:1", "third", 0, 0) == 0
+		&& strstr(nats_ut_log(), "reconnect_wait_ms") == NULL
+		&& nats_pool_get() != NULL && nf.last_reconnect_wait == 500;
+}
+
+static int s_reconnect_values_differ(void)
+{
+	return nats_pool_register("nats://h1:1", "first", 700, 0) == 0
+		&& nats_pool_register("nats://h1:1", "second", 500, 0) == 0
+		&& strstr(nats_ut_log(), "[second] reconnect_wait_ms=500") != NULL
+		&& nats_pool_get() != NULL && nf.last_reconnect_wait == 700;
+}
+
+static int s_reconnect_negative_refused(void)
+{
+	return nats_pool_register("nats://h1:1", "test", -1, 0) == -1
+		&& nats_pool_register("nats://h1:1", "test", 0, -1) == -1;
+}
+
 static int s_sixteen_fit(void)
 {
 	return reg(hosts(1, MAX_SERVERS), "test") == 0
@@ -177,6 +240,22 @@ void nats_ut_pool_merge(void)
 		s_tls_url_turns_tls_on);
 	nats_ut_run("a tls:// URL from a later module turns TLS on",
 		s_tls_url_from_later_module);
+	nats_ut_run("a scheme other than nats, tls and their +srv: refused",
+		s_unknown_scheme_refused);
+	nats_ut_run("path and options of a URL: a warning, without the password",
+		s_path_and_options_warned);
+	nats_ut_run("a password without a user: refused",
+		s_password_without_user_refused);
+	nats_ut_run("one server with two accounts: refused",
+		s_two_accounts_on_one_server);
+	nats_ut_run("servers with different credentials: a warning",
+		s_different_accounts_warned);
+	nats_ut_run("reconnect_wait: the first value set replaces the default",
+		s_reconnect_first_value_wins_over_default);
+	nats_ut_run("reconnect_wait: a value that loses is reported",
+		s_reconnect_values_differ);
+	nats_ut_run("negative reconnect values: refused",
+		s_reconnect_negative_refused);
 	nats_ut_run("16 servers fit", s_sixteen_fit);
 	nats_ut_run("first registration with 17 servers: refused, nothing kept",
 		s_first_registration_overflow_refused);

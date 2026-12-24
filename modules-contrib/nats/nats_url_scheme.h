@@ -52,6 +52,22 @@ static inline int nats_url_is_srv(const char *url)
 		|| nats_url_has_scheme(url, "tls+srv://");
 }
 
+/* May the URL [u, u+len) be used: one of the schemes above, nats://, or no
+ * scheme at all (nats:// is meant)?  libnats takes any other one as
+ * nats://, without TLS. */
+static inline int nats_url_scheme_ok(const char *u, int len)
+{
+	int i;
+
+	if (nats_url_has_scheme(u, "nats://") || nats_url_is_tls(u) ||
+			nats_url_is_srv(u))
+		return 1;
+	for (i = 0; i + 1 < len; i++)
+		if (u[i] == ':' && u[i + 1] == '/')
+			return 0;
+	return 1;
+}
+
 /* Does any URL of a comma-separated list (tokenized as the pool does:
  * commas, spaces and tabs separate URLs) ask for SRV discovery? */
 static inline int nats_url_list_has_srv(const char *list)

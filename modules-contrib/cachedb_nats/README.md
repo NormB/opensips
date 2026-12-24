@@ -1718,7 +1718,9 @@ modparam("cachedb_nats", "nkey_seed_file", "/etc/opensips/nats/opensips.nk")
 
 The time in milliseconds to wait between reconnection attempts when
 the NATS connection is lost.  Applies to the shared connection pool
-managed by the *nats* module.
+managed by the *nats* module: the first value set replaces the default (even
+a lower one), after that the largest value wins, with a warning.  `0` keeps
+the default; a negative value refuses startup.
 
 
 *Default value is "2000" (milliseconds).*
@@ -1743,8 +1745,9 @@ since the first connect is asynchronous: the process starts degraded
 and the broker logs why.  A connection that cannot be set up with the
 configured servers (a `tls://` URL without *tls_mgm*, for instance)
 fails startup at once.  Once connected,
-the nats.c library reconnects with no limit.  The pool is shared, so
-the largest value set by any NATS module wins.
+the nats.c library reconnects with no limit.  So the parameter has almost
+no effect, and setting it gives a warning.  `0` keeps the default; a
+negative value refuses startup.
 
 
 *Default value is "60" (attempts).*

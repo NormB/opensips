@@ -57,7 +57,8 @@ static int kv_op_timeout_setter(modparam_t type, void *val)
 { return set_int(&nats_pool_kv_op_timeout_ms, "kv_op_timeout_ms", type, val); }
 /* libnats treats an interval of 0 as "no PINGs" and a negative one as
  * nonsense: both would leave a black-holed broker undetected. */
-static int set_int_min1(int *dst, const char *name, modparam_t type, void *val)
+static int set_int_min1(int *dst, int *set, const char *name, modparam_t type,
+	void *val)
 {
 	if ((type & PARAM_TYPE_MASK(INT_PARAM)) == 0) {
 		LM_ERR("%s: must be an integer\n", name);
@@ -67,14 +68,29 @@ static int set_int_min1(int *dst, const char *name, modparam_t type, void *val)
 		LM_ERR("%s: %d is below 1\n", name, (int)(long)val);
 		return -1;
 	}
+	if (*set && *dst != (int)(long)val)
+		LM_WARN("%s=%d replaces %d, set before (by another NATS module?): "
+			"the shared connection has one value\n", name,
+			(int)(long)val, *dst);
+	*set = 1;
 	*dst = (int)(long)val;
 	return 0;
 }
 
 static int ping_interval_setter(modparam_t type, void *val)
-{ return set_int_min1(&nats_pool_ping_interval_ms, "ping_interval_ms", type, val); }
+{
+	static int set;
+
+	return set_int_min1(&nats_pool_ping_interval_ms, &set,
+		"ping_interval_ms", type, val);
+}
 static int max_pings_out_setter(modparam_t type, void *val)
-{ return set_int_min1(&nats_pool_max_pings_out, "max_pings_out", type, val); }
+{
+	static int set;
+
+	return set_int_min1(&nats_pool_max_pings_out, &set, "max_pings_out",
+		type, val);
+}
 static int js_ack_timeout_setter(modparam_t type, void *val)
 { return set_int(&nats_pool_js_ack_timeout_ms, "js_ack_timeout_ms", type, val); }
 static int js_publish_retries_setter(modparam_t type, void *val)

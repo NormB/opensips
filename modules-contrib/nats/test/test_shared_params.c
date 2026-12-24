@@ -97,6 +97,19 @@ static int s_mod_drain_timeout(void)
 		&& connect_pool() && (nats_pool_destroy(), nf.drain_wait == 750);
 }
 
+static int s_ping_values_differ(void)
+{
+	/* one connection: a second value replaces the first, and says so */
+	if (modparam("ping_interval_ms", INT_PARAM, (void *)(long)700) != 0
+	    || (nats_ut_log_clear(),
+		modparam("ping_interval_ms", INT_PARAM, (void *)(long)700)) != 0
+	    || strstr(nats_ut_log(), "ping_interval_ms") != NULL)
+		return 0;
+	return modparam("ping_interval_ms", INT_PARAM, (void *)(long)900) == 0
+		&& nats_pool_ping_interval_ms == 900
+		&& strstr(nats_ut_log(), "ping_interval_ms=900 replaces 700") != NULL;
+}
+
 static int s_mod_user_password(void)
 {
 	return modparam("user", STR_PARAM, "alice") == 0
@@ -265,6 +278,8 @@ void nats_ut_shared_params(void)
 		s_mod_reconnect_buf_size);
 	nats_ut_run("modparam drain_timeout_ms bounds the shutdown drain",
 		s_mod_drain_timeout);
+	nats_ut_run("ping_interval_ms set twice with different values: a warning",
+		s_ping_values_differ);
 	nats_ut_run("modparams user + password reach the connection",
 		s_mod_user_password);
 	nats_ut_run("modparam token reaches the connection", s_mod_token);

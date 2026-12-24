@@ -41,7 +41,7 @@ int nats_srv_core_resolve(const char *qname, nats_srv_rec *out, int max,
 	struct rdata *head, *rd;
 	struct srv_rdata *srv;
 	char name[MAX_DNS_NAME];
-	int n = 0;
+	int i, at, n = 0, found = 0;
 
 	(void)ctx;
 	if (!qname || snprintf(name, sizeof name, "%s", qname) >= (int)sizeof name)
@@ -49,16 +49,26 @@ int nats_srv_core_resolve(const char *qname, nats_srv_rec *out, int max,
 	head = get_record(name, T_SRV);
 	if (!head)
 		return -1;
-	for (rd = head; rd && n < max; rd = rd->next) {
+	for (rd = head; rd; rd = rd->next) {
 		if (rd->type != T_SRV || !(srv = (struct srv_rdata *)rd->rdata))
 			continue;
-		out[n].priority = srv->priority;
-		out[n].weight = srv->weight;
-		out[n].port = srv->port;
-		snprintf(out[n].target, sizeof out[n].target, "%.*s",
+		found++;
+		if (n < max) {
+			at = n++;
+		} else {
+			/* full: this one takes the place of the worst, if better */
+			for (at = 0, i = 1; i < max; i++)
+				if (out[i].priority > out[at].priority)
+					at = i;
+			if (srv->priority >= out[at].priority)
+				continue;
+		}
+		out[at].priority = srv->priority;
+		out[at].weight = srv->weight;
+		out[at].port = srv->port;
+		snprintf(out[at].target, sizeof out[at].target, "%.*s",
 			(int)srv->name_len, srv->name);
-		n++;
 	}
 	free_rdata_list(head);
-	return n;
+	return found;
 }

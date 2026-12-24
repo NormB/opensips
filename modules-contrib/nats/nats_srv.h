@@ -51,8 +51,9 @@ typedef struct nats_srv_rec {
 /* uniform 32-bit random number */
 typedef unsigned int (*nats_srv_rand_f)(void *ctx);
 
-/* Look up the SRV records of @qname into @out (at most @max).  Returns the
- * number of records, or -1 when the lookup failed. */
+/* Look up the SRV records of @qname into @out: at most @max, those of the best
+ * priority.  Returns the number of records found, which can be above @max, or
+ * -1 when the lookup failed. */
 typedef int (*nats_srv_resolve_f)(const char *qname, nats_srv_rec *out,
 		int max, void *ctx);
 
@@ -80,8 +81,9 @@ int nats_srv_url(const char *srv_url, const nats_srv_rec *r, char *out,
  * Expand the server list @in: each SRV URL is replaced, in place, by the
  * URLs of its ordered records; other URLs are copied.  At most @max
  * servers are written to @out (malloc'ed strings, freed with
- * nats_srv_free_list()); *@n_capped counts the URLs left out by the cap,
- * *@n_failed the SRV URLs that gave no server (lookup failed, no record,
+ * nats_srv_free_list()); *@n_capped counts the URLs left out by the caps or
+ * because they are too long, *@n_failed the SRV URLs that gave no server
+ * (lookup failed, no record,
  * or "no service").  Returns the number written.
  */
 int nats_srv_expand(char *const *in, int n_in, char **out, int max,

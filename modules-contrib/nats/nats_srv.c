@@ -206,6 +206,10 @@ int nats_srv_expand(char *const *in, int n_in, char **out, int max,
 		got = -1;
 		if (resolve && nats_srv_query_name(in[i], q, sizeof q) == 0)
 			got = resolve(q, recs, NATS_SRV_MAX_RECORDS, res_ctx);
+		if (got > NATS_SRV_MAX_RECORDS) {
+			capped += got - NATS_SRV_MAX_RECORDS;
+			got = NATS_SRV_MAX_RECORDS;
+		}
 		if (got > 0)
 			got = nats_srv_order(recs, got, no_randomize, rnd, rnd_ctx);
 		if (got <= 0) {
@@ -213,9 +217,8 @@ int nats_srv_expand(char *const *in, int n_in, char **out, int max,
 			continue;
 		}
 		for (j = 0; j < got; j++) {
-			if (nats_srv_url(in[i], &recs[j], url, sizeof url) < 0)
-				continue;
-			if (n >= max) {
+			if (nats_srv_url(in[i], &recs[j], url, sizeof url) < 0 ||
+					n >= max) {
 				capped++;
 				continue;
 			}

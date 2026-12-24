@@ -177,6 +177,32 @@ static int s_no_secret_logged(void)
 	return ok && !strstr(nats_ut_log(), "pa55word");
 }
 
+static int s_later_module_checked(void)
+{
+	/* the settings of the second module arrive after the first one has
+	 * registered */
+	return set(nats_pool_auth_token_setter, "t0ken") == 0 &&
+		reg("nats://127.0.0.1:4222") == 0 &&
+		set(nats_pool_auth_creds_file_setter, creds_path) == 0 &&
+		nats_pool_register("nats://127.0.0.1:4222", "second", 2000, 3) == -1
+		&& strstr(nats_ut_log(), "[second] NATS credentials: set only one");
+}
+
+static int s_url_then_modparam(void)
+{
+	return reg("nats://u:p@127.0.0.1:4222") == 0 &&
+		set(nats_pool_auth_token_setter, "t0ken") == 0 &&
+		nats_pool_register("nats://127.0.0.1:4223", "second", 2000, 3) == -1
+		&& strstr(nats_ut_log(), "both in a server URL and");
+}
+
+static int s_url_plaintext_warn(void)
+{
+	return reg("nats://u:s3cr3t@127.0.0.1:4222") == 0 &&
+		nats_pool_get() != NULL && strstr(nats_ut_log(), "in plain text") &&
+		!strstr(nats_ut_log(), "s3cr3t");
+}
+
 static int s_plaintext_warn(void)
 {
 	int ok = set(nats_pool_auth_token_setter, "t0ken") == 0 &&
@@ -228,6 +254,9 @@ void nats_ut_pool_auth_opts(void)
 	nats_ut_run("two methods at once", s_two_methods);
 	nats_ut_run("credentials in the URL and as modparams (URL not logged)", s_url_and_modparam);
 	nats_ut_run("...also when the URL comes from a later module", s_url_and_modparam_merge);
+	nats_ut_run("...or the modparams", s_url_then_modparam);
+	nats_ut_run("two methods, the second from a later module",
+		s_later_module_checked);
 	nats_ut_run("creds_file that cannot be read (path named)", s_creds_missing);
 	nats_ut_run("nkey_seed_file that cannot be read", s_seed_unreadable);
 	nats_ut_run("setter: same value kept, other value, empty and non-string refused", s_setter_merge);
@@ -236,6 +265,8 @@ void nats_ut_pool_auth_opts(void)
 	nats_ut_run("libnats refuses the credentials: no connection", s_libnats_refuses);
 	nats_ut_run("the password is never logged", s_no_secret_logged);
 	nats_ut_run("token over plain text: warning, token not logged", s_plaintext_warn);
+	nats_ut_run("credentials of a URL over plain text: warning too",
+		s_url_plaintext_warn);
 	nats_ut_run("token over TLS: no plain-text warning", s_tls_no_plaintext_warn);
 	nats_ut_run("creds file over plain text: no warning (nothing secret sent)", s_nkey_no_plaintext_warn);
 

@@ -81,6 +81,8 @@
 #include "../../mem/mem.h"
 #include "../../ut.h"
 #include "../../globals.h"   /* process_no */
+#include "../../config.h"    /* GRACEFUL_SHUTDOWN_TIMEOUT */
+#include "../../ipc.h"
 #include "nats_url_scheme.h"
 #include "nats_pool.h"
 #include "nats_js_opts.h"
@@ -135,7 +137,13 @@ typedef struct nats_pool_cfg {
 
 	int   reconnect_wait;                 /* ms */
 	int   max_reconnect;
+	int   reconnect_wait_set;             /* by a module; else the default */
+	int   max_reconnect_set;
 	int   auth_plain_warned;              /* plain-text credential warning given */
+	int   auth_mixed_warned;              /* servers with different credentials */
+	int   order_warned;                   /* no_randomize=0 with a DNS SRV URL */
+	int   drain_warned;                   /* drain_timeout_ms above the core's limit */
+	int   tls_warned;                     /* unused settings of the TLS domain */
 } nats_pool_cfg;
 
 /* Single shared config — allocated on first register */
@@ -438,6 +446,91 @@ int nats_pool_kv_op_timeout_ms = 1000;
 
 /* shm_strdup provided by ../../ut.h — no local copy needed */
 
+/* The user information (NULL without one) and host[:port] of a server URL. */
+struct url_parts {
+	const char *ui;
+	int ui_len;
+	const char *host;
+	int host_len;
+};
+
+static void pool_url_split(const char *url, struct url_parts *p)
+{
+	const char *auth = strstr(url, "://"), *at;
+
+	auth = auth ? auth + 3 : url;
+	at = strrchr(auth, '@');
+	p->ui = at ? auth : NULL;
+	p->ui_len = at ? (int)(at - auth) : 0;
+	p->host = at ? at + 1 : auth;
+	p->host_len = (int)strcspn(p->host, "/?");
+}
+
+/* 4222 is the default port */
+static int pool_same_host(const char *a, int al, const char *b, int bl)
+{
+	if (al > 5 && memcmp(a + al - 5, ":4222", 5) == 0)
+		al -= 5;
+	if (bl > 5 && memcmp(b + bl - 5, ":4222", 5) == 0)
+		bl -= 5;
+	return al == bl && strncasecmp(a, b, al) == 0;
+}
+
+static int pool_same_userinfo(const char *a, int al, const char *b, int bl)
+{
+	return !a == !b && al == bl && (!a || memcmp(a, b, al) == 0);
+}
+
+static int pool_has_userinfo(void)
+{
+	int i;
+
+	for (i = 0; i < pool_cfg->server_cnt; i++)
+		if (nats_url_list_has_userinfo(pool_cfg->servers[i]))
+			return 1;
+	return 0;
+}
+
+/* What of a server URL cannot be used: refused (-1), or warned about.  The
+ * URL is not yet in pool_cfg->servers[]. */
+static int pool_check_server_url(const char *srv)
+{
+	struct url_parts n, o;
+	const char *rest;
+	char redacted[256];
+	int i;
+
+	pool_url_split(srv, &n);
+	if (n.ui && *n.ui == ':') {
+		LM_ERR("NATS pool: a server URL has a password without a user\n");
+		return -1;
+	}
+	rest = n.host + n.host_len;
+	if (*rest && strcmp(rest, "/") != 0) {
+		nats_url_srv_redact(srv, redacted, sizeof(redacted));
+		LM_WARN("NATS pool: a server URL takes no path and no options; "
+			"they are not used: '%s'\n", redacted);
+	}
+	for (i = 0; i < pool_cfg->server_cnt; i++) {
+		pool_url_split(pool_cfg->servers[i], &o);
+		if (pool_same_userinfo(n.ui, n.ui_len, o.ui, o.ui_len))
+			continue;
+		if (n.ui && o.ui &&
+				pool_same_host(n.host, n.host_len, o.host, o.host_len)) {
+			LM_ERR("NATS pool: server %.*s is configured twice, with "
+				"different credentials\n", n.host_len, n.host);
+			return -1;
+		}
+		if (!pool_cfg->auth_mixed_warned) {
+			pool_cfg->auth_mixed_warned = 1;
+			LM_WARN("NATS pool: the server URLs carry different "
+				"credentials: the account in use depends on the "
+				"server a process connects to\n");
+		}
+	}
+	return 0;
+}
+
 /**
  * Tokenize a comma-separated URL string and append each unique server (one
  * not already in pool_cfg->servers[]) to the config, trimming surrounding
@@ -450,8 +543,8 @@ int nats_pool_kv_op_timeout_ms = 1000;
  *                       warn-skipped (merge semantics).
  * @param skipped        If not NULL, incremented for each DNS SRV URL left
  *                       out for lack of a usable domain name.
- * @return  number of servers added, or -1 on OOM / hard overflow.  On -1 the
- *          caller owns any partial additions.
+ * @return  number of servers added, or -1 on OOM / hard overflow / a URL that
+ *          is refused.  On -1 the caller owns any partial additions.
  *
  * Thread safety: Called only during mod_init (single-threaded, pre-fork).
  */
@@ -479,6 +572,13 @@ static int pool_append_server_urls(const char *url, int hard_overflow,
 			len--;
 		if (len <= 0)
 			continue;
+
+		if (!nats_url_scheme_ok(tok, len)) {
+			LM_ERR("NATS pool: a server URL starts with '%.*s:': only "
+				"nats://, tls://, nats+srv:// and tls+srv:// are taken\n",
+				(int)strcspn(tok, ":"), tok);
+			return -1;
+		}
 
 		srv = shm_malloc(len + 1);
 		if (!srv) {
@@ -534,6 +634,10 @@ static int pool_append_server_urls(const char *url, int hard_overflow,
 			LM_WARN("NATS pool: max servers reached, ignoring "
 				"additional URL\n");
 			continue;
+		}
+		if (pool_check_server_url(srv) < 0) {
+			shm_free(srv);
+			return -1;
 		}
 
 		pool_cfg->servers[pool_cfg->server_cnt] = srv;
@@ -841,7 +945,8 @@ static void pool_js_pub_ack_handler(jsCtx *js, natsMsg *msg, jsPubAck *pa,
  * (event_nats, cachedb_nats) may call this; configurations are merged:
  * - Server URLs are de-duplicated and added to the pool.
  * - TLS config uses the first registration's values; conflicts are warned.
- * - Reconnect parameters use the largest values across registrations.
+ * - Reconnect parameters: the first value set replaces the default, then the
+ *   largest one set counts.
  *
  * The first call allocates pool_cfg in shared memory.  Subsequent calls
  * merge additional servers into the existing config.
@@ -870,13 +975,67 @@ static void pool_clear_servers(void)
 	pool_cfg->use_tls = 0;
 }
 
+/* Take a module's reconnect value; 0: the module sets none. */
+static void pool_merge_reconnect(int *cur, int *set, int v, const char *name,
+	const char *module)
+{
+	if (v == 0)
+		return;
+	if (*set && v != *cur)
+		LM_WARN("[%s] %s=%d, but another NATS module sets %d: the shared "
+			"connection uses the larger value\n", module, name, v, *cur);
+	if (!*set || v > *cur)
+		*cur = v;
+	*set = 1;
+}
+
+/* A worker that ends has this long to get its messages out: the core kills
+ * what is left after GRACEFUL_SHUTDOWN_TIMEOUT. */
+#define POOL_EXIT_FLUSH_MAX_MS (GRACEFUL_SHUTDOWN_TIMEOUT * 1000 - 1000)
+
+/* Settings that the shared connection can only honour in part. */
+static void pool_warn_partial(const char *module, int max_reconnect)
+{
+	int i, n_srv = 0;
+
+	if (max_reconnect > 0)
+		LM_WARN("[%s] max_reconnect=%d has almost no effect: libnats "
+			"reconnects without a limit, and the value bounds only the "
+			"attempts of a process that cannot set up its connection at "
+			"startup; remove it\n", module, max_reconnect);
+	for (i = 0; i < pool_cfg->server_cnt; i++)
+		n_srv += nats_url_is_srv(pool_cfg->servers[i]);
+	if (_no_randomize_explicit_off && n_srv && n_srv < pool_cfg->server_cnt &&
+			!pool_cfg->order_warned) {
+		pool_cfg->order_warned = 1;
+		LM_WARN("NATS pool: no_randomize=0 does not shuffle the plain "
+			"server URLs next to a DNS SRV URL: the list keeps its "
+			"order\n");
+	}
+	if (_drain_explicit && !pool_cfg->drain_warned &&
+			nats_pool_drain_timeout_ms > POOL_EXIT_FLUSH_MAX_MS) {
+		pool_cfg->drain_warned = 1;
+		LM_WARN("NATS pool: drain_timeout_ms=%d: a process waits %d ms at "
+			"most, because OpenSIPS kills its processes %d s after the "
+			"shutdown began\n", nats_pool_drain_timeout_ms,
+			POOL_EXIT_FLUSH_MAX_MS, GRACEFUL_SHUTDOWN_TIMEOUT);
+	}
+}
+
 static int pool_register(const char *url, const char *module,
                          int reconnect_wait, int max_reconnect, int is_default)
 {
 	int first;
 
+	if (!module)
+		module = "?";
 	if (!url || !*url) {
-		LM_ERR("[%s] empty NATS URL\n", module ? module : "?");
+		LM_ERR("[%s] empty NATS URL\n", module);
+		return -1;
+	}
+	if (reconnect_wait < 0 || max_reconnect < 0) {
+		LM_ERR("[%s] reconnect_wait_ms and max_reconnect cannot be "
+			"negative\n", module);
 		return -1;
 	}
 
@@ -892,7 +1051,7 @@ static int pool_register(const char *url, const char *module,
 	 * not bake in version numbers or install-prefix conventions. */
 	if (nats_dl_load(NULL) < 0) {
 		LM_ERR("[%s] nats_dl_load failed; libnats not available\n",
-		       module ? module : "?");
+		       module);
 		return -1;
 	}
 
@@ -902,16 +1061,18 @@ static int pool_register(const char *url, const char *module,
 
 	/* Credentials as modparams and inside a URL: libnats would use the
 	 * URL's for that server and the modparams' for the others. */
-	if (nats_pool_auth_configured() && nats_url_list_has_userinfo(url)) {
+	if (nats_pool_auth_configured() && (nats_url_list_has_userinfo(url) ||
+			(pool_cfg && pool_has_userinfo()))) {
 		LM_ERR("[%s] NATS credentials are set both in a server URL and "
 		       "as modparams (user, password, token, creds_file, nkey); "
-		       "remove them from the URL\n", module ? module : "?");
+		       "remove them from the URL\n", module);
 		return -1;
 	}
 
 	/* First registration — allocate the shared config */
 	first = !pool_cfg;
-	if (first && pool_auth_check(module ? module : "?") < 0)
+	/* each module may add credentials of its own */
+	if (pool_auth_check(module) < 0)
 		return -1;
 	if (first) {
 		pool_cfg = shm_malloc(sizeof(nats_pool_cfg));
@@ -934,28 +1095,18 @@ static int pool_register(const char *url, const char *module,
 		 * apply_tls_from_mgm() below.  Caller MUST have called
 		 * nats_pool_set_tls_api(&binds) first if any URL is tls://. */
 
-		pool_cfg->reconnect_wait = reconnect_wait > 0 ?
-			reconnect_wait : NATS_POOL_DEFAULT_RECONNECT_WAIT;
-		pool_cfg->max_reconnect = max_reconnect > 0 ?
-			max_reconnect : NATS_POOL_DEFAULT_MAX_RECONNECT;
-
-		LM_INFO("NATS pool: registered by '%s' with %d server(s), "
-			"TLS=%s, reconnect_wait=%dms, max_reconnect=%d\n",
-			module ? module : "?",
-			pool_cfg->server_cnt,
-			pool_cfg->use_tls ? "yes" : "no",
-			pool_cfg->reconnect_wait,
-			pool_cfg->max_reconnect);
+		pool_cfg->reconnect_wait = NATS_POOL_DEFAULT_RECONNECT_WAIT;
+		pool_cfg->max_reconnect = NATS_POOL_DEFAULT_MAX_RECONNECT;
 	} else if (is_default) {
 		/* A module with no URL of its own: it uses the servers the pool
 		 * already has. */
 		LM_INFO("NATS pool: additional registration by '%s' (no URL "
-			"of its own)\n", module ? module : "?");
+			"of its own)\n", module);
 	} else if (pool_cfg->default_only) {
 		/* The first servers configured: they replace the default URL
 		 * another module registered, instead of joining it. */
 		LM_INFO("NATS pool: servers configured by '%s' replace the "
-			"default URL\n", module ? module : "?");
+			"default URL\n", module);
 		pool_clear_servers();
 		if (parse_urls(url) < 0)
 			return -1;
@@ -965,30 +1116,30 @@ static int pool_register(const char *url, const char *module,
 		 * overflow: extra URLs past the cap are warn-skipped). */
 		int added;
 
-		LM_INFO("NATS pool: additional registration by '%s'\n",
-			module ? module : "?");
+		LM_INFO("NATS pool: additional registration by '%s'\n", module);
 
 		added = pool_append_server_urls(url, 0 /* soft overflow */, NULL);
 		if (added < 0)
 			return -1;
 		if (added > 0)
 			LM_INFO("NATS pool: merged %d new server(s) from '%s'\n",
-				added, module ? module : "?");
+				added, module);
 	}
 
-	if (!first) {
-		/* TLS config conflicts no longer possible: every NATS
-		 * module reads from the same tls_mgm "nats" domain, so
-		 * there's nothing to conflict over. */
-
-		/* use the larger reconnect values */
-		if (reconnect_wait > 0 &&
-		    reconnect_wait > pool_cfg->reconnect_wait)
-			pool_cfg->reconnect_wait = reconnect_wait;
-		if (max_reconnect > 0 &&
-		    max_reconnect > pool_cfg->max_reconnect)
-			pool_cfg->max_reconnect = max_reconnect;
-	}
+	pool_merge_reconnect(&pool_cfg->reconnect_wait,
+		&pool_cfg->reconnect_wait_set, reconnect_wait, "reconnect_wait_ms",
+		module);
+	pool_merge_reconnect(&pool_cfg->max_reconnect,
+		&pool_cfg->max_reconnect_set, max_reconnect, "max_reconnect", module);
+	pool_warn_partial(module, max_reconnect);
+	if (first)
+		LM_INFO("NATS pool: registered by '%s' with %d server(s), "
+			"TLS=%s, reconnect_wait=%dms, max_reconnect=%d\n",
+			module,
+			pool_cfg->server_cnt,
+			pool_cfg->use_tls ? "yes" : "no",
+			pool_cfg->reconnect_wait,
+			pool_cfg->max_reconnect);
 
 	_register_count++;
 	return 0;
@@ -1251,7 +1402,8 @@ static int pool_expand_servers(void)
 	}
 	if (total_capped && nats_rl_pass(&_srv_rl_cap, now, 30))
 		LM_WARN("NATS pool: %d server(s) from DNS SRV records left out: "
-			"at most %d servers\n", total_capped, NATS_POOL_MAX_SERVERS);
+			"at most %d records of a name and %d servers\n", total_capped,
+			NATS_SRV_MAX_RECORDS, NATS_POOL_MAX_SERVERS);
 
 	if (_servers_cnt == 0) {
 		_srv_none = 1;
@@ -1381,12 +1533,14 @@ natsConnection *nats_pool_get(void)
 	if (pool_auth_apply(opts) < 0)
 		goto error;
 	/* user/password and token travel in the CONNECT message */
-	if (nats_auth_sends_secret(&_auth) && !pool_cfg->use_tls &&
-	    !pool_cfg->auth_plain_warned) {
+	if (!pool_cfg->use_tls && !pool_cfg->auth_plain_warned &&
+	    (nats_auth_sends_secret(&_auth) || pool_has_userinfo())) {
 		pool_cfg->auth_plain_warned = 1;
 		LM_WARN("NATS pool: the %s is sent in plain text: use tls:// "
-			"server URLs\n", nats_auth_method(&_auth) ==
-			NATS_AUTH_TOKEN ? "token" : "password");
+			"server URLs\n", !nats_auth_sends_secret(&_auth) ?
+			"password or token of a server URL" :
+			nats_auth_method(&_auth) == NATS_AUTH_TOKEN ?
+			"token" : "password");
 	}
 
 	/* Configure reconnection behavior and register callbacks */
@@ -2014,6 +2168,33 @@ void nats_pool_destroy(void)
 int nats_pool_has_servers(void)
 {
 	return (pool_cfg && pool_cfg->server_cnt > 0 && !_srv_none) ? 1 : 0;
+}
+
+/* See nats_pool.h. */
+int nats_pool_uses_tls(void)
+{
+	return pool_cfg && pool_cfg->use_tls;
+}
+
+int nats_pool_has_server(const char *userinfo, int ui_len, const char *host,
+	int host_len)
+{
+	struct url_parts p;
+	int i, rc = 0;
+
+	for (i = 0; pool_cfg && i < pool_cfg->server_cnt; i++) {
+		/* the hosts behind a DNS SRV URL are not known here */
+		if (nats_url_is_srv(pool_cfg->servers[i]))
+			return 1;
+		pool_url_split(pool_cfg->servers[i], &p);
+		if (!pool_same_host(p.host, p.host_len, host, host_len))
+			continue;
+		if (!userinfo ||
+				pool_same_userinfo(p.ui, p.ui_len, userinfo, ui_len))
+			return 1;
+		rc = -1;
+	}
+	return rc;
 }
 
 /**

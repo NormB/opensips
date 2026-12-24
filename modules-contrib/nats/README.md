@@ -223,8 +223,16 @@ forks. Registrations merge:
   dropped; more than 16 URLs in the first registration is a startup
   error, while a later registration's URLs past 16 are skipped with a
   warning);
-- for the reconnect settings, the larger value wins, whatever the module
-  load order;
+- a URL that cannot be used as written refuses startup: a scheme other than
+  `nats://`, `tls://`, `nats+srv://` and `tls+srv://` (libnats would take it
+  as `nats://`, without TLS), a password without a user, and one server with
+  two different credentials. A path or `?options` are dropped with a warning.
+  Different credentials for different servers give a warning too: the account
+  then depends on the server a process connects to;
+- for the reconnect settings, the first value a module sets replaces the
+  default (even a lower one), after that the larger value wins, with a
+  warning. A negative value refuses startup. `max_reconnect` has almost no
+  effect, as libnats reconnects without a limit: setting it gives a warning;
 - TLS settings are not registration parameters; they come from
   *tls_mgm* (`nats_pool_bind_tls()`). A `tls://` or `tls+srv://` URL
   (any case) turns TLS on;
@@ -233,9 +241,11 @@ forks. Registrations merge:
   process, at connect time, the SRV records of `_nats._tcp.<domain>`
   (looked up with the OpenSIPS core resolver, `nats_srv_core.c`) are put
   in RFC 2782 order and become plain `nats://` / `tls://` URLs in place
-  of the SRV URL (`nats_srv.c`, `nats_srv_expand()`), at most 16 servers
-  in all; libnats is then told to keep the list order
-  (`natsOptions_SetNoRandomize()`), so the priorities hold. An SRV URL
+  of the SRV URL (`nats_srv.c`, `nats_srv_expand()`), at most 32 records of
+  a name, those of the best priority, and 16 servers in all, with a warning
+  about the others; libnats is then told to keep the list order
+  (`natsOptions_SetNoRandomize()`), so the priorities hold
+  (`no_randomize` = 0 then gives a warning). An SRV URL
   with a port or a path is corrected (both dropped) with a warning; one
   without a usable domain name is left out with a warning. A lookup that
   gives no server is warned about; when no server is left the process
@@ -621,8 +631,8 @@ interval.
 
 
 *event_nats*, *cachedb_nats* and *nats_consumer* accept the same
-parameter and pass it here; the last value set wins.  A value below `1`
-refuses startup.
+parameter and pass it here; the last value set wins, with a warning if
+the values differ.  A value below `1` refuses startup.
 
 
 *Default value is "10000" (10 seconds).*
@@ -645,8 +655,8 @@ as soon as the next PING is due with one still unanswered.
 
 
 *event_nats*, *cachedb_nats* and *nats_consumer* accept the same
-parameter and pass it here; the last value set wins.  A value below `1`
-refuses startup.
+parameter and pass it here; the last value set wins, with a warning if
+the values differ.  A value below `1` refuses startup.
 
 
 *Default value is "2".*
@@ -670,7 +680,7 @@ a user without a password, and more than one way to authenticate
 (user/password, [token](#token-string), [creds_file](#creds_file-string),
 [nkey](#nkey-string)).  The user and password are sent in the CONNECT
 message: over a `nats://` URL OpenSIPS warns that they travel in plain
-text.  A value is never logged.
+text, also when they stand in the URL.  A value is never logged.
 
 
 The credential parameters are also accepted by *event_nats*,

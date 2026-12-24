@@ -852,10 +852,8 @@ modparam("nats_consumer", "async_rpc_poll_ms", 50)
 
 Delay, in milliseconds, between reconnect attempts.  The
 connection is shared by all NATS modules; when several set this
-value, the largest wins.  A value of **0** keeps the
-shared default (2000 ms).  The value is ignored unless this module
-registers servers with the pool: its own [nats_url](#nats_url-string)
-is set, or no NATS module loaded before it registered one.
+value, the largest wins, with a warning.  A value of **0** keeps the
+shared default (2000 ms); a negative one refuses startup.
 
 
 *Default value is "0" (use the shared default).*
@@ -878,11 +876,9 @@ connection (authentication, TLS handshake) looks the same, since the
 first connect is asynchronous, and a connection that cannot be set up
 with the configured servers (a `tls://` URL without *tls_mgm*, for
 instance) leaves the module without NATS; both are logged.  Once connected,
-reconnection after an outage is not limited.  When several NATS
-modules set this value, the largest wins.  A value of **0** keeps the
-shared default (60).  As with
-[reconnect_wait_ms](#reconnect_wait_ms-integer), the value is ignored
-unless this module registers servers with the pool.
+reconnection after an outage is not limited.  So the parameter has almost
+no effect, and setting it gives a warning.  A value of **0** keeps the
+shared default (60); a negative one refuses startup.
 
 
 *Default value is "0" (use the shared default).*
