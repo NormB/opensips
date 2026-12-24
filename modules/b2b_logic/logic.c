@@ -454,7 +454,11 @@ void b2b_end_dialog(b2bl_entity_id_t* bentity, b2bl_tuple_t* tuple,
 	{
 		if(!bentity->disconnected && !bentity->rejected)
 		{
-			if(bentity->state == B2BL_ENT_CONFIRMED)
+			/* b2b_entities makes a CANCEL of the BYE to a client entity that
+			 * has not answered; it alone knows of an answer that is still on
+			 * its way to us */
+			if(bentity->state == B2BL_ENT_CONFIRMED ||
+				bentity->type == B2B_CLIENT)
 			{
 				method = &method_bye;
 			}
