@@ -41,6 +41,8 @@
 #ifndef CACHEDB_NATS_DBASE_H
 #define CACHEDB_NATS_DBASE_H
 
+#include <string.h>
+
 #include "cachedb_nats.h"
 
 /*
@@ -71,6 +73,13 @@ extern int   kv_ttl;
 /* map_marker_ttl modparam: life, in seconds, of the marker of a removed map
  * field.  0 (default): for ever. */
 extern int   nats_map_marker_ttl;
+
+/* Whether the search index serves this connection: it holds the documents of
+ * kv_bucket only, and its entries do not name a bucket. */
+static inline int nats_con_indexed(const nats_cachedb_con *ncon)
+{
+	return cdbn_fts_on && !strcmp(ncon->bucket_name, kv_bucket);
+}
 
 /* Maximum buffer size in bytes for null-terminating KV keys.
  * OpenSIPS str values are not null-terminated; the dbase layer

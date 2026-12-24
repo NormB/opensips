@@ -201,6 +201,8 @@ Removes a key from the NATS KV bucket.  The operation is a soft
 delete that creates a deletion tombstone while preserving revision
 history.  Use the [KV PURGE](#kv-purge-key) raw query command to
 permanently remove a key and its full history.
+It removes the key of exactly this name, never the row that usrloc keeps
+for an AoR.
 
 
 ```opensips title="cache_remove with nats"

@@ -185,21 +185,15 @@ int nats_cache_set(cachedb_con *con, str *attr, str *val, int expires);
 int nats_cache_remove(cachedb_con *con, str *attr);
 
 /*
- * _remove "unsupported" stub.
+ * cachedb _remove(): delete the row that nats_cache_update() keeps for a
+ * primary key value, and its entries in the search index.
  *
- * The cachedb_funcs._remove slot (delete a federation-metadata entry by named
- * key) is only exercised in CM_FEDERATION_CACHEDB metadata maintenance, which
- * cachedb_nats does not implement.  usrloc full-sharing-cachedb never calls it.
- * It is registered NON-NULL solely so a wrong-mode/misconfigured deployment that
- * reaches it fails LOUDLY (-1 + LM_ERR) instead of dispatching through a NULL
- * function pointer and crashing.  The real federation impl (G4) is a follow-up.
- *
- * @param con   cachedb connection (ignored — never dereferenced).
- * @param attr  Value key (ignored).
- * @param key   Column/key name (ignored).
- * @return      always -1 (operation unsupported).
+ * @param con   cachedb connection.
+ * @param attr  The value of the primary key, as in the filter of an update.
+ * @param key   Name of the key column (not needed).
+ * @return      0 on success (also without such a row), -1 on error.
  */
-int nats_cache_remove_unsupported(cachedb_con *con, str *attr, const str *key);
+int nats_cache_remove_row(cachedb_con *con, str *attr, const str *key);
 
 /*
  * Atomic add to a counter stored as an integer value.

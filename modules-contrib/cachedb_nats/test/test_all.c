@@ -68,7 +68,7 @@ void cn_ut_all(void)
 	cn_ut_reg_scan_enum();
 	cn_ut_reg_sort_page();
 	cn_ut_reject_nul_field();
-	cn_ut_remove_stub();
+	cn_ut_remove_row();
 	cn_ut_resync_timer();
 	cn_ut_row_exp_compute();
 	cn_ut_row_fold_equiv();

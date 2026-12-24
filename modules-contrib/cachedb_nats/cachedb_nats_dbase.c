@@ -75,6 +75,8 @@
 #include "../nats/nats_err.h"   /* NATS_ERR_TEXT */
 
 extern int nats_cas_retries;   /* defined in cachedb_nats.c */
+extern char *fts_json_prefix;
+extern int   fts_json_prefix_len;
 
 /* One shared, rate-limited WARN for every KV-op disconnect
  * fast-fail in this module (the per-call lines stay DBG).  Before this
@@ -802,24 +804,55 @@ int nats_cache_remove(cachedb_con *con, str *attr)
 	return 0;
 }
 
-/**
- * nats_cache_remove_unsupported() — non-NULL "unsupported" stub for the
- * cachedb_funcs._remove slot.
- *
- * _remove deletes a federation-metadata entry by named key and is only invoked
- * in CM_FEDERATION_CACHEDB metadata maintenance (usrloc udomain.c:1315), which
- * cachedb_nats does not implement.  usrloc full-sharing-cachedb never reaches it.
- * It exists purely so a wrong-mode/misconfigured deployment that *does* call it
- * fails loudly instead of dispatching through a NULL pointer and crashing.
- *
- * Dereferences NOTHING (con/attr/key may be anything a misconfigured caller
- * passes); returns -1 unconditionally after a single LM_ERR.
- */
-int nats_cache_remove_unsupported(cachedb_con *con, str *attr, const str *key)
+/* nats_cache_remove_row() — cachedb _remove(): delete the row that update()
+ * writes for the primary key value attr.  Its key differs from the plain one
+ * of remove(): a prefix, and an encoded value.  The name of the key column is
+ * not needed, as the bucket has one row per value. */
+int nats_cache_remove_row(cachedb_con *con, str *attr, const str *key)
 {
-	(void)con; (void)attr; (void)key;
-	LM_ERR("_remove not supported by cachedb_nats (use full-sharing mode)\n");
-	return -1;
+	nats_cachedb_con *ncon;
+	natsStatus s;
+	char stack[NATS_KEY_BUF_SIZE], *row;
+	int heap = 0, plen, rc = 0;
+
+	(void)key;
+	if (!con || !con->data || !attr || !attr->s || attr->len <= 0) {
+		LM_ERR("null parameter\n");
+		return -1;
+	}
+	ncon = (nats_cachedb_con *)con->data;
+	if (nats_con_refresh_kv(ncon) < 0 || !ncon->kv) {
+		LM_ERR("KV handle unavailable\n");
+		return -1;
+	}
+
+	row = cdbn_pk_target_key(attr->s, attr->len, stack, sizeof stack, &heap);
+	if (!row) {
+		LM_ERR("no key for the row\n");
+		return -1;
+	}
+	plen = (fts_json_prefix && *fts_json_prefix) ? fts_json_prefix_len : 0;
+	if (cdbn_kv_key_validate(row + plen, (int)strlen(row + plen)) < 0) {
+		LM_ERR("the value (%d bytes) makes no valid key: there is no such "
+			"row\n", attr->len);
+		rc = -1;
+		goto out;
+	}
+
+	s = nats_dl.kvStore_Delete(ncon->kv, row);
+	if (s != NATS_OK && s != NATS_NOT_FOUND) {
+		char _rk[NATS_REDACT_KEY_BUF];
+		nats_redact_key(row, _rk, sizeof(_rk));
+		LM_ERR("removing row '%s' failed: %s\n", _rk, NATS_ERR_TEXT(s));
+		NATS_CDB_STATS_INC(op_failed);
+		rc = -1;
+	} else if (nats_con_indexed(ncon)) {
+		cdbn_fts.remove(row, (int)strlen(row));
+	}
+out:
+	if (heap)
+		pkg_free(row);
+	return rc;
 }
 
 /**
