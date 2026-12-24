@@ -368,7 +368,8 @@ queries to another bucket are passes too.
 `update()` takes one equality filter.  A primary key without a document
 yet creates it.  Any other field is looked up in the index and must select
 one document: with none, with more than one, or without the index the call
-fails and nothing is written.  A field can be given one value per call, and
+fails and nothing is written.  A field can be given one value per call (of two
+for one subkey the last is stored, with an error in the log), and
 cannot have a TTL of its own.
 
 
@@ -2826,8 +2827,8 @@ Parameters:
 - *key* (string) - the KV key that was modified.
 - *operation* (string) - the type of mutation: *put* (value created
 or updated), *delete* (soft delete tombstone), or
-*purge* (hard delete with history removal).  A put with an empty
-value (how a TTL or MaxAge expiry is delivered) is raised as
+*purge* (hard delete with history removal, or the end of a key with an
+[expiry](#expiry-of-a-key)).  A put with an empty value is raised as
 *delete*.
 - *value* (string) - the new value of the key.  Present only for a
 *put* with a non-empty value; absent for

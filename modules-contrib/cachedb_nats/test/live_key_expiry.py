@@ -51,7 +51,6 @@ loadmodule "mi_datagram.so"
 modparam("mi_datagram", "socket_name", "udp:127.0.0.1:%(mi)d")
 loadmodule "sl.so"
 loadmodule "signaling.so"
-loadmodule "event_route.so"
 loadmodule "nats.so"
 loadmodule "cachedb_nats.so"
 modparam("cachedb_nats", "cachedb_url", "nats:live://%(hosts)s/%(bucket)s")
@@ -105,6 +104,11 @@ route {
 	case "update":
 		nats_kv_update("", "$var(key)", "$var(val)", $var(num));
 		$var(rc) = $retcode;
+		break;
+	case "lookup":
+		lookup("location", , "sip:$var(key)@live.test");
+		$var(rc) = $retcode;
+		$var(out) = $ru;
 		break;
 	}
 	sl_send_reply(200, "rc=$var(rc) out=$var(out)");
@@ -171,6 +175,19 @@ class Lab:
                 noexp=NOEXP, history=self.history, replicas=self.n,
                 mpath='\n'.join('mpath = "%s/"' % p.rstrip('/') for p in MPATH)))
         self.log_path = self.dir + '/opensips.log'
+        # the first start on a cluster creates the buckets; a process that binds
+        # one before it has a leader fails, and OpenSIPS ends
+        for attempt in range(1, 6 if self.n > 1 else 2):
+            try:
+                self.run_opensips(cfg)
+                if attempt > 1:
+                    print('# OpenSIPS started at attempt %d' % attempt)
+                return
+            except RuntimeError as e:
+                err = e
+        raise err
+
+    def run_opensips(self, cfg):
         with open(self.log_path, 'ab') as log:
             self.ops = subprocess.Popen([OPENSIPS, '-F', '-m', '128', '-M', '16',
                                          '-f', cfg], stdout=log, stderr=log)
@@ -183,6 +200,8 @@ class Lab:
             except OSError:
                 return False
         self.until(up, 60, 'OpenSIPS')
+        time.sleep(1.5)     # the others may still be starting
+        up()
 
     def log(self):
         with open(self.log_path, errors='replace') as f:
@@ -254,7 +273,7 @@ class Lab:
         out = self.cli('stream', 'info', 'KV_' + bucket, '--json')[1]
         return int(json.loads(out)['cluster']['leader'][1:])
 
-    def stop(self):
+    def stop_opensips(self):
         if self.ops and self.ops.poll() is None:
             self.ops.send_signal(signal.SIGTERM)
             try:
@@ -262,6 +281,9 @@ class Lab:
             except subprocess.TimeoutExpired:
                 self.ops.kill()
                 self.ops.wait()
+
+    def stop(self):
+        self.stop_opensips()
         for p in self.nats:
             if p and p.poll() is None:
                 p.terminate()
@@ -304,7 +326,8 @@ def c_expiry(lab, args):
     check(rc == [-2] * 29 + [1],
           'e: 30 nats_kv_update() at revision 0 at once: one 1, 29 times -2 %s' % rc)
     check(d('update', 'e', num=-1)[0] == -1, 'e: a negative revision is refused')
-    check('KVCHANGE delete a\n' in lab.log(), 'g: E_NATS_KV_CHANGE when a key expires')
+    n = lab.log().count('KVCHANGE purge a\n')
+    check(n == 1, 'g: one E_NATS_KV_CHANGE (purge) when a key expires (%d)' % n)
 
 
 def c_noexp(lab, args):
@@ -359,23 +382,52 @@ def c_kill(lab, args):
 def c_usrloc(lab, args):
     """registrations in the bucket, full-sharing-cachedb"""
     lab.start_opensips()
+
+    def reg(user):
+        if lab.register(user, two, 60) != 200 or lab.rows().get(user + '@live.test') != 2:
+            raise RuntimeError('%s is not registered: %s' % (user, lab.rows()))
     two = ['<sip:u@127.0.0.1:5071>', '<sip:u@127.0.0.1:5072>']
-    check(lab.register('two', two, 60) == 200 and lab.rows().get('two') == 2,
+    check(lab.register('two', two, 60) == 200 and lab.rows().get('two@live.test') == 2,
           'usrloc: two contacts in the first REGISTER: both stored %s' % lab.rows())
+    three = two + ['<sip:u@127.0.0.1:5073>']
+    lab.register('three', three, 60)
+    check(lab.rows().get('three@live.test') == 3,
+          'usrloc: three contacts in the first REGISTER %s' % lab.rows())
+    lab.register('more', two[:1], 60)
+    lab.register('more', two[1:], 60)
+    check(lab.rows().get('more@live.test') == 2,
+          'usrloc: a second REGISTER adds a contact %s' % lab.rows())
+    lab.register('more', three[2:] + ['<sip:u@127.0.0.1:5074>'], 60)
+    check(lab.rows().get('more@live.test') == 4,
+          'usrloc: ... and one adds two more %s' % lab.rows())
+    for user in ('three', 'more'):
+        lab.register(user, ['*'], 0)
     lab.register('two', two[:1], 0)
-    check(lab.rows().get('two') == 1, 'usrloc: one of them removed %s' % lab.rows())
-    lab.register('star', two, 60)
+    check(lab.rows().get('two@live.test') == 1, 'usrloc: one of them removed %s' % lab.rows())
+    reg('star')
     lab.register('star', ['*'], 0)
-    check('star' not in lab.rows(), 'usrloc: Contact: * removes the row %s' % lab.rows())
-    lab.register('mirm', two, 60)
-    lab.mi('ul_rm', table_name='location', aor='mirm')
-    check('mirm' not in lab.rows(), 'usrloc: MI removes the row %s' % lab.rows())
-    lab.do('store', 'two', val='plain')
-    lab.mi('ul_rm', table_name='location', aor='two')
-    check(lab.do('fetch', 'two') == (1, 'plain'),
+    check('star@live.test' not in lab.rows(), 'usrloc: Contact: * removes the row %s' % lab.rows())
+    reg('mirm')
+    lab.mi('ul_rm', table_name='location', aor='mirm@live.test')
+    check('mirm@live.test' not in lab.rows(), 'usrloc: MI removes the row %s' % lab.rows())
+    lab.do('store', 'two=40live.test', val='plain')
+    lab.mi('ul_rm', table_name='location', aor='two@live.test')
+    check(lab.do('fetch', 'two=40live.test') == (1, 'plain'),
           'usrloc: ... and not the plain key of the same name')
+    check(lab.do('lookup', 'two')[0] < 0, 'usrloc: ... nor does a lookup find the AoR')
+    reg('again')
+    lab.stop_opensips()
+    lab.start_opensips()
+    r = lab.do('lookup', 'again')
+    check(r[0] > 0 and '127.0.0.1:507' in r[1] and lab.rows() == {'again@live.test': 2},
+          'usrloc: after a restart of OpenSIPS both contacts are there %s %s'
+          % (r, lab.rows()))
+    lab.mi('ul_rm', table_name='location', aor='again@live.test')
+    check(lab.do('lookup', 'again')[0] < 0 and not lab.rows(),
+          'usrloc: ... and MI removes that AoR too %s' % lab.rows())
     lab.register('short', two, 2)
-    lab.until(lambda: 'short' not in lab.rows(), 20, 'the reaper')
+    check('short@live.test' in lab.rows(), 'usrloc: a registration of 2 s')
+    lab.until(lambda: 'short@live.test' not in lab.rows(), 20, 'the reaper')
     check(True, 'usrloc: an expired registration leaves the bucket')
 
 
@@ -411,7 +463,7 @@ def c_memory(lab, args):
             lab.do('store', k, num=5, db='nats:noexp')
             lab.register('m%d' % (i % 5), ['<sip:u@127.0.0.1:5071>',
                                            '<sip:u@127.0.0.1:5072>'], 60)
-            lab.mi('ul_rm', table_name='location', aor='m%d' % (i % 5))
+            lab.mi('ul_rm', table_name='location', aor='m%d@live.test' % (i % 5))
     loop(args.loops)      # caches and buffers reach their size
     time.sleep(8)
     before = lab.used()
