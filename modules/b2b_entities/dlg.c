@@ -432,16 +432,28 @@ b2b_dlg_t* b2b_search_htable_dlg(b2b_table table, unsigned int hash_index,
 					to_tag, from_tag, callid);
 }
 
+/* The local index of a server entity is a hash: two of them in the same slot
+ * may have the same one, and only the whole key tells them apart. It is their
+ * to-tag; a key taken from a request may have the index of a leg behind it. */
+static inline int b2b_server_key_match(const b2b_dlg_t *dlg, const str *key)
+{
+	const str *tag = &dlg->tag[CALLEE_LEG];
+
+	return key->len >= tag->len && memcmp(key->s, tag->s, tag->len) == 0 &&
+		(key->len == tag->len || key->s[tag->len] == '.');
+}
+
 b2b_dlg_t* b2b_search_htable_next(b2b_dlg_t* start_dlg, b2b_table table, unsigned int hash_index,
-		unsigned int local_index)
+		unsigned int local_index, const str *key)
 {
 	b2b_dlg_t* dlg;
 
 	dlg= start_dlg?start_dlg->next:table[hash_index].first;
-	while(dlg && dlg->id != local_index)
+	while(dlg && (dlg->id != local_index || (table == server_htable &&
+			!b2b_server_key_match(dlg, key))))
 		dlg = dlg->next;
 
-	if(dlg == NULL || dlg->id!=local_index)
+	if(dlg == NULL)
 	{
 		LM_DBG("No dialog with hash_index=[%d] and local_index=[%d] found\n",
 				hash_index, local_index);
@@ -452,9 +464,9 @@ b2b_dlg_t* b2b_search_htable_next(b2b_dlg_t* start_dlg, b2b_table table, unsigne
 }
 
 b2b_dlg_t* b2b_search_htable(b2b_table table, unsigned int hash_index,
-		unsigned int local_index)
+		unsigned int local_index, const str *key)
 {
-	return b2b_search_htable_next(NULL, table, hash_index, local_index);
+	return b2b_search_htable_next(NULL, table, hash_index, local_index, key);
 }
 
 /* this is only called by server new */
@@ -2248,7 +2260,7 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 		B2BE_LOCK_GET(table, hash_index);
 		if(dlginfo == NULL)
 		{
-			dlg = b2b_search_htable(table, hash_index, local_index);
+			dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 		}
 		else
 		{
@@ -2684,7 +2696,7 @@ void b2b_entity_delete(enum b2b_entity_type et, str* b2b_key,
 		dlg = b2b_search_htable_dlg(table, hash_index, local_index,
 		&dlginfo->totag, &dlginfo->fromtag, &dlginfo->callid);
 	else
-		dlg = b2b_search_htable(table, hash_index, local_index);
+		dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 
 	if(dlg== NULL)
 	{
@@ -2763,7 +2775,7 @@ int b2b_entity_exists(enum b2b_entity_type et, str* b2b_key)
 	}
 
 	B2BE_LOCK_GET(table, hash_index);
-	dlg = b2b_search_htable(table, hash_index, local_index);
+	dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 	B2BE_LOCK_RELEASE(table, hash_index);
 
 	return dlg?1:0;
@@ -3053,7 +3065,7 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 		B2BE_LOCK_GET(table, hash_index);
 		if(dlginfo == NULL)
 		{
-			dlg = b2b_search_htable(table, hash_index, local_index);
+			dlg = b2b_search_htable(table, hash_index, local_index, b2b_key);
 		}
 		else
 		{
@@ -3820,7 +3832,7 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	B2BE_LOCK_GET(htable, hash_index);
 	if(!dlg_based_search)
 	{
-		dlg = b2b_search_htable(htable, hash_index, local_index);
+		dlg = b2b_search_htable(htable, hash_index, local_index, b2b_key);
 	}
 	else
 	{
@@ -3893,7 +3905,7 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 				local_index, &from_tag, &to_tag, &callid);
 		else
 			dlg = b2b_search_htable_next( previous_dlg, htable, hash_index,
-				local_index);
+				local_index, b2b_key);
 
 		if (dlg) {
 			previous_dlg = dlg;
@@ -4297,7 +4309,6 @@ dummy_reply:
 			new_dlg->ua_timer_list = dlg->ua_timer_list;
 			new_dlg->ua_flags = dlg->ua_flags;
 
-//			dlg = b2b_search_htable(htable, hash_index, local_index);
 			if(dlg->prev)
 				dlg->prev->next = new_dlg;
 			else

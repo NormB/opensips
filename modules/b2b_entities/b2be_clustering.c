@@ -389,7 +389,7 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		}
 
 		B2BE_LOCK_GET(htable, h_idx);
-		dlg = b2b_search_htable(htable, h_idx, l_idx);
+		dlg = b2b_search_htable(htable, h_idx, l_idx, &b2be_key);
 		if (dlg) {
 			if (packet->type == SYNC_PACKET_TYPE)
 				/* treat this as an UPDATE */
@@ -545,7 +545,7 @@ int receive_entity_update(bin_packet_t *packet)
 
 	B2BE_LOCK_GET(htable, hash_index);
 
-	dlg = b2b_search_htable(htable, hash_index, local_index);
+	dlg = b2b_search_htable(htable, hash_index, local_index, &b2be_key);
 	if (!dlg) {
 		LM_DBG("Entity [%.*s] not found\n", b2be_key.len, b2be_key.s);
 		B2BE_LOCK_RELEASE(htable, hash_index);
@@ -620,7 +620,7 @@ int receive_entity_delete(bin_packet_t *packet)
 
 	B2BE_LOCK_GET(htable, hash_index);
 
-	dlg = b2b_search_htable(htable, hash_index, local_index);
+	dlg = b2b_search_htable(htable, hash_index, local_index, b2be_key);
 	if (!dlg) {
 		LM_DBG("Entity [%.*s] not found\n", b2be_key->len, b2be_key->s);
 		B2BE_LOCK_RELEASE(htable, hash_index);
