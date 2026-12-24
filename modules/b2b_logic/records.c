@@ -709,9 +709,11 @@ void b2bl_delete(b2bl_tuple_t* tuple, unsigned int hash_index,
 		cb_params.key = tuple->key;
 		tuple->cb.f(&cb_params, B2B_DESTROY_CB);
 	}
-	context_destroy(CONTEXT_B2B_LOGIC, context_of(tuple));
-	if(db_del)
-		b2bl_db_delete(tuple);
+	/*
+	 * Unlink it first: the steps below wait for the media relay and for the
+	 * store. If this process is killed there, destroy_b2bl_htable() must not
+	 * find the tuple and end its context a second time.
+	 */
 	if(b2bl_htable[hash_index].first == tuple)
 	{
 		b2bl_htable[hash_index].first = tuple->next;
@@ -725,6 +727,10 @@ void b2bl_delete(b2bl_tuple_t* tuple, unsigned int hash_index,
 		if(tuple->next)
 			tuple->next->prev = tuple->prev;
 	}
+
+	context_destroy(CONTEXT_B2B_LOGIC, context_of(tuple));
+	if(db_del)
+		b2bl_db_delete(tuple);
 
 	for (index = 0; index < MAX_B2BL_ENT; index++)
 	{
