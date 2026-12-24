@@ -154,7 +154,7 @@ int nats_key_ttl_left(nats_cachedb_con *ncon, const char *key, uint64_t rev,
 /**
  * Write a value that the server removes after @ttl seconds; with @last, only
  * over that revision.  Older revisions of the key are dropped.  @je is the
- * server's error code: 10071 for another revision than @last.
+ * server's error code (cdbn_ttl_classify()).
  */
 natsStatus nats_put_expiring(nats_cachedb_con *ncon, const char *key,
 	const char *data, int len, int64_t ttl, uint64_t last, uint64_t *rev,

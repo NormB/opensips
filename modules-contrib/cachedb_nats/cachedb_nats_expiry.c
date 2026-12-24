@@ -95,8 +95,14 @@ enum ttl_outcome cdbn_ttl_classify(enum ttl_pub_status st, int jerr)
 		return TTL_DONE;
 	if (st == TTL_PUB_CONN_DOWN)
 		return TTL_FAIL_SAVE;            /* down: any jerr is stale/meaningless */
-	if (jerr == 10071)                  /* JSStreamWrongLastSequenceErr */
-		return TTL_RETRY;               /* CAS conflict: re-read+retry  */
+	/* CAS conflict: re-read+retry.  The leader of a replicated stream gives
+	 * other codes while a write to the same subject is not committed yet:
+	 * "wrong last sequence" without the number, or "temporarily unavailable".
+	 * Nothing was written with either. */
+	if (jerr == 10071 ||                /* JSStreamWrongLastSequenceErrF */
+			jerr == 10164 ||            /* ...WrongLastSequenceConstantErr */
+			jerr == 10163)              /* ...ExpectedLastSeqPerSubjectNotReady */
+		return TTL_RETRY;
 	/* an unrecognized JS error => fail the save. */
 	return TTL_FAIL_SAVE;
 }
@@ -544,7 +550,7 @@ extern int   fts_json_prefix_len;   /* cached at mod_init */
 /* CAS-guarded publish-delete of a KV key.  Publishes a KV-Operation:DEL
  * marker for "$KV.<bucket>.<key>" with ExpectLastSubjectSeq=@rev, so a
  * concurrent re-REGISTER that bumped the head between our read and this delete
- * makes the delete FAIL (jerr 10071) instead of destroying the renew.  A blind
+ * makes the delete FAIL instead of destroying the renew.  A blind
  * kvStore_Delete() would lose that race -- never use it here.
  * Returns 0 deleted, 1 CAS-lost (a renew won -- leave the key), -1 on error. */
 static int reap_cas_delete(jsCtx *js, const char *bucket, const char *key,
@@ -572,7 +578,7 @@ static int reap_cas_delete(jsCtx *js, const char *bucket, const char *key,
 	nats_dl.natsMsg_Destroy(m);
 	if (s == NATS_OK)
 		return 0;
-	if (je == 10071)                          /* JSStreamWrongLastSequenceErr */
+	if (cdbn_ttl_classify(TTL_PUB_JS_ERR, je) == TTL_RETRY)
 		return 1;                         /* a concurrent renew won the race */
 	LM_DBG("reaper: CAS-delete '%s' failed: %s (jerr=%d)\n",
 		key, nats_dl.natsStatus_GetText(s), je);

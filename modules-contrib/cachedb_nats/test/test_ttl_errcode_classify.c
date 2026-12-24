@@ -55,6 +55,8 @@ void cn_ut_ttl_errcode_classify(void)
 	diag("outcome routing:");
 	EQ(cdbn_ttl_classify(TTL_PUB_OK, 0), TTL_DONE, "NATS_OK => DONE");
 	EQ(cdbn_ttl_classify(TTL_PUB_JS_ERR, 10071), TTL_RETRY, "10071 WrongLastSeq => RETRY");
+	EQ(cdbn_ttl_classify(TTL_PUB_JS_ERR, 10164), TTL_RETRY, "10164, the same from a cluster => RETRY");
+	EQ(cdbn_ttl_classify(TTL_PUB_JS_ERR, 10163), TTL_RETRY, "10163, not known yet in a cluster => RETRY");
 	EQ(cdbn_ttl_classify(TTL_PUB_JS_ERR, 10166), TTL_FAIL_SAVE, "10166 TTLDisabled => FAIL_SAVE (no TTL latch since the per-key TTL path was removed)");
 	EQ(cdbn_ttl_classify(TTL_PUB_JS_ERR, 10165), TTL_FAIL_SAVE, "10165 TTLInvalid => FAIL_SAVE (likewise)");
 	EQ(cdbn_ttl_classify(TTL_PUB_CONN_DOWN, 0), TTL_FAIL_SAVE, "TIMEOUT/CLOSED => FAIL_SAVE");

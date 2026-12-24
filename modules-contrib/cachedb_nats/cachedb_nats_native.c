@@ -533,6 +533,34 @@ static nats_cachedb_con *kv_script_con(const char *bucket)
 	return &c->con;
 }
 
+/* The key was not created, and there seems to be none: a replica that is behind,
+ * a create that is not committed yet, or another refusal.  libnats does not tell
+ * them apart, the server's code does: so once more, without libnats' KV layer. */
+static enum ttl_outcome kv_create_again(jsCtx *js, nats_cachedb_con *ncon,
+	const char *key, const str *value, uint64_t *rev)
+{
+	char subj[NATS_NATIVE_KEY_BUF + 160];
+	natsMsg *m = NULL;
+	jsPubAck *pa = NULL;
+	jsErrCode je = 0;
+	jsPubOptions o;
+	natsStatus s;
+
+	if (!js || nats_kv_key_to_subject(ncon->bucket_name, key, subj,
+			sizeof subj) < 0 || nats_dl.natsMsg_Create(&m, subj, NULL,
+			(value->s && value->len > 0) ? value->s : NULL,
+			value->len > 0 ? value->len : 0) != NATS_OK)
+		return TTL_FAIL_SAVE;
+	nats_dl.jsPubOptions_Init(&o);
+	o.ExpectNoMessage = true;
+	s = nats_dl.js_PublishMsg(&pa, js, m, &o, &je);
+	if (s == NATS_OK && pa)
+		*rev = pa->Sequence;
+	nats_dl.jsPubAck_Destroy(pa);
+	nats_dl.natsMsg_Destroy(m);
+	return s == NATS_OK ? TTL_DONE : cdbn_ttl_classify(TTL_PUB_JS_ERR, je);
+}
+
 /**
  * Conditional (CAS) write to KV store.  The key keeps the time it has left;
  * with revision 0 it must not exist.
@@ -598,7 +626,7 @@ int w_nats_kv_update(struct sip_msg *msg, str *bucket, str *key,
 			value->len > 0 ? value->len : 0, left,
 			(uint64_t)*expected_rev, &new_rev, &je);
 
-		if (s != NATS_OK && je == 10071)
+		if (s != NATS_OK && cdbn_ttl_classify(TTL_PUB_JS_ERR, je) == TTL_RETRY)
 			return -2;
 		if (s != NATS_OK) {
 			char _rk[NATS_REDACT_KEY_BUF];
@@ -615,7 +643,7 @@ int w_nats_kv_update(struct sip_msg *msg, str *bucket, str *key,
 	 * check kvStore_UpdateString(rev) performs) rather than
 	 * kvStore_UpdateString itself.  js_PublishMsg returns the numeric
 	 * jsErrCode inline, so we can distinguish a genuine revision conflict
-	 * (10071 -> TTL_RETRY -> -2, the caller re-reads and retries) from a
+	 * (TTL_RETRY -> -2, the caller re-reads and retries) from a
 	 * generic/transient failure (-1, not retryable).  The old path collapsed
 	 * every NATS_ERR into -2, so a script CAS loop could spin on a
 	 * non-retryable error.  Revision 0: created, if there is no such key. */
@@ -638,7 +666,7 @@ int w_nats_kv_update(struct sip_msg *msg, str *bucket, str *key,
 			if (nats_dl.kvStore_Get(&e, ncon->kv, key_buf) == NATS_OK)
 				nats_dl.kvEntry_Destroy(e);
 			else
-				o = TTL_FAIL_SAVE;
+				o = kv_create_again(js, ncon, key_buf, value, &new_rev);
 		}
 		if (o == TTL_RETRY) {
 			LM_DBG("CAS mismatch for '%s' (expected rev %d)\n",

@@ -248,6 +248,9 @@ static void update(void)
 	cf.publish_jerr = 10071;
 	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == -2,
 		"key_expiry: ... changed between the two requests: -2");
+	cf.publish_jerr = 10164;
+	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == -2,
+		"key_expiry: ... and with the code of a cluster");
 	cf.publish_jerr = 10077;
 	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == -1,
 		"key_expiry: ... another refusal: -1");

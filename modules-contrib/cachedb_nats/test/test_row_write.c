@@ -190,8 +190,14 @@ void cn_ut_row_write(void)
 		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -2,
 			"row_write: ... -2 if it exists");
 		cf.get.status = NATS_NOT_FOUND;
+		cf.publish_status = NATS_ERR;
+		cf.publish_jerr = 10164;
+		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -2,
+			"row_write: ... -2 if it is just being created in a cluster");
+		cf.publish_jerr = 10077;
 		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -1,
 			"row_write: ... -1 if the server refuses it for another reason");
+		cf.publish_status = NATS_OK;
 		er = -1;
 		cf.seq[0] = '\0';
 		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -1 && cf.seq[0] == '\0',

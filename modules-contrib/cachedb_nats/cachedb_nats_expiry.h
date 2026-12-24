@@ -85,7 +85,7 @@ enum ttl_pub_status {
 };
 enum ttl_outcome {
 	TTL_DONE       = 0,   /* committed */
-	TTL_RETRY      = 1,   /* CAS conflict (10071) — re-read + retry */
+	TTL_RETRY      = 1,   /* CAS conflict — re-read + retry */
 	TTL_FAIL_SAVE  = 4,   /* broker down / unknown — non-2xx, client retries */
 };
 
@@ -94,8 +94,9 @@ enum ttl_outcome {
  *
  * @param st    normalized publish status (see enum ttl_pub_status).
  * @param jerr  the jsErrCode from js_PublishMsg (only consulted for
- *              TTL_PUB_JS_ERR; 10071 = JSStreamWrongLastSequenceErr).
- * @return TTL_DONE on OK; TTL_RETRY on a CAS conflict (10071);
+ *              TTL_PUB_JS_ERR).
+ * @return TTL_DONE on OK; TTL_RETRY on a CAS conflict (10071, and 10164 or
+ *         10163 from a cluster);
  *         TTL_FAIL_SAVE for broker-down or any unrecognized JS error.
  *
  * Pure: no allocation, no locking; any process context.
