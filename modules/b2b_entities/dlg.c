@@ -1249,24 +1249,28 @@ search_dialog:
 			LM_DBG("No dialog found for cancel\n");
 			goto scb_run_all;
 		}
-		answered = (T_invite->uas.status >= 200);
-		tmb.unref_cell( T_invite );
 
 		ctx = b2b_get_context();
 		if (!ctx) {
 			LM_ERR("Failed to get b2b context\n");
 			B2BE_LOCK_RELEASE(server_htable, hash_index);
+			tmb.unref_cell(T_invite);
 			goto scb_drop_msg;
 		}
 		if (dlg->logic_key.s && pkg_str_dup(&ctx->b2bl_key, &dlg->logic_key) < 0) {
 			LM_ERR("Failed to copy b2b_logic key to b2b context\n");
 			B2BE_LOCK_RELEASE(server_htable, hash_index);
+			tmb.unref_cell(T_invite);
 			goto scb_drop_msg;
 		}
 
 		table = server_htable;
 		/* send 200 canceling */
 		ret = b2b_newtran(msg, dlg, server_htable, hash_index, &dlg_deleted);
+		/* only now: the INVITE may have been answered while our lock was
+		 * released; its replies are sent under it */
+		answered = (T_invite->uas.status >= 200);
+		tmb.unref_cell(T_invite);
 		if(ret < 1)
 		{
 			if(ret== 0)
