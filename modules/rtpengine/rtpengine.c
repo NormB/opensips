@@ -2957,6 +2957,13 @@ static bencode_item_t *rtpe_function_call(bencode_buffer_t *bencbuf, struct sip_
 	if (!set) {
 		if ((set=rtpe_ctx_set_get())==NULL)
 			set = get_default_rtpe_set();
+		/* none: at a shutdown the sets are freed before other modules,
+		 * e.g. b2b_logic, end the calls that are still up; so no delete is
+		 * sent for these, and their media stays for the next start */
+		if (!set) {
+			err = "no rtpengine set";
+			goto error;
+		}
 	}
 
 	/*** If the spvar "sock_var" has been specified, parse it into a (socket_val) STR variable ***/
