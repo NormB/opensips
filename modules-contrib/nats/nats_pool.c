@@ -63,6 +63,8 @@
  *   remain valid across reconnects.
  */
 
+#include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -164,6 +166,10 @@ static jsCtx           *_js = NULL;              /* JetStream context */
  * Single-threaded (mod_init / mod_destroy run before fork / at shutdown). */
 static int              _register_count = 0;
 static atomic_int       _connected = 0;          /* 1 if connected */
+static atomic_int       _closing = 0;            /* the pool closes it itself */
+static atomic_int       _closed = 0;             /* libnats gave it up for good */
+static pid_t            _nc_pid = 0;             /* the process that opened _nc */
+static int              _atexit_registered = 0;
 static atomic_int       _reconnect_epoch = 0;    /* bumped on each reconnect */
 
 /* pthread_atfork() prepare handler, registered once nats.c is open */
@@ -1418,6 +1424,60 @@ static int pool_expand_servers(void)
 	return 0;
 }
 
+/* Wait until JetStream has acked what was published and the server has read
+ * the rest, @budget_ms in all.  Without a connection there is nothing to wait
+ * for: only what is still open is reported. */
+static void pool_flush(int budget_ms)
+{
+	struct timespec t0, t1;
+	jsPubOptions po;
+	natsStatus s = NATS_OK;
+	int up = atomic_load(&_connected), left = budget_ms;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (_js) {
+		nats_dl.jsPubOptions_Init(&po);
+		po.MaxWait = up ? budget_ms : 1;
+		s = nats_dl.js_PublishAsyncComplete(_js, &po);
+	}
+	if (s == NATS_OK && up) {
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		left -= (int)((t1.tv_sec - t0.tv_sec) * 1000 +
+			(t1.tv_nsec - t0.tv_nsec) / 1000000);
+		s = nats_dl.natsConnection_FlushTimeout(_nc, left > 0 ? left : 1);
+	}
+	if (s != NATS_OK)
+		LM_WARN("NATS pool: shutdown: not everything published was "
+			"confirmed by the server within %d ms (%s): messages may be "
+			"lost.  Raise drain_timeout_ms if the server is slow.\n",
+			up ? budget_ms : 0, nats_dl.natsStatus_GetText(s));
+}
+
+/* 0 would be "wait for ever" to libnats */
+static int pool_drain_budget(void)
+{
+	return nats_pool_drain_timeout_ms > 0 ? nats_pool_drain_timeout_ms : 5000;
+}
+
+/* The end of a worker: it leaves through exit() (rpc_process_terminate(), the
+ * core's SIGTERM handler), and no module callback runs in it. */
+void nats_pool_at_exit(void)
+{
+	sigset_t blocked;
+	int budget = pool_drain_budget();
+
+	/* a process forked by this one has the handles, not the threads */
+	if (!_nc || _nc_pid != getpid() || atomic_load(&_closed))
+		return;
+	/* exit() from inside the SIGTERM handler, which blocks that signal:
+	 * the code it interrupted may hold a libnats lock */
+	if (pthread_sigmask(SIG_SETMASK, NULL, &blocked) != 0 ||
+			sigismember(&blocked, SIGTERM))
+		return;
+	pool_flush(budget < POOL_EXIT_FLUSH_MAX_MS ? budget :
+		POOL_EXIT_FLUSH_MAX_MS);
+}
+
 natsConnection *nats_pool_get(void)
 {
 	natsOptions *opts = NULL;
@@ -1708,6 +1768,16 @@ natsConnection *nats_pool_get(void)
 	}
 
 	nats_dl.natsOptions_Destroy(opts);
+
+	/* the attendant (process_no 0) has mod_destroy */
+	_nc_pid = getpid();
+	if (process_no != 0 && !_atexit_registered) {
+		if (atexit(nats_pool_at_exit) == 0)
+			_atexit_registered = 1;
+		else
+			LM_WARN("NATS pool: atexit failed: messages published just "
+				"before the shutdown can be lost\n");
+	}
 
 	/* Degraded start: skip the connected bookkeeping -- the
 	 * first-connect callback handles it when the broker appears. */
@@ -2050,19 +2120,11 @@ static void pool_prefork_teardown(void)
  * threads may still be running when we enter this function:
  *
  * 1. KV handles destroyed first — they depend on _js.
- * 2. JetStream context destroyed — it depends on _nc.
- * 3. Connection drained THEN destroyed — nats_dl.natsConnection_Drain() flushes
- *    pending messages and waits for in-flight operations to complete
- *    before closing.  This ensures the I/O threads finish their work
- *    before we destroy the connection.  Without draining first,
- *    nats_dl.natsConnection_Destroy() would tear down the socket while I/O
- *    threads may still be reading/writing, causing races.
+ * 2. Flush: the JetStream acks, then what the server has yet to read
+ *    (pool_flush()).  natsConnection_DrainTimeout() is no help: it returns
+ *    at once and drains in the background.
+ * 3. JetStream context destroyed — it depends on _nc — then the connection.
  * 4. Shared config freed last — it's SHM, no thread dependency.
- *
- * Note: Even with this ordering, there is a small window where
- * callbacks could fire between the drain completing and the destroy
- * call.  In practice this is harmless because the callbacks only
- * set atomic flags and call write(), which are idempotent.
  *
  * Thread safety: Must only be called from OpenSIPS process context
  * during shutdown (mod_destroy).
@@ -2108,43 +2170,17 @@ void nats_pool_destroy(void)
 	}
 	_kv_cache_cnt = 0;
 
-	/* Step 2: Destroy JetStream context (depends on _nc).  First wait
-	 * (bounded) for outstanding async publishes to be acked, so events
-	 * published just before shutdown are not silently abandoned when the
-	 * JS context is torn down. */
+	/* Step 2: Flush */
+	if (_nc)
+		pool_flush(pool_drain_budget());
+
+	/* Step 3: Destroy the JetStream context, then the connection */
+	atomic_store(&_closing, 1);
 	if (_js) {
-		jsPubOptions po;
-		int budget_ms = nats_pool_drain_timeout_ms > 0
-			? nats_pool_drain_timeout_ms : 5000;
-		nats_dl.jsPubOptions_Init(&po);
-		po.MaxWait = budget_ms;
-		(void)nats_dl.js_PublishAsyncComplete(_js, &po);
 		nats_dl.jsCtx_Destroy(_js);
 		_js = NULL;
 	}
-
-	/* Step 3: Drain then destroy connection.
-	 * Drain flushes pending publishes, waits for acks, then closes.
-	 * Use DrainTimeout with an explicit bound (nats_pool_drain_timeout_ms,
-	 * default 5 s, modparam-tunable per loaded module) so we don't
-	 * hang mod_destroy if the broker is unreachable.  Log non-OK
-	 * with the configured budget so an operator investigating
-	 * ack-loss has both a fingerprint and a hint at which knob to
-	 * raise, then proceed to Destroy regardless -- shutdown must
-	 * complete. */
 	if (_nc) {
-		int budget_ms = nats_pool_drain_timeout_ms > 0
-			? nats_pool_drain_timeout_ms : 5000;
-		natsStatus ds = nats_dl.natsConnection_DrainTimeout(_nc, budget_ms);
-		if (ds != NATS_OK) {
-			LM_WARN("NATS pool: connection drain returned %s "
-				"after %d ms; in-flight JetStream publishes "
-				"may not have acked before destroy.  Raise "
-				"drain_timeout_ms (event_nats or "
-				"cachedb_nats) if you "
-				"are seeing ack loss on shutdown.\n",
-				nats_dl.natsStatus_GetText(ds), budget_ms);
-		}
 		nats_dl.natsConnection_Destroy(_nc);
 		_nc = NULL;
 	}

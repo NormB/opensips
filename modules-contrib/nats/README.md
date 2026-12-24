@@ -132,7 +132,7 @@ At startup OpenSIPS logs which libnats it loaded, and each process logs
 when it has connected:
 
 ```text title="Startup log"
-INFO:nats:nats_dl_load: nats_dl: loaded 'libnats.so'; 134 libnats symbols resolved
+INFO:nats:nats_dl_load: nats_dl: loaded 'libnats.so'; 144 libnats symbols resolved
 INFO:nats:pool_register: NATS pool: registered by 'event_nats' with 1 server(s), TLS=no, reconnect_wait=2000ms, max_reconnect=60
 INFO:nats:nats_pool_get: NATS pool: connected to nats://127.0.0.1:4222 (1 server(s) configured)
 ```
@@ -591,11 +591,24 @@ modparam("nats", "reconnect_buf_size", 33554432)
 #### drain_timeout_ms (integer)
 
 
-Shutdown drain timeout, in milliseconds.  When OpenSIPS shuts down,
-every NATS connection is drained so in-flight publish acks land on the
-broker before the process exits; this parameter caps how long that
-drain may block per connection.  Cross-DC deployments with high broker
-round-trip latency may need a larger budget.
+Shutdown drain timeout, in milliseconds.  When OpenSIPS stops, every
+process waits for what it has published: for the JetStream acks first,
+then until the server has got the rest.  This parameter is the longest
+wait of a process, for both together.  A process that is not connected does
+not wait.  What is not confirmed in time is logged as a warning.
+
+
+OpenSIPS kills the processes that are still there after 5 seconds, so a
+process waits 4000 ms at most; a larger value, set explicitly, gives a
+warning.  `0` means the default.
+
+
+The processes wait at the same time, not one after the other.  The main
+process waits after them, for what it has written itself during the stop
+(the B2B modules store their calls then), up to the full value.  With a
+server that does not answer, a stop can so take 4 seconds plus this value,
+plus the time of those writes.  Keep that below the stop time of a
+container (10 seconds by default in Docker).
 
 
 *event_nats* and *cachedb_nats* accept the same parameter and pass it
@@ -608,7 +621,7 @@ after that the largest value wins.  A negative value refuses startup.
 
 ```opensips title="Set drain_timeout_ms parameter"
 ...
-modparam("nats", "drain_timeout_ms", 15000)
+modparam("nats", "drain_timeout_ms", 2000)
 ...
 ```
 

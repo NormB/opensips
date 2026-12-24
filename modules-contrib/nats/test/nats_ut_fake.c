@@ -73,6 +73,17 @@ static natsStatus f_DisconnectedCB(natsOptions *o, natsConnectionHandler cb,
 static natsStatus f_ReconnectedCB(natsOptions *o, natsConnectionHandler cb,
 	void *cl)
 { (void)o; (void)cl; nf.reconnected_cb = cb; return NATS_OK; }
+static natsStatus f_ClosedCB(natsOptions *o, natsConnectionHandler cb, void *cl)
+{ (void)o; (void)cl; nf.closed_cb = cb; return NATS_OK; }
+static natsStatus f_ErrorHandler(natsOptions *o, natsErrHandler cb, void *cl)
+{ (void)o; (void)cl; nf.error_cb = cb; return NATS_OK; }
+static natsStatus f_IgnoreAuthErrorAbort(natsOptions *o, bool v)
+{ (void)o; nf.last_ignore_auth = v ? 1 : 0; return nf.ignore_auth_status; }
+static natsStatus f_ReconnectOnProtocolError(natsOptions *o, bool v)
+{ (void)o; nf.last_reconnect_on_error = v ? 1 : 0; return NATS_OK; }
+static natsStatus f_ReadLastError(natsConnection *nc, char *buf, size_t n)
+{ (void)nc; snprintf(buf, n, "%s", nf.last_error ? nf.last_error : "");
+  return NATS_OK; }
 static natsStatus f_MaxPingsOut(natsOptions *o, int v)
 { (void)o; nf.last_max_pings_out = v; return NATS_OK; }
 static natsStatus f_IgnoreAuthAbort(natsOptions *o, bool v)
@@ -128,6 +139,17 @@ static natsStatus f_NKey(natsOptions *o, const char *k, const char *f)
 { (void)o; nf.n_auth_calls++; cp(nf.a_nkey, sizeof nf.a_nkey, k);
   cp(nf.a_seed, sizeof nf.a_seed, f); return nf.auth_status; }
 
+static natsStatus f_CAFile(natsOptions *o, const char *f)
+{ (void)o; cp(nf.tls_ca_file, sizeof nf.tls_ca_file, f); return NATS_OK; }
+static natsStatus f_CAPem(natsOptions *o, const char *t)
+{ (void)o; cp(nf.tls_ca_pem, sizeof nf.tls_ca_pem, t); return NATS_OK; }
+static natsStatus f_CertFile(natsOptions *o, const char *c, const char *k)
+{ (void)o; cp(nf.tls_cert_file, sizeof nf.tls_cert_file, c);
+  cp(nf.tls_key_file, sizeof nf.tls_key_file, k); return NATS_OK; }
+static natsStatus f_CertPem(natsOptions *o, const char *c, const char *k)
+{ (void)o; cp(nf.tls_cert_pem, sizeof nf.tls_cert_pem, c);
+  cp(nf.tls_key_pem, sizeof nf.tls_key_pem, k); return NATS_OK; }
+
 static natsStatus f_Connect(natsConnection **nc, natsOptions *o)
 {
 	(void)o;
@@ -145,9 +167,9 @@ static natsStatus f_ConnUrl(natsConnection *nc, char *buf, size_t len)
 		snprintf(buf, len, "%s", nf.connurl ? nf.connurl : "nats://fake:4222");
 	return nf.connurl_status;
 }
-static natsStatus f_DrainTimeout(natsConnection *nc, int64_t ms)
-{ (void)nc; nf.n_drain++; nf.drain_wait = ms; nf.seq_drain = ++nf.seq;
-  return NATS_OK; }
+static natsStatus f_FlushTimeout(natsConnection *nc, int64_t ms)
+{ (void)nc; nf.n_flush++; nf.flush_wait = ms; nf.seq_flush = ++nf.seq;
+  return nf.flush_status; }
 static void f_ConnDestroy(natsConnection *nc)
 { (void)nc; nf.n_conn_destroy++; nf.seq_conn_destroy = ++nf.seq; }
 
@@ -167,7 +189,7 @@ static void f_jsDestroy(jsCtx *js)
 { (void)js; nf.n_js_destroy++; nf.seq_js_destroy = ++nf.seq; }
 static natsStatus f_PubAsyncComplete(jsCtx *js, jsPubOptions *o)
 { (void)js; nf.async_complete_wait = o ? o->MaxWait : -1;
-  nf.seq_async_complete = ++nf.seq; return NATS_OK; }
+  nf.seq_async_complete = ++nf.seq; return nf.complete_status; }
 static void f_MsgDestroy(natsMsg *m)
 {
 	char *p = (char *)m;
@@ -202,10 +224,23 @@ static natsStatus f_KeyValue(kvStore **kv, jsCtx *js, const char *bucket)
 }
 static natsStatus f_CreateKeyValue(kvStore **kv, jsCtx *js, kvConfig *cfg)
 {
-	(void)js; (void)cfg;
+	(void)js;
+	nf.marker_ttl = cfg->LimitMarkerTTL;
+	if (nf.no_marker_ttl && cfg->LimitMarkerTTL)
+		return NATS_ERR;
 	*kv = (kvStore *)&kv_handles[nf.n_kv_create++ % (int)sizeof(kv_handles)];
 	return NATS_OK;
 }
+static jsStreamInfo fake_si;
+static natsStatus f_StreamInfo(jsStreamInfo **si, jsCtx *js, const char *stream,
+	jsOptions *o, jsErrCode *je)
+{
+	(void)js; (void)stream; (void)o; (void)je;
+	fake_si.Config = &nf.stream;
+	*si = &fake_si;
+	return NATS_OK;
+}
+static void f_SIDestroy(jsStreamInfo *si) { (void)si; }
 static void f_kvDestroy(kvStore *kv)
 { (void)kv; nf.n_kv_destroy++; nf.seq_kv_destroy = ++nf.seq; }
 
@@ -221,6 +256,17 @@ static void fill_table(void)
 	nats_dl.natsOptions_Destroy = f_OptDestroy;
 	nats_dl.natsOptions_SetDisconnectedCB = f_DisconnectedCB;
 	nats_dl.natsOptions_SetReconnectedCB = f_ReconnectedCB;
+	nats_dl.natsOptions_SetClosedCB = f_ClosedCB;
+	nats_dl.natsOptions_SetErrorHandler = f_ErrorHandler;
+	nats_dl.natsOptions_SetIgnoreAuthErrorAbort = f_IgnoreAuthErrorAbort;
+	nats_dl.natsOptions_SetReconnectOnProtocolError = f_ReconnectOnProtocolError;
+	nats_dl.natsConnection_ReadLastError = f_ReadLastError;
+	nats_dl.natsOptions_LoadCATrustedCertificates = f_CAFile;
+	nats_dl.natsOptions_SetCATrustedCertificates = f_CAPem;
+	nats_dl.natsOptions_LoadCertificatesChain = f_CertFile;
+	nats_dl.natsOptions_SetCertificatesChain = f_CertPem;
+	nats_dl.js_GetStreamInfo = f_StreamInfo;
+	nats_dl.jsStreamInfo_Destroy = f_SIDestroy;
 	nats_dl.natsOptions_SetMaxPingsOut = f_MaxPingsOut;
 	nats_dl.natsOptions_SetIgnoreAuthErrorAbort = f_IgnoreAuthAbort;
 	nats_dl.natsOptions_SetMaxReconnect = f_MaxReconnect;
@@ -238,7 +284,7 @@ static void fill_table(void)
 	nats_dl.natsOptions_SetNKeyFromSeed = f_NKey;
 	nats_dl.natsConnection_Connect = f_Connect;
 	nats_dl.natsConnection_GetConnectedUrl = f_ConnUrl;
-	nats_dl.natsConnection_DrainTimeout = f_DrainTimeout;
+	nats_dl.natsConnection_FlushTimeout = f_FlushTimeout;
 	nats_dl.natsConnection_Destroy = f_ConnDestroy;
 	nats_dl.jsOptions_Init = f_jsOptInit;
 	nats_dl.jsPubOptions_Init = f_PubOptInit;
@@ -261,6 +307,9 @@ static void reset_recorders(void)
 	nf.resend_status = NATS_OK;
 	nf.kv_bind_status = NATS_OK;
 	nf.connurl_status = NATS_OK;
+	nf.ignore_auth_status = NATS_OK;
+	nf.flush_status = NATS_OK;
+	nf.complete_status = NATS_OK;
 	nf.last_no_randomize = -1;
 	nf.last_reconnect_buf = -1;
 	nf.last_secure = -1;

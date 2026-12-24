@@ -388,16 +388,10 @@ int nats_pool_should_init(int rank);
 #endif
 
 /*
- * Drain timeout for the shutdown drain in nats_pool_destroy(), in
- * milliseconds.
- *
- * Each module loaded against modules-contrib/nats may override this from its own
- * mod_init (e.g. via a modparam) to tune how long shutdown waits for
- * outstanding NATS publishes — including JetStream async-pub acks —
- * to flush before destroying the connection.  The default of 5000 ms
- * is appropriate for low-latency local brokers; deployments hitting
- * a remote broker over higher-latency links may want to raise this
- * to avoid silent drops on shutdown.
+ * How long, in milliseconds, a process waits at shutdown until the server
+ * has got what it published, the JetStream acks included.  A process that
+ * the core ends waits less than GRACEFUL_SHUTDOWN_TIMEOUT whatever is set
+ * (nats_pool_at_exit()).
  *
  * Read from any thread; write only from mod_init (pre-fork, single-
  * threaded), so no synchronization is required.
@@ -431,6 +425,11 @@ static inline int nats_pool_drain_timeout_decide(int current_ms,
  * sr_module.h include that the standalone lib unit-tests cannot satisfy. */
 #ifndef NATS_POOL_NO_PROTOTYPES
 int nats_pool_drain_timeout_setter(unsigned int type, void *val);
+
+/* atexit() handler of every process with a connection, except the attendant:
+ * waits, drain_timeout_ms and less than the core's shutdown limit, for what
+ * the process published. */
+void nats_pool_at_exit(void);
 #endif
 
 /*

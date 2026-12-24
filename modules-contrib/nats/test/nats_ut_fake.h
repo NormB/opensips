@@ -38,6 +38,12 @@ struct nats_ut_fake {
 	natsStatus servers_status;     /* of natsOptions_SetServers */
 	natsStatus resend_status;      /* of js_PublishMsgAsync */
 	natsStatus kv_bind_status;     /* of js_KeyValue */
+	natsStatus ignore_auth_status; /* of natsOptions_SetIgnoreAuthErrorAbort */
+	natsStatus flush_status;       /* of natsConnection_FlushTimeout */
+	natsStatus complete_status;    /* of js_PublishAsyncComplete */
+	const char *last_error;        /* of natsConnection_ReadLastError */
+	jsStreamConfig stream;         /* of js_GetStreamInfo */
+	int no_marker_ttl;             /* js_CreateKeyValue refuses it (< 2.11) */
 	const char *err_stack;         /* of nats_GetLastErrorStack */
 	natsStatus connurl_status;     /* of natsConnection_GetConnectedUrl;
 	                                * on an error the buffer is left alone */
@@ -54,7 +60,12 @@ struct nats_ut_fake {
 	long long last_ping_interval;
 	long long last_reconnect_wait;
 	long long last_jitter, last_jitter_tls;
-	natsConnectionHandler retry_cb, disconnected_cb, reconnected_cb;
+	natsConnectionHandler retry_cb, disconnected_cb, reconnected_cb, closed_cb;
+	natsErrHandler error_cb;
+	int last_ignore_auth, last_reconnect_on_error;
+	/* TLS: what each call was given, "" if not called */
+	char tls_ca_file[64], tls_ca_pem[128], tls_cert_file[64], tls_key_file[64],
+	    tls_cert_pem[128], tls_key_pem[128];
 	char last_servers[512];
 
 	/* credentials */
@@ -65,14 +76,15 @@ struct nats_ut_fake {
 	/* library and connection life cycle */
 	int n_open, n_close, n_connect, n_sleep;
 	long long slept_ms;
-	int n_conn_destroy, n_js_destroy, n_kv_destroy, n_drain;
+	int n_conn_destroy, n_js_destroy, n_kv_destroy, n_flush;
 	int n_kv_bind, n_kv_create;
+	long long marker_ttl;          /* kvConfig.LimitMarkerTTL */
 	/* order of the teardown calls: each takes the next number, 0 = never */
 	int seq;
-	int seq_kv_destroy, seq_async_complete, seq_js_destroy, seq_drain,
+	int seq_kv_destroy, seq_async_complete, seq_js_destroy, seq_flush,
 	    seq_conn_destroy;
 	long long async_complete_wait; /* MaxWait of js_PublishAsyncComplete */
-	long long drain_wait;          /* of natsConnection_DrainTimeout */
+	long long flush_wait;          /* of natsConnection_FlushTimeout */
 
 	/* JetStream publish acks */
 	jsPubAckHandler ack_handler;   /* the one the pool installed */

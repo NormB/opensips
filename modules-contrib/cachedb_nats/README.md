@@ -1455,12 +1455,8 @@ modparam("cachedb_nats", "index_resync_interval_secs", 300)
 #### drain_timeout_ms (integer)
 
 
-Shutdown drain timeout in milliseconds for the shared
-connection pool of the *nats* module.
-Controls how long the pool waits for
-in-flight publishes / requests to complete before
-forcibly closing connections.  Cross-DC deployments
-with high RTT may need to extend the budget.  The value is passed to
+The longest time, in milliseconds, that a process waits at shutdown
+until the server has got what it published.  The value is passed to
 the *nats* module, as its
 [drain_timeout_ms](../nats/README.md#drain_timeout_ms-integer) (also
 accepted by *event_nats*'s
