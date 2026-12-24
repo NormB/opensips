@@ -885,6 +885,8 @@ key, `cache_store`, `cache_add` and `cache_sub` with an *expires* now
 way on such a bucket: *ratelimit*, *dialog*, *dns_cache* and *sql_cacher*.
 Keys that they stored before the upgrade stay until they are written again or
 removed by hand.
+- `nats_kv_update` with revision 0 creates the key and returns -2 if it exists;
+before, it overwrote the key without a check.  A negative revision is an error.
 - `cache_raw_query` refuses words that a command does not take, such as a
 pattern after `KV KEYS`, which was ignored.
 
@@ -914,10 +916,13 @@ default) when written.  A JSON document read back that is larger than
 deeper than [json_max_depth](#json_max_depth-integer) (64 levels by
 default) or holding a NUL byte is refused: a query skips it and logs
 an error.
-- **Revisions are 32-bit in the script.**
-[nats_kv_update()](#nats_kv_updatebucket-key-value-expected_rev) compares
-against a revision truncated to 32 bits, so a compare-and-swap fails
-once a key passes revision 2 147 483 647.
+- **Revisions are 32-bit in the script.**  A revision is the number of a
+write in the whole bucket, not of the key.  After 2 147 483 647 writes to a
+bucket [nats_kv_update()](#nats_kv_updatebucket-key-value-expected_rev) cannot
+name the revisions of new values any more, and fails.
+- **An older REGISTER does not replace a newer one.**  When two nodes write
+the same contact, the one with the higher CSeq stays; a warning says that the
+other was not stored.
 - **The nats_kv_\* functions create a missing bucket** on first use,
 with this module's [kv_replicas](#kv_replicas-integer),
 [kv_history](#kv_history-integer) and [kv_ttl](#kv_ttl-integer)
@@ -1871,15 +1876,14 @@ modparam("cachedb_nats", "max_value_size", 65536)
 Life, in seconds, of the marker that each removed field of a map leaves
 in the bucket.  Reading all maps, as the B2B modules do at their start, reads
 the markers too; without a TTL they stay until the bucket's own age limit, or
-for ever: a B2B call leaves about 77.  The stream must allow per-message TTLs
-(`allow_msg_ttl`, nats-server 2.11; `nats stream edit KV_<bucket>
---allow-msg-ttl`) and rollups, as every KV bucket does.
+for ever: a B2B call leaves about 77.  A negative value refuses startup.
 
 
-The setting of the stream is not asked for.  When the server refuses a
-marker because the stream does not allow a TTL, the process logs a warning,
-writes plain deletes for 10 minutes and then tries again.  A server older than
-2.11 does not refuse it: it ignores the TTL, and the marker stays.
+The bucket must allow an expiry per key: see
+[Expiry of a key](#expiry-of-a-key) for the server version and the command.
+The process asks for that setting when it first removes a map after a connect.
+On a bucket that does not allow it the maps are removed all the same, their
+markers stay, and a warning is logged; it asks again after a minute.
 
 
 *Default value is "0" (no TTL).*
@@ -2064,9 +2068,9 @@ populates the script var with both string and integer views
 so it can drive a subsequent
 [nats_kv_update()](#nats_kv_updatebucket-key-value-expected_rev) CAS.
 NATS revisions are
-64-bit; the OpenSIPS script integer type is 32-bit.  In the
-(unrealistic) case that a key passes
-`INT_MAX` revisions the function logs a
+64-bit and count the writes to the whole bucket; the OpenSIPS script
+integer type is 32-bit.  Once a bucket has taken more than
+`INT_MAX` writes the function logs a
 warning and the truncated value will fail any
 subsequent CAS.
 
@@ -2104,7 +2108,8 @@ if (nats_kv_get("calls", "$ci", $var(state), $var(rev))) {
 
 Unconditionally writes *value* at
 *key* in *bucket*.  Any
-concurrent writer's revision is overwritten.  Use
+concurrent writer's revision is overwritten, and the key does not expire
+any more if it had an expiry.  Use
 [nats_kv_update()](#nats_kv_updatebucket-key-value-expected_rev) instead
 when you need to preserve optimistic-concurrency semantics.
 
@@ -2143,6 +2148,10 @@ if the bucket's current revision for that key equals
 it back here.
 
 
+With *expected_rev* 0 the key is created, if it does not exist.  A key that
+would expire keeps the time it has left.
+
+
 *expected_rev* accepts both a
 literal integer and a script variable (e.g.
 `$var(rev)`).  When passing a variable the
@@ -2159,7 +2168,8 @@ Meaning of the parameters is as follows:
 - *bucket* (string) - the KV bucket name.
 - *key* (string) - the key to write.
 - *value* (string) - the value to store.
-- *expected_rev* (integer) - the revision the key must currently have.
+- *expected_rev* (integer) - the revision the key must currently have; 0: the
+key must not exist.  A negative value is an error.
 
 
 Return values:

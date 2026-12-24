@@ -210,6 +210,8 @@ static void stream_tombstone(const char *k, int op)
 static struct { char subj[256]; char op[8], rollup[8]; } purge;
 static natsStatus purge_result = NATS_OK;
 static jsErrCode purge_code;
+static int takes_ttl;          /* allow_msg_ttl of the bucket */
+static int64_t max_per_key;    /* its history */
 static natsStatus fake_MsgCreate(natsMsg **m, const char *subj,
 	const char *reply, const char *data, int len)
 {
@@ -234,7 +236,7 @@ static natsStatus fake_PublishMsg(jsPubAck **pa, jsCtx *js, natsMsg *m,
 	(void)pa; (void)js; (void)m;
 	n_purge++;
 	if (strncmp(purge.subj, "$KV.b2b.", 8) || strcmp(purge.op, "PURGE") ||
-			strcmp(purge.rollup, "sub"))
+			strcmp(purge.rollup, max_per_key == 1 ? "" : "sub"))
 		return NATS_INVALID_ARG;
 	*je = purge_code;
 	if (purge_result != NATS_OK) return purge_result;
@@ -242,7 +244,6 @@ static natsStatus fake_PublishMsg(jsPubAck **pa, jsCtx *js, natsMsg *m,
 	stream_tombstone(purge.subj + 8, OP_PURGE);
 	return NATS_OK;
 }
-void cn_ut_map_ttl_retry(void);
 
 /* subject match: '*' one token, '>' one or more trailing tokens */
 static int subj_match(const char *filter, const char *key)
@@ -384,6 +385,7 @@ static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
 	const char *stream, jsOptions *o, jsErrCode *e)
 {
 	static jsClusterInfo cluster;
+	static jsStreamConfig config;
 	static jsPeerInfo peer[2], *peers[2] = { &peer[0], &peer[1] };
 	jsStreamInfo *info;
 	(void)js; (void)o; (void)e;
@@ -406,6 +408,10 @@ static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
 	cluster.ReplicasLen = 2;
 	info = calloc(1, sizeof *info);
 	info->Cluster = &cluster;
+	memset(&config, 0, sizeof config);
+	config.AllowMsgTTL = takes_ttl;
+	config.MaxMsgsPerSubject = max_per_key;
+	info->Config = &config;
 	n_info_live++;
 	*si = info;
 	return NATS_OK;
@@ -1013,10 +1019,14 @@ void cn_ut_map_ops(void)
 		nats_dl.natsMsgHeader_Set = fake_HeaderSet;
 		nats_dl.js_PublishMsg = fake_PublishMsg;
 		nats_map_marker_ttl = 10;
+		takes_ttl = 1;
+		max_per_key = 5;
+		n_info = 0;
 		set("M", 1, "GM", 2, pm);
 		ASSERT(del(NULL, "GM") == 0 && n_delete == 3 && n_purge == 3 &&
 			ttl_taken == 3 * 10000,
 			"each field and the membership purged, with a TTL in ms");
+		ASSERT(n_info == 1, "... and the bucket was asked once");
 		k.s = "M"; k.len = 1;
 		nats_cache_map_get(con, &k, &res);
 		ASSERT(res.count == 0, "... and the map is gone");
@@ -1033,20 +1043,55 @@ void cn_ut_map_ops(void)
 		purge_code = 10077;
 		ASSERT(del("M", NULL) == -1 && n_delete == 3 && n_purge == 10,
 			"another error of the server: a failure, not a refusal");
-		purge_code = 10166;
-		ASSERT(del("M", NULL) == 0 && n_delete == 5 && n_purge == 11 &&
-			!kv_find("_map.M.a")->live && !kv_find("_map.M.b")->live,
-			"a TTL refused: plain deletes, and no try for each field");
 		purge_result = NATS_OK;
 		purge_code = 0;
+
+		/* a server before 2.11 would take the purge and ignore its TTL */
+		takes_ttl = 0;
+		ncon.key_ttl = 0;
+		n_info = 0;
+		ASSERT(del("M", NULL) == 0 && n_delete == 5 && n_purge == 10 &&
+			!kv_find("_map.M.a")->live && !kv_find("_map.M.b")->live,
+			"a bucket without allow_msg_ttl: plain deletes");
+		ASSERT(n_info == 1, "... asked once, not for each field");
+		ASSERT(strstr(cn_ut_fake_log(), "nats kv edit b2b --marker-ttl 1s") != NULL,
+			"... and a warning with the command for a history over 1");
+		takes_ttl = 1;
+		max_per_key = 1;
+		ncon.key_ttl = 0;
 		set("M", 1, NULL, 2, pm);
-		ASSERT(del("M", NULL) == 0 && n_delete == 7 && n_purge == 11,
-			"... for a while");
-		cn_ut_map_ttl_retry();
-		set("M", 1, NULL, 2, pm);
-		ASSERT(del("M", NULL) == 0 && n_delete == 7 && n_purge == 13,
-			"... then with a TTL again");
+		ASSERT(del("M", NULL) == 0 && n_delete == 5 && n_purge == 12,
+			"a history of 1: purged with a TTL, without the rollup");
 		nats_map_marker_ttl = 0;
+	}
+
+	diag("map_set: the options of a pair:");
+	{
+		const char *pu[] = { "s:a=1", "s:b=2" };
+		str kk = { "KU", 2 };
+		cdb_dict_t d;
+		cdb_pair_t *p;
+
+		set("KU", 2, NULL, 2, pu);
+		mk_pairs(&d, 1, pu);
+		p = list_entry(d.next, cdb_pair_t, list);
+		p->unset = 1;
+		ASSERT(nats_cache_map_set(con, &kk, NULL, &d) == 0 &&
+			!kv_find("_map.KU.a")->live && kv_find("_map.KU.b")->live,
+			"unset removes the field, and only that one");
+		p->unset = 0;
+		p->ttl = 30;
+		ASSERT(nats_cache_map_set(con, &kk, NULL, &d) == -1 &&
+			!kv_find("_map.KU.a")->live,
+			"a TTL is refused, nothing is stored for ever");
+		p->ttl = 0;
+		p->subkey.s = "x";
+		p->subkey.len = 1;
+		ASSERT(nats_cache_map_set(con, &kk, NULL, &d) == -1 &&
+			!kv_find("_map.KU.a")->live,
+			"a subkey is refused, the field is not overwritten");
+		free_pairs(&d);
+		del("KU", NULL);
 	}
 
 	diag("bad calls:");

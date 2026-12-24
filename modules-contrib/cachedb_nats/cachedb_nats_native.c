@@ -503,8 +503,39 @@ int w_nats_kv_put(struct sip_msg *msg, str *bucket, str *key, str *value)
 	return 1;
 }
 
+/* The connection record of nats_kv_update() for a bucket: it remembers whether
+ * the bucket takes an expiry per key.  One per bucket and process, kept. */
+static nats_cachedb_con *kv_script_con(const char *bucket)
+{
+	static struct script_con {
+		nats_cachedb_con con;
+		struct script_con *next;
+	} *cons;
+	struct script_con *c;
+
+	for (c = cons; c; c = c->next)
+		if (!strcmp(c->con.bucket_buf, bucket))
+			return &c->con;
+	if (strlen(bucket) >= sizeof c->con.bucket_buf) {
+		LM_ERR("bucket name too long: '%s'\n", bucket);
+		return NULL;
+	}
+	c = pkg_malloc(sizeof *c);
+	if (!c) {
+		LM_ERR("no more pkg memory\n");
+		return NULL;
+	}
+	memset(c, 0, sizeof *c);
+	strcpy(c->con.bucket_buf, bucket);
+	c->con.bucket_name = c->con.bucket_buf;
+	c->next = cons;
+	cons = c;
+	return &c->con;
+}
+
 /**
- * Conditional (CAS) write to KV store.
+ * Conditional (CAS) write to KV store.  The key keeps the time it has left;
+ * with revision 0 it must not exist.
  *
  * Script usage:
  *   nats_kv_get("opensips", "key", $var(val), $var(rev));
@@ -520,14 +551,19 @@ int w_nats_kv_put(struct sip_msg *msg, str *bucket, str *key, str *value)
 int w_nats_kv_update(struct sip_msg *msg, str *bucket, str *key,
                      str *value, int *expected_rev)
 {
-	kvStore *kv;
+	nats_cachedb_con *ncon;
 	uint64_t new_rev = 0;
+	int64_t left = 0;
 	char bucket_buf[NATS_NATIVE_KEY_BUF];
 	char key_buf[NATS_NATIVE_KEY_BUF];
 	int rc;
 
 	if (!bucket || !key || !value || !expected_rev) {
 		LM_ERR("null parameter\n");
+		return -1;
+	}
+	if (*expected_rev < 0) {
+		LM_ERR("nats_kv_update: %d is no revision\n", *expected_rev);
 		return -1;
 	}
 	if (validate_kv_key(key) < 0)
@@ -538,24 +574,40 @@ int w_nats_kv_update(struct sip_msg *msg, str *bucket, str *key,
 	if (nats_str_to_buf(key, key_buf, sizeof(key_buf)) < 0)
 		return -1;
 
-	/* Fast-fail when the broker is down: nats_pool_get_kv() + kvStore_*
-	 * on a disconnected pool blocks the SIP worker and can hit cnats's
-	 * "free(): invalid pointer" reconnect race.  Checked BEFORE the value
-	 * copy — a bare return after the copy would
-	 * leak the heap buffer on every call for the whole outage. */
-	if (!nats_pool_is_connected()) {
-		nats_cdb_disconnected_warn("KV operation");
-		LM_DBG("NATS disconnected — KV operation deferred (fast-fail)\n");
+	/* fails fast when the broker is down */
+	ncon = kv_script_con(bucket_buf[0] ? bucket_buf : kv_bucket);
+	if (!ncon || nats_con_refresh_kv(ncon) < 0)
 		return -1;
-	}
 
-	kv = nats_pool_get_kv(bucket_buf[0] ? bucket_buf : kv_bucket,
-		kv_replicas, kv_history, (int64_t)kv_ttl);
-	if (!kv) {
-		LM_ERR("failed to get KV store for bucket '%s'\n",
-			bucket_buf[0] ? bucket_buf : kv_bucket);
-		rc = -1;
-		goto out;
+	/* a write without a TTL would clear the expiry of the key */
+	if (*expected_rev > 0) {
+		rc = nats_con_key_ttl(ncon, 0);
+		if (rc > 0)
+			rc = nats_key_ttl_left(ncon, key_buf, (uint64_t)*expected_rev,
+				&left);
+		if (rc) {
+			LM_DBG("'%s' is not at revision %d, or no answer (%d)\n",
+				key_buf, *expected_rev, rc);
+			return rc > 0 ? -2 : -1;
+		}
+	}
+	if (left > 0) {
+		jsErrCode je;
+		natsStatus s = nats_put_expiring(ncon, key_buf,
+			(value->s && value->len > 0) ? value->s : NULL,
+			value->len > 0 ? value->len : 0, left,
+			(uint64_t)*expected_rev, &new_rev, &je);
+
+		if (s != NATS_OK && je == 10071)
+			return -2;
+		if (s != NATS_OK) {
+			char _rk[NATS_REDACT_KEY_BUF];
+			nats_redact_key(key_buf, _rk, sizeof(_rk));
+			LM_ERR("kv update CAS failed for '%s': %s (jsErrCode %d)\n",
+				_rk, NATS_ERR_TEXT(s), je);
+			return -1;
+		}
+		return 1;
 	}
 
 	/* Route the CAS through nats_kv_put_row (js_PublishMsg with
@@ -566,17 +618,28 @@ int w_nats_kv_update(struct sip_msg *msg, str *bucket, str *key,
 	 * (10071 -> TTL_RETRY -> -2, the caller re-reads and retries) from a
 	 * generic/transient failure (-1, not retryable).  The old path collapsed
 	 * every NATS_ERR into -2, so a script CAS loop could spin on a
-	 * non-retryable error.  got_entry=1: an existing row updated at rev. */
+	 * non-retryable error.  Revision 0: created, if there is no such key. */
 	{
 		jsCtx *js = nats_pool_get_js();
 		/* the value rides (ptr,len) into the CAS write
 		 * uncopied -- nats_kv_put_row is length-aware end to end. */
-		enum ttl_outcome o = nats_kv_put_row(js, kv,
-			bucket_buf[0] ? bucket_buf : kv_bucket, key_buf,
+		enum ttl_outcome o = nats_kv_put_row(js, ncon->kv,
+			ncon->bucket_name, key_buf,
 			(value->s && value->len > 0) ? value->s : NULL,
 			value->len > 0 ? value->len : 0,
-			/*got_entry=*/1, (uint64_t)*expected_rev, &new_rev);
+			/*got_entry=*/*expected_rev > 0, (uint64_t)*expected_rev,
+			&new_rev);
 
+		/* libnats gives one status for a key that exists and for any other
+		 * refusal of the server */
+		if (o == TTL_RETRY && *expected_rev == 0) {
+			kvEntry *e = NULL;
+
+			if (nats_dl.kvStore_Get(&e, ncon->kv, key_buf) == NATS_OK)
+				nats_dl.kvEntry_Destroy(e);
+			else
+				o = TTL_FAIL_SAVE;
+		}
 		if (o == TTL_RETRY) {
 			LM_DBG("CAS mismatch for '%s' (expected rev %d)\n",
 				key_buf, *expected_rev);
@@ -1547,25 +1610,13 @@ done:
 	return rc;
 }
 
-/* the server's code for a message TTL that the stream does not allow
- * (JSMessageTTLDisabledErr) */
-#define NATS_JS_TTL_DISABLED   10166
-/* plain deletes for so long after that answer, in seconds */
-#define NATS_MAP_TTL_RETRY     600
-
 /* map_delete_key() — delete one key of a map or group.
  *
  * The marker of a plain delete stays in a bucket without an age limit, and
  * every listing of all maps reads it.  With map_marker_ttl the server removes
  * the marker.  It is written as a purge, which drops the key's history: at
  * the end of the marker of a delete the value before it would be the last one
- * again.
- *
- * Whether the stream takes a TTL is not asked, as that would cost a request
- * after each reconnect, but learned from its refusal.  Published here and not
- * with kvStore_Purge(), which does not give the server's code. */
-static unsigned int map_ttl_refused_until;   /* get_ticks(), this process */
-
+ * again.  Without the TTL the key is deleted all the same. */
 static natsStatus map_delete_key(nats_cachedb_con *ncon, const char *key)
 {
 	char subj[NATS_MAP_KEY_BUF + 160];
@@ -1574,9 +1625,24 @@ static natsStatus map_delete_key(nats_cachedb_con *ncon, const char *key)
 	jsErrCode je = 0;
 	jsPubOptions o;
 	natsStatus s;
+	int ttl;
 
-	if (nats_map_marker_ttl <= 0 || get_ticks() < map_ttl_refused_until)
+	if (nats_map_marker_ttl <= 0)
 		return nats_dl.kvStore_Delete(ncon->kv, key);
+	ttl = nats_con_key_ttl(ncon, 0);
+	if (ttl <= 0) {
+		static time_t rl;
+
+		if (ttl == 0 && nats_rl_pass(&rl, time(NULL), 600))
+			LM_WARN("bucket '%s' takes no delete marker with a TTL "
+				"(map_marker_ttl): the markers of removed maps stay.  It "
+				"needs nats-server 2.11 or later and: nats kv edit %s "
+				"--marker-ttl %s (repeats suppressed for 10 min)\n",
+				ncon->bucket_name, ncon->bucket_name,
+				NATS_MARKER_TTL(ncon));
+		return nats_dl.kvStore_Delete(ncon->kv, key);
+	}
+	nats_key_ttl_check_min(ncon, nats_map_marker_ttl);
 
 	if (nats_kv_key_to_subject(ncon->bucket_name, key, subj, sizeof subj) < 0)
 		return NATS_INVALID_SUBJECT;
@@ -1584,7 +1650,7 @@ static natsStatus map_delete_key(nats_cachedb_con *ncon, const char *key)
 	if (s != NATS_OK)
 		return s;
 	s = nats_dl.natsMsgHeader_Set(m, NATS_KV_OP_HDR, NATS_KV_OP_PURGE);
-	if (s == NATS_OK)
+	if (s == NATS_OK && !ncon->one_msg)
 		s = nats_dl.natsMsgHeader_Set(m, "Nats-Rollup", "sub");
 	if (s == NATS_OK) {
 		nats_dl.jsPubOptions_Init(&o);
@@ -1593,19 +1659,8 @@ static natsStatus map_delete_key(nats_cachedb_con *ncon, const char *key)
 		nats_dl.jsPubAck_Destroy(pa);
 	}
 	nats_dl.natsMsg_Destroy(m);
-	if (s == NATS_OK || je != NATS_JS_TTL_DISABLED)
-		return s;
-
-	LM_WARN("bucket '%s' takes no delete marker with a TTL (allow_msg_ttl of "
-		"its stream is off): for %d min the markers of removed maps stay\n",
-		ncon->bucket_name, NATS_MAP_TTL_RETRY / 60);
-	map_ttl_refused_until = get_ticks() + NATS_MAP_TTL_RETRY;
-	return nats_dl.kvStore_Delete(ncon->kv, key);
+	return s;
 }
-
-#ifdef UNIT_TESTS
-void cn_ut_map_ttl_retry(void) { map_ttl_refused_until = 0; }
-#endif
 
 /* map_delete_keys() — delete every key matching filter. */
 static int map_delete_keys(nats_cachedb_con *ncon, const char *filter)
@@ -2173,6 +2228,14 @@ int nats_cache_map_set(cachedb_con *con, const str *key, const str *subkey,
 			LM_ERR("map_set: empty field name\n");
 			return -1;
 		}
+		if (pair->subkey.len > 0 || pair->ttl) {
+			LM_ERR("map_set: field '%.*s' has a %s, which a map field cannot "
+				"have here\n", pair->key.name.len, pair->key.name.s,
+				pair->ttl ? "TTL" : "subkey");
+			return -1;
+		}
+		if (pair->unset)
+			continue;
 		if (pair->val.type != CDB_STR && pair->val.type != CDB_INT32 &&
 				pair->val.type != CDB_NULL) {
 			LM_ERR("map_set: unsupported type %d for field '%.*s'\n",
@@ -2201,6 +2264,15 @@ int nats_cache_map_set(cachedb_con *con, const str *key, const str *subkey,
 				pair->key.name.s, pair->key.name.len, 0) < 0) {
 			LM_ERR("map_set: key or field too long\n");
 			return -1;
+		}
+		if (pair->unset) {
+			s = map_delete_key(ncon, subject);
+			if (s != NATS_OK && s != NATS_NOT_FOUND) {
+				LM_ERR("map_set: delete '%s' failed: %s\n", subject,
+					NATS_ERR_TEXT(s));
+				return -1;
+			}
+			continue;
 		}
 		val = ibuf;
 		switch (pair->val.type) {

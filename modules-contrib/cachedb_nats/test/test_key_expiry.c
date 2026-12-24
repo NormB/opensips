@@ -31,6 +31,7 @@
 
 #include "../../../cachedb/cachedb.h"
 #include "../cachedb_nats.h"
+#include "../cachedb_nats_native.h"
 
 #include "cn_ut.h"
 #include "cn_ut_fake.h"
@@ -228,8 +229,44 @@ static void counter(void)
 	cn_ut_fake_end();
 }
 
+/* nats_kv_update() on a bucket of its own: the function remembers the answer
+ * of a bucket for the life of the process */
+static void update(void)
+{
+	str b = str_init("expiring"), val = str_init("v");
+	int rev = 7;
+
+	start(1);
+	stored("x", 7, "20s", 5);
+	cf.seq[0] = '\0';
+	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == 1 &&
+		strstr(cf.seq, "publish:7,") && cf.publish_ttl >= 14000 &&
+		cf.publish_ttl <= 15000,
+		"key_expiry: nats_kv_update() keeps the time left (%lld ms)",
+		(long long)cf.publish_ttl);
+	cf.publish_status = NATS_ERR;
+	cf.publish_jerr = 10071;
+	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == -2,
+		"key_expiry: ... changed between the two requests: -2");
+	cf.publish_jerr = 10077;
+	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == -1,
+		"key_expiry: ... another refusal: -1");
+	cf.publish_status = NATS_OK;
+	cf.last_seq = 8;
+	cf.seq[0] = '\0';
+	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == -2 && !wrote(),
+		"key_expiry: ... another revision: -2, nothing written");
+	cf.last_seq = 7;
+	cf.last_ttl = NULL;
+	cf.publish_ttl = -1;
+	ok(w_nats_kv_update(NULL, &b, &key, &val, &rev) == 1 && cf.publish_ttl == 0,
+		"key_expiry: ... a key without an expiry gets none");
+	cn_ut_fake_end();
+}
+
 void cn_ut_key_expiry(void)
 {
 	store();
 	counter();
+	update();
 }

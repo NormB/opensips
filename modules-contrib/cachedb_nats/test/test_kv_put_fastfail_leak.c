@@ -180,7 +180,10 @@ void cn_ut_kv_put_fastfail_leak(void)
 	ASSERT(pkg_allocs == 0,
 		"disconnected kv_put does not even copy the value (gate first)");
 
-	/* 2. same for update */
+	/* 2. same for update; its first call for a bucket makes a record of it
+	 * that stays */
+	w_nats_kv_update(DUMMY_MSG, &bucket, &key, &smallval, &expected_rev);
+	cf.have_stream_last = 1;
 	PKG_MARK();
 	rc = w_nats_kv_update(DUMMY_MSG, &bucket, &key, &bigval, &expected_rev);
 	ASSERT(rc == -1, "disconnected kv_update returns -1");

@@ -161,6 +161,7 @@ void cn_ut_row_write(void)
 		int er = 5;
 
 		cn_ut_fake_begin();
+		cf.have_stream_last = 1;     /* a bucket without an expiry per key */
 		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == 1 && cf.expect_last_seq == 5,
 			"row_write: kv_update committed -> 1, published at the expected revision");
 		cf.publish_status = NATS_ERR;
@@ -175,6 +176,26 @@ void cn_ut_row_write(void)
 		cf.seq[0] = '\0';
 		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -1 && strstr(cf.seq, "publish") == NULL,
 			"row_write: kv_update disconnected -> -1, nothing written");
+		cf.connected = 1;
+
+		er = 0;
+		cf.seq[0] = '\0';
+		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == 1 &&
+			strstr(cf.seq, "create:call.1.state,") && !strstr(cf.seq, "publish"),
+			"row_write: kv_update at revision 0 creates the key (%s)", cf.seq);
+		cf.create_status = NATS_ERR;
+		cf.get.status = NATS_OK;
+		cf.get.val = "x";
+		cf.get.val_len = 1;
+		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -2,
+			"row_write: ... -2 if it exists");
+		cf.get.status = NATS_NOT_FOUND;
+		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -1,
+			"row_write: ... -1 if the server refuses it for another reason");
+		er = -1;
+		cf.seq[0] = '\0';
+		ok(w_nats_kv_update(NULL, &b, &k, &v, &er) == -1 && cf.seq[0] == '\0',
+			"row_write: a negative revision is refused, not written blind");
 		cn_ut_fake_end();
 	}
 
