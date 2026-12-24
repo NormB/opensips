@@ -72,6 +72,18 @@ static int s_missing_bucket_created(void)
 		&& nf.n_kv_create == 1;
 }
 
+static int s_no_answer_not_created(void)
+{
+	nf.kv_bind_status = NATS_TIMEOUT;
+	if (!open_js() || nats_pool_get_kv("users", 3, 5, 60) != NULL
+	    || nf.n_kv_create != 0)
+		return 0;
+	/* and bound as soon as the servers answer */
+	nf.kv_bind_status = NATS_OK;
+	return nats_pool_get_kv("users", 3, 5, 60) != NULL
+		&& nf.n_kv_create == 0;
+}
+
 static int s_cache_full_refused_not_leaked(void)
 {
 	int i;
@@ -170,6 +182,8 @@ void nats_ut_pool_kv_cache(void)
 		s_bound_once);
 	nats_ut_run("a bucket that does not exist is created, then cached",
 		s_missing_bucket_created);
+	nats_ut_run("a bucket is not created because the bind got no answer",
+		s_no_answer_not_created);
 	nats_ut_run("17th bucket: its handle is destroyed and the call refused",
 		s_cache_full_refused_not_leaked);
 	nats_ut_run("after a reconnect the handles are destroyed and bound again",

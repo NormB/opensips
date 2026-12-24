@@ -1752,7 +1752,14 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 
 	/* Try to bind to existing bucket on the server first */
 	s = nats_dl.js_KeyValue(&kv, _js, bucket);
-	if (s != NATS_OK) {
+	if (s != NATS_OK && s != NATS_NOT_FOUND) {
+		/* No answer, as while the servers elect a leader.  To ask for a new
+		 * bucket now would only wait for the timeout a second time. */
+		LM_ERR("NATS pool: KV bucket '%s' cannot be bound: %s\n",
+			bucket, NATS_ERR_TEXT(s));
+		return NULL;
+	}
+	if (s == NATS_NOT_FOUND) {
 		/* Bucket does not exist on server — create it */
 		LM_DBG("NATS pool: KV bucket '%s' not found, creating\n",
 			bucket);
