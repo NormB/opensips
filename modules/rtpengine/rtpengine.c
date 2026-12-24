@@ -331,6 +331,7 @@ static int set_rtpengine_set_f(struct sip_msg * msg, rtpe_set_link_t *set_param)
 static int set_rtpengine_set_from_avp(struct sip_msg *msg);
 static struct rtpe_set * select_rtpe_set(int id_set);
 static struct rtpe_node *select_rtpe_node(str, struct rtpe_set *, struct rtpe_ignore_node *);
+static inline struct rtpe_set *get_default_rtpe_set(void);
 static struct rtpe_node *lookup_rtpe_node(struct rtpe_set * rtpe_list, str *rtpe_url);
 static void free_rtpe_set(int);
 static void free_rtpe_node(struct rtpe_set *, str *);
@@ -2148,8 +2149,10 @@ static void disconnect_rtpe_socket(int idx)
 
 static void mod_destroy(void)
 {
-	if (default_rtpe_set)
+	if (default_rtpe_set) {
 		shm_free(default_rtpe_set);
+		default_rtpe_set = NULL;
+	}
 
 	if(!rtpe_set_list || *rtpe_set_list == NULL)
 		return;
@@ -2953,7 +2956,7 @@ static bencode_item_t *rtpe_function_call(bencode_buffer_t *bencbuf, struct sip_
 	/*** set can be passed into this routine. If it is NULL, then attempt to determine it. ***/
 	if (!set) {
 		if ((set=rtpe_ctx_set_get())==NULL)
-			set = *default_rtpe_set;
+			set = get_default_rtpe_set();
 	}
 
 	/*** If the spvar "sock_var" has been specified, parse it into a (socket_val) STR variable ***/
@@ -3926,7 +3929,7 @@ static int rtpe_function_call_async(struct sip_msg *msg, async_ctx *ctx, str *fl
 
 	/*** send it out ***/
 	if ( (set=rtpe_ctx_set_get())==NULL )
-		set = *default_rtpe_set;
+		set = get_default_rtpe_set();
 
 	RTPE_START_READ();
 
@@ -5357,6 +5360,12 @@ static str *rtpengine_get_call_flags(struct rtp_relay_session *sess,
 #undef RTPE_APPEND_STR
 #undef RTPE_APPEND_STRP
 
+/* NULL once the module is destroyed */
+static inline struct rtpe_set *get_default_rtpe_set(void)
+{
+	return default_rtpe_set ? *default_rtpe_set : NULL;
+}
+
 static inline struct rtpe_set *rtpengine_get_set(int set)
 {
 	struct rtpe_set* rset;
@@ -5365,10 +5374,10 @@ static inline struct rtpe_set *rtpengine_get_set(int set)
 		if (!rset) {
 			LM_WARN("RTPEngine set %d\n not available! Using default %d...\n",
 					set, DEFAULT_RTPE_SET_ID);
-			rset = *default_rtpe_set;
+			rset = get_default_rtpe_set();
 		}
 	} else {
-		rset = *default_rtpe_set;
+		rset = get_default_rtpe_set();
 	}
 	return rset;
 }
