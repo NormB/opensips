@@ -119,28 +119,19 @@ int lcache_htable_insert(cachedb_con *con,str* attr, str* value, int expires)
 	return _lcache_htable_insert(cache_col, attr, value, expires, 0);
 }
 
-int _lcache_htable_insert(lcache_col_t *cache_col, str* attr, str* value,
-	int expires, int isrepl)
+static lcache_entry_t *lcache_new_entry(lcache_col_t *cache_col, str *attr,
+	str *value, int expires)
 {
-	lcache_entry_t* me, *it;
-	int hash_code;
-	int size;
-	struct timeval start;
-	lcache_t* cache_htable;
-
-	cache_htable = cache_col->col_htable->htable;
-
-	size= sizeof(lcache_entry_t) + attr->len + value->len;
+	lcache_entry_t *me;
+	int size= sizeof(lcache_entry_t) + attr->len + value->len;
 
 	me = (lcache_entry_t*)func_malloc(cache_col->malloc, size);
 	if(me == NULL)
 	{
 		LM_ERR("no more shared memory\n");
-		return -1;
+		return NULL;
 	}
 	memset(me, 0, size);
-
-	start_expire_timer(start,local_exec_threshold);
 
 	me->attr.s = (char*)me + (sizeof(lcache_entry_t));
 	memcpy(me->attr.s, attr->s, attr->len);
@@ -153,6 +144,25 @@ int _lcache_htable_insert(lcache_col_t *cache_col, str* attr, str* value,
 		me->expires = get_ticks() + expires;
 		me->ttl = expires;
 	}
+
+	return me;
+}
+
+int _lcache_htable_insert(lcache_col_t *cache_col, str* attr, str* value,
+	int expires, int isrepl)
+{
+	lcache_entry_t* me, *it;
+	int hash_code;
+	struct timeval start;
+	lcache_t* cache_htable;
+
+	cache_htable = cache_col->col_htable->htable;
+
+	me = lcache_new_entry(cache_col, attr, value, expires);
+	if (me == NULL)
+		return -1;
+
+	start_expire_timer(start,local_exec_threshold);
 
 	if (isrepl)
 		me->synced = 1;
@@ -288,24 +298,7 @@ int lcache_htable_add(cachedb_con *con,str *attr,int val,int expires,int *new_va
 					cache_htable[hash_code].entries = it->next;
 
 				func_free(cache_col->free, it);
-				lock_release(&cache_htable[hash_code].lock);
-
-				ins_val.s = sint2str(val,&ins_val.len);
-				if (lcache_htable_insert(con,attr,&ins_val,expires) < 0) {
-					LM_ERR("failed to insert value\n");
-					_stop_expire_timer(start,local_exec_threshold,
-						"cachedb_local add",attr->s,attr->len,0,
-						cdb_slow_queries, cdb_total_queries);
-					return -1;
-				}
-
-				if (new_val)
-					*new_val = val;
-
-				_stop_expire_timer(start,local_exec_threshold,
-					"cachedb_local add",attr->s,attr->len,0,
-					cdb_slow_queries, cdb_total_queries);
-				return 0;
+				break;
 			}
 
 			/* found our valid entry */
@@ -358,17 +351,24 @@ int lcache_htable_add(cachedb_con *con,str *attr,int val,int expires,int *new_va
 		it = it->next;
 	}
 
-	lock_release(&cache_htable[hash_code].lock);
-
-	/* not found */
+	/* not found: added under the same lock, so of two processes that add at
+	 * once the second one finds the entry of the first */
 	ins_val.s = sint2str(val,&ins_val.len);
-	if (lcache_htable_insert(con,attr,&ins_val,expires) < 0) {
+	it = lcache_new_entry(cache_col, attr, &ins_val, expires);
+	if (it == NULL) {
 		LM_ERR("failed to insert value\n");
+		lock_release(&cache_htable[hash_code].lock);
 		_stop_expire_timer(start,local_exec_threshold,
 			"cachedb_local add",attr->s,attr->len,0,
 			cdb_slow_queries, cdb_total_queries);
 		return -1;
 	}
+	it->next = cache_htable[hash_code].entries;
+	cache_htable[hash_code].entries = it;
+	lock_release(&cache_htable[hash_code].lock);
+
+	if (cluster_id && cache_col->replicated)
+		replicate_cache_insert(&cache_col->col_name, attr, &ins_val, expires);
 
 	if (new_val)
 		*new_val = val;
