@@ -167,11 +167,10 @@ loadmodule "tls_mgm.so"
 loadmodule "tls_openssl.so"
 modparam("tls_mgm", "client_domain", "nats")
 modparam("tls_mgm", "verify_cert",   "[nats]1")
-modparam("tls_mgm", "require_cert",  "[nats]1")
 modparam("tls_mgm", "certificate",   "[nats]/etc/opensips/tls/client.pem")
 modparam("tls_mgm", "private_key",   "[nats]/etc/opensips/tls/client.key")
 modparam("tls_mgm", "ca_list",       "[nats]/etc/opensips/tls/ca.pem")
-# or a directory of .pem files:
+# also, or instead, a directory of .pem files:
 # modparam("tls_mgm", "ca_directory", "[nats]/etc/opensips/tls/ca.d/")
 
 loadmodule "nats.so"
@@ -186,12 +185,25 @@ missing piece in any of these cases:
 
 - a `tls://` URL is used and *tls_mgm* is not loaded;
 - *tls_mgm* is loaded but has no `nats` client domain;
-- the libnats in use was built without TLS.
+- the libnats in use was built without TLS;
+- the domain has a `crl_directory`, or its `tls_method` allows only
+  TLS 1.3: libnats can do neither, and the check would be missing.
 
 For a `ca_directory`, `nats_ca_dir.c` reads every `.pem` file in the
 directory in name order and passes them to libnats as one PEM bundle
 (`natsOptions_SetCATrustedCertificates`), matching OpenSSL's
-directory-lookup behaviour.
+directory-lookup behaviour.  It is used in addition to a `ca_list`; next to
+a `ca_list` the *tls_mgm* default directory is left out.  Certificates, key
+and CA list of a domain kept in a database work as those in files.
+
+Of the other settings of the domain:
+
+- the lowest version is TLS 1.2, whatever `tls_method` says; set other limits
+  on the NATS server;
+- `ciphers_list` does not apply to TLS 1.3;
+- `ec_curve` is not used, and a `certificate` without a `private_key` (or the
+  reverse) is not sent; both give a warning;
+- `require_cert` is for server domains and has no effect here.
 
 libnats does its own TLS. Which TLS library it uses is fixed when
 libnats is built, and it does not have to match the *tls_openssl* or
@@ -210,8 +222,9 @@ To check which libraries a running instance mapped:
 lsof -p "$(pgrep -o opensips)" | grep -E 'libnats|libssl|libwolfssl'
 ```
 
-*tls_mgm* certificate reloads take effect on the next reconnect.
-Switching to a different libnats build needs a restart.
+A running connection keeps the certificates it was set up with, also when
+it reconnects: `tls_mgm:reload` does not change them. Renewed certificates
+and a different libnats build need a restart of OpenSIPS.
 
 
 ### How the modules share a connection

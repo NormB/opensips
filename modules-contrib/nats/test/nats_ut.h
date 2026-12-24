@@ -44,6 +44,7 @@ void nats_ut_pool_js_ack(void);
 void nats_ut_pool_kv_cache(void);
 void nats_ut_pool_merge(void);
 void nats_ut_pool_refcount(void);
+void nats_ut_pool_tls(void);
 void nats_ut_redact_url(void);
 void nats_ut_rl(void);
 void nats_ut_server_info_redact(void);

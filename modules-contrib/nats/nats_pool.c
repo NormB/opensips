@@ -1326,6 +1326,100 @@ int nats_pool_register_default(const char *url, const char *module,
  * unit-testable independently).  This file just calls it.
  */
 
+/* tls_mgm hands out a file name, or the PEM text itself for a domain kept in
+ * a database.  Returns the text, NUL-terminated (free()), or NULL for a file
+ * name.  *oom is set when there is no memory. */
+static char *tls_pem_text(const str *v, int *oom)
+{
+	char *t = malloc(v->len + 1);
+
+	if (!t) {
+		*oom = 1;
+		return NULL;
+	}
+	memcpy(t, v->s, v->len);
+	t[v->len] = '\0';
+	if (strstr(t, "-----BEGIN"))
+		return t;
+	free(t);
+	return NULL;
+}
+
+/* The CA list of the domain, a file or PEM text. */
+static natsStatus tls_apply_ca(natsOptions *opts, const str *ca)
+{
+	int oom = 0;
+	char *pem = tls_pem_text(ca, &oom);
+	natsStatus s;
+
+	if (oom)
+		return NATS_NO_MEMORY;
+	if (!pem)
+		return nats_dl.natsOptions_LoadCATrustedCertificates(opts, ca->s);
+	s = nats_dl.natsOptions_SetCATrustedCertificates(opts, pem);
+	free(pem);
+	return s;
+}
+
+/* The client certificate and its key, each a file or PEM text. */
+static natsStatus tls_apply_cert(natsOptions *opts, const str *cert,
+	const str *key)
+{
+	int oom = 0;
+	char *cpem = tls_pem_text(cert, &oom), *kpem = tls_pem_text(key, &oom);
+	natsStatus s;
+
+	if (oom)
+		s = NATS_NO_MEMORY;
+	else if (cpem && kpem)
+		s = nats_dl.natsOptions_SetCertificatesChain(opts, cpem, kpem);
+	else if (!cpem && !kpem)
+		s = nats_dl.natsOptions_LoadCertificatesChain(opts, cert->s, key->s);
+	else
+		s = NATS_INVALID_ARG;   /* a file and a text: tls_mgm has no such */
+	free(cpem);
+	if (kpem) {
+		memset(kpem, 0, strlen(kpem));
+		free(kpem);
+	}
+	return s;
+}
+
+/* Settings of the domain that libnats has no call for: refuse those whose
+ * absence would weaken the check of the server, warn about the others. */
+static int tls_check_unused(const struct tls_domain *dom)
+{
+	int own_ca_dir = dom->ca_directory && *dom->ca_directory &&
+		strcmp(dom->ca_directory, TLS_CA_DIRECTORY) != 0;
+
+	if (dom->crl_directory && *dom->crl_directory) {
+		LM_ERR("NATS pool: the tls_mgm domain \"nats\" sets crl_directory, "
+			"which libnats does not read: put the CRL as a .pem file "
+			"into the ca_directory, or remove the setting\n");
+		return -1;
+	}
+	if (dom->method == TLS_USE_TLSv1_3) {
+		LM_ERR("NATS pool: the tls_mgm domain \"nats\" allows only TLS 1.3, "
+			"which libnats cannot enforce (it takes TLS 1.2 or later): "
+			"change tls_method and set the limit on the NATS server\n");
+		return -1;
+	}
+	if (pool_cfg->tls_warned)
+		return 0;
+	pool_cfg->tls_warned = 1;
+	if (dom->tls_ec_curve && *dom->tls_ec_curve)
+		LM_WARN("NATS pool: ec_curve of the tls_mgm domain \"nats\" is not "
+			"used\n");
+	if ((dom->cert.s && dom->cert.len > 0) != (dom->pkey.s && dom->pkey.len > 0))
+		LM_WARN("NATS pool: the tls_mgm domain \"nats\" has only one of "
+			"certificate and private_key: no client certificate is "
+			"sent\n");
+	if (own_ca_dir && dom->ca.s && dom->ca.len > 0)
+		LM_INFO("NATS pool: CA certificates from ca_list and "
+			"ca_directory\n");
+	return 0;
+}
+
 /*
  * apply_tls_from_mgm -- look up the tls_mgm "nats" client domain
  * and pass its cert / CA / key / verify / cipher settings to libnats
@@ -1366,23 +1460,32 @@ static int apply_tls_from_mgm(natsOptions *opts)
 		return -1;
 	}
 
-	/* CA: ca_list (single file) preferred; fall back to ca_directory
-	 * (concatenate all .pem in the directory).  libnats has no
-	 * directory-load API, so nats_ca_dir.c does it OpenSIPS-side. */
+	if (tls_check_unused(dom) < 0) {
+		_tls_api->release_domain(dom);
+		return -1;
+	}
+
+	/* CA: ca_list and ca_directory (concatenate all .pem in the
+	 * directory).  tls_mgm always gives a directory: next to a ca_list
+	 * its default one is not meant.  libnats has no directory-load API,
+	 * so nats_ca_dir.c does it OpenSIPS-side. */
 	/* Every natsOptions TLS call below is checked: if libnats rejects a
 	 * cert/CA/cipher (bad path, malformed PEM, ...) we must fail closed,
 	 * not connect with TLS silently downgraded (no CA pinning / no client
 	 * cert). */
 	natsStatus ts;
-	if (dom->ca.len > 0 && dom->ca.s) {
-		ts = nats_dl.natsOptions_LoadCATrustedCertificates(opts, dom->ca.s);
+	int has_ca = dom->ca.len > 0 && dom->ca.s;
+	if (has_ca) {
+		ts = tls_apply_ca(opts, &dom->ca);
 		if (ts != NATS_OK) {
-			LM_ERR("nats TLS: LoadCATrustedCertificates failed: %s\n",
+			LM_ERR("nats TLS: loading the CA list failed: %s\n",
 			       nats_dl.natsStatus_GetText(ts));
 			_tls_api->release_domain(dom);
 			return -1;
 		}
-	} else if (dom->ca_directory) {
+	}
+	if (dom->ca_directory && *dom->ca_directory && (!has_ca ||
+			strcmp(dom->ca_directory, TLS_CA_DIRECTORY) != 0)) {
 		char *err = NULL;
 		char *concat = nats_load_ca_directory(dom->ca_directory, &err);
 		if (!concat) {
@@ -1406,11 +1509,9 @@ static int apply_tls_from_mgm(natsOptions *opts)
 	/* Client cert + key (mutual TLS).  libnats wants both or neither. */
 	if (dom->cert.len > 0 && dom->cert.s &&
 	    dom->pkey.len > 0 && dom->pkey.s) {
-		ts = nats_dl.natsOptions_LoadCertificatesChain(opts,
-		                                          dom->cert.s,
-		                                          dom->pkey.s);
+		ts = tls_apply_cert(opts, &dom->cert, &dom->pkey);
 		if (ts != NATS_OK) {
-			LM_ERR("nats TLS: LoadCertificatesChain failed (mTLS): %s\n",
+			LM_ERR("nats TLS: loading the client certificate failed: %s\n",
 			       nats_dl.natsStatus_GetText(ts));
 			_tls_api->release_domain(dom);
 			return -1;

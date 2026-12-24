@@ -49,6 +49,7 @@ void mod_tests(void)
 	nats_ut_pool_kv_cache();
 	nats_ut_pool_merge();
 	nats_ut_pool_refcount();
+	nats_ut_pool_tls();
 	nats_ut_redact_url();
 	nats_ut_rl();
 	nats_ut_server_info_redact();
