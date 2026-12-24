@@ -1393,7 +1393,9 @@ budget is exhausted the operation is dropped and a warning naming the
 affected key is logged, and the `cas_exhausted` counter of
 [cachedb_nats:nats_cdb_stats](#cachedb_natsnats_cdb_stats) is bumped.
 Raise it only if `cas_exhausted` shows non-zero rates (for example on
-hot-contested keys); lowering it risks lost writes under contention.
+hot-contested keys); lowering it risks lost writes under contention.  With
+[kv_replicas](#kv_replicas-integer) above 1 a write takes longer and meets
+others more often: set 50 when about 30 calls count on one key at once.
 
 
 *Default value is "10" (minimum 1).*

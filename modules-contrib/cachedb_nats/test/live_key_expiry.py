@@ -9,6 +9,7 @@
 #
 # Without a case all of them run.  The programs come from the environment:
 #   OPENSIPS     the binary (default: opensips), built with TLS or not
+#   OPENSIPS_OPTS  more options for it, such as "-a Q_MALLOC_DBG"
 #   MPATH        its module directories, separated by ":"
 #   NATS_SERVER  nats-server, 2.14.8 / 2.15.1 or later (default: nats-server)
 #   NATS         the nats command (default: nats)
@@ -29,6 +30,7 @@ import time
 
 OPENSIPS = os.environ.get('OPENSIPS', 'opensips')
 MPATH = os.environ.get('MPATH', '/usr/lib/opensips/modules').split(':')
+OPENSIPS_OPTS = os.environ.get('OPENSIPS_OPTS', '').split()
 NATS_SERVER = os.environ.get('NATS_SERVER', 'nats-server')
 NATS = os.environ.get('NATS', 'nats')
 
@@ -59,6 +61,7 @@ modparam("cachedb_nats", "kv_bucket", "%(bucket)s")
 modparam("cachedb_nats", "kv_history", %(history)d)
 modparam("cachedb_nats", "kv_replicas", %(replicas)d)
 modparam("cachedb_nats", "kv_watch", ">")
+modparam("cachedb_nats", "cas_retries", %(retries)d)
 modparam("cachedb_nats", "reap_interval", 2)
 modparam("cachedb_nats", "reap_grace", 1)
 loadmodule "clusterer.so"
@@ -173,6 +176,9 @@ class Lab:
             f.write(CFG % dict(
                 sip=SIP, bin=BIN, mi=MI, hosts=self.hosts, bucket=BUCKET,
                 noexp=NOEXP, history=self.history, replicas=self.n,
+                # 30 at once on one key need more than the default 10 when each
+                # write goes to a second server first
+                retries=10 if self.n == 1 else 50,
                 mpath='\n'.join('mpath = "%s/"' % p.rstrip('/') for p in MPATH)))
         self.log_path = self.dir + '/opensips.log'
         # the first start on a cluster creates the buckets; a process that binds
@@ -190,7 +196,7 @@ class Lab:
     def run_opensips(self, cfg):
         with open(self.log_path, 'ab') as log:
             self.ops = subprocess.Popen([OPENSIPS, '-F', '-m', '128', '-M', '16',
-                                         '-f', cfg], stdout=log, stderr=log)
+                                         '-f', cfg] + OPENSIPS_OPTS, stdout=log, stderr=log)
 
         def up():
             if self.ops.poll() is not None:
@@ -243,11 +249,14 @@ class Lab:
         return [self.answer(s) for s in socks]
 
     def register(self, user, contacts, expires):
+        with self.send_register(user, contacts, expires) as s:
+            return int(s.recv(65535).split()[1])
+
+    def send_register(self, user, contacts, expires):
         hdr = ['To: <sip:%s@live.test>' % user]
         hdr += ['Contact: %s' % c for c in contacts]
-        with self.request('REGISTER', 'sip:live.test',
-                          hdr + ['Expires: %d' % expires]) as s:
-            return int(s.recv(65535).split()[1])
+        return self.request('REGISTER', 'sip:live.test',
+                            hdr + ['Expires: %d' % expires])
 
     def mi(self, method, **params):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -266,8 +275,8 @@ class Lab:
 
     def used(self):
         r = self.mi('get_statistics', statistics=['shmem:', 'pkmem:'])
-        return sum(int(v) for k, v in r.items() if k.endswith('used_size')
-                   and 'real_used' not in k)
+        return {k: int(v) for k, v in r.items() if k.endswith('used_size')
+                and 'real_' not in k and 'max_' not in k}
 
     def leader(self, bucket=BUCKET):
         out = self.cli('stream', 'info', 'KV_' + bucket, '--json')[1]
@@ -400,7 +409,14 @@ def c_usrloc(lab, args):
     lab.register('more', three[2:] + ['<sip:u@127.0.0.1:5074>'], 60)
     check(lab.rows().get('more@live.test') == 4,
           'usrloc: ... and one adds two more %s' % lab.rows())
-    for user in ('three', 'more'):
+    socks = [lab.send_register('eight', ['<sip:u@127.0.0.1:%d>' % (5080 + i)], 60)
+             for i in range(8)]
+    for s in socks:
+        s.recv(65535)
+        s.close()
+    check(lab.rows().get('eight@live.test') == 8,
+          'usrloc: eight REGISTERs of one AoR at once %s' % lab.rows())
+    for user in ('three', 'more', 'eight'):
         lab.register(user, ['*'], 0)
     lab.register('two', two[:1], 0)
     check(lab.rows().get('two@live.test') == 1, 'usrloc: one of them removed %s' % lab.rows())
@@ -466,12 +482,16 @@ def c_memory(lab, args):
             lab.mi('ul_rm', table_name='location', aor='m%d@live.test' % (i % 5))
     loop(args.loops)      # caches and buffers reach their size
     time.sleep(8)
-    before = lab.used()
-    loop(args.loops)
-    time.sleep(8)
-    grown = lab.used() - before
-    check(grown < args.loops * 8,
-          'memory: %d bytes more after %d rounds of 9 calls' % (grown, args.loops))
+    was = [lab.used()]
+    for _ in range(3):
+        loop(args.loops)
+        time.sleep(8)
+        was.append(lab.used())
+    grown = {k: [u[k] - was[0][k] for u in was[1:]] for k in was[0]
+             if was[-1][k] != was[0][k]}
+    check(sum(g[-1] - g[0] for g in grown.values()) < args.loops * 8,
+          'memory: bytes more after each %d rounds of 9 calls: %s'
+          % (args.loops, grown))
 
 
 CASES = dict(expiry=c_expiry, noexp=c_noexp, kill=c_kill, usrloc=c_usrloc,
