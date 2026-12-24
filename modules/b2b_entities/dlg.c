@@ -1268,8 +1268,10 @@ search_dialog:
 		/* send 200 canceling */
 		ret = b2b_newtran(msg, dlg, server_htable, hash_index, &dlg_deleted);
 		/* only now: the INVITE may have been answered while our lock was
-		 * released; its replies are sent under it */
-		answered = (T_invite->uas.status >= 200);
+		 * released. _b2b_send_reply() sets the state under it, but gives
+		 * the 200 OK to tm later: the transaction alone does not tell yet */
+		answered = T_invite->uas.status >= 200 ||
+			(!dlg_deleted && dlg->state == B2B_CONFIRMED);
 		tmb.unref_cell(T_invite);
 		if(ret < 1)
 		{
