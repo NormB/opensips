@@ -61,7 +61,8 @@ static int got_len, got_strlen, n_pv;
 static natsStatus f_history(kvEntryList *list, kvStore *kv, const char *key,
 	const kvWatchOptions *o)
 {
-	(void)kv; (void)key; (void)o;
+	(void)kv; (void)key;
+	cf.list_timeout = o ? o->Timeout : 0;
 	list->Entries = ent_ptrs;
 	list->Count = n_ents;
 	return NATS_OK;
@@ -116,6 +117,9 @@ void cn_ut_kv_history_bounds(void)
 	cn_ut_fake_begin();
 	rc = run(N_ENTRIES, big);
 	ok(rc > 0 && n_pv == 1, "kv_history_bounds: an oversized history still returns a value (rc %d)", rc);
+	ok(cf.list_timeout == nats_pool_kv_op_timeout_ms && cf.list_timeout > 0,
+		"kv_history_bounds: the read has the limit kv_op_timeout_ms (%lld)",
+		(long long)cf.list_timeout);
 	ok(got_len >= 0 && got_len < HIST_BUF, "kv_history_bounds: the result stays inside the 8 KiB buffer (len %d)", got_len);
 	ok(got_strlen == got_len, "kv_history_bounds: NUL-terminated exactly at its length (%d vs %d)", got_strlen, got_len);
 	ok(got_len > 0 && got[0] == '[' && got[got_len - 1] == ']',

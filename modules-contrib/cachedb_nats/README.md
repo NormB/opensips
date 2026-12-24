@@ -885,6 +885,8 @@ key, `cache_store`, `cache_add` and `cache_sub` with an *expires* now
 way on such a bucket: *ratelimit*, *dialog*, *dns_cache* and *sql_cacher*.
 Keys that they stored before the upgrade stay until they are written again or
 removed by hand.
+- `cache_raw_query` refuses words that a command does not take, such as a
+pattern after `KV KEYS`, which was ignored.
 
 
 ### Limitations
@@ -1966,6 +1968,12 @@ case is roughly twice this value.  A value
 default applies).
 
 
+It is the limit of one request, and of reading the history of one key.  What
+reads a whole bucket is many messages and has limits of its own: 30 s for a
+list of its keys (`KV KEYS`, *nats_kv_keys*), 5 s for each next document of a
+query, and those of [Map Operations](#map-operations) for reading all maps.
+
+
 *Default value is "1000" (ms; bounds the
 per-REGISTER worst case at ~2 s).*
 
@@ -2813,14 +2821,16 @@ event_route[E_NATS_KV_CHANGE] {
 
 The module exposes NATS KV administrative operations via the standard
 CacheDB `cache_raw_query` interface.  The
-following commands are supported:
+following commands are supported.  A word that a command does not take is an
+error.  An AVP more than a command has columns becomes null.
 
 
 #### KV KEYS
 
 
 Lists all keys currently present in the KV bucket.  The result has
-one row per key, so the output AVP receives one value per key.
+one row per key, so the output AVP receives one value per key.  It takes no
+pattern.
 
 
 ```opensips title="KV KEYS raw query"
@@ -2853,7 +2863,7 @@ cache_raw_query("nats", "KV PURGE json_user.alice");
 
 Returns one row of six columns describing the KV bucket: bucket
 name, number of values, history depth, TTL in seconds, replica count
-and bytes stored.
+and bytes stored.  A number above 2 147 483 647 is given as a string.
 
 
 ```opensips title="KV BUCKET INFO raw query"

@@ -559,6 +559,7 @@ mi_response_t *mi_nats_kv_keys(const mi_params_t *params,
 	jsCtx *js;
 	kvStore *kv = NULL;
 	kvKeysList keys;
+	kvWatchOptions wo;
 	natsStatus s;
 	const char **match = NULL;
 	long n = 0, start, count, i;
@@ -580,7 +581,9 @@ mi_response_t *mi_nats_kv_keys(const mi_params_t *params,
 		return init_mi_error(404, MI_SSTR("no such bucket"));
 
 	memset(&keys, 0, sizeof(keys));
-	s = nats_dl.kvStore_Keys(&keys, kv, NULL);
+	nats_dl.kvWatchOptions_Init(&wo);
+	wo.Timeout = NATS_KV_LIST_TIMEOUT_MS;
+	s = nats_dl.kvStore_Keys(&keys, kv, &wo);
 	if (s != NATS_OK && s != NATS_NOT_FOUND) {
 		nats_dl.kvStore_Destroy(kv);
 		return init_mi_error(503, MI_SSTR("key listing failed"));

@@ -89,6 +89,15 @@ int (*cn_ut_pv_set_value)(struct sip_msg *msg, pv_spec_p sp, int op,
 /* nats_str_to_buf() was consolidated into modules-contrib/nats/nats_str.h as
  * nats_str_to_buf(). */
 
+/* libnats waits for ever in a listing without options; ms is the limit for the
+ * whole of it, 0: none. */
+static kvWatchOptions *list_opts(kvWatchOptions *o, int64_t ms)
+{
+	nats_dl.kvWatchOptions_Init(o);
+	o->Timeout = ms;
+	return o;
+}
+
 /* The synchronous request/reply script function was removed:
  * the nats_consumer module's request/reply export is the single owner
  * (headers + async support). */
@@ -113,6 +122,7 @@ int w_nats_kv_history(struct sip_msg *msg, str *key, pv_spec_t *result_var)
 {
 	kvStore *kv;
 	kvEntryList list;
+	kvWatchOptions wo;
 	natsStatus s;
 	char key_buf[NATS_NATIVE_KEY_BUF];
 	char *buf;
@@ -146,7 +156,8 @@ int w_nats_kv_history(struct sip_msg *msg, str *key, pv_spec_t *result_var)
 		return -1;
 
 	memset(&list, 0, sizeof(list));
-	s = nats_dl.kvStore_History(&list, kv, key_buf, NULL);
+	s = nats_dl.kvStore_History(&list, kv, key_buf,
+		list_opts(&wo, nats_pool_kv_op_timeout_ms));
 
 	if (s == NATS_NOT_FOUND) {
 		LM_DBG("key '%s' not found in history\n", key_buf);
@@ -760,7 +771,7 @@ static int raw_kv_bucket_info(kvStore *kv, cdb_raw_entry ***reply,
  * Implements the cachedb raw_query callback, providing a text-based command
  * interface for NATS operations that do not map to standard cachedb verbs.
  * The command string is tokenized with strtok_r (up to 3 space-delimited
- * tokens) and dispatched to the appropriate handler.
+ * tokens, any more is an error) and dispatched to the appropriate handler.
  *
  * Supported commands:
  *   "KV KEYS"              - list all keys in the bucket (raw_kv_keys)
@@ -777,7 +788,7 @@ int nats_cache_raw_query_impl(cachedb_con *con, str *attr,
 {
 	nats_cachedb_con *ncon;
 	char cmd_buf[NATS_RAW_CMD_BUF];
-	char *tok1, *tok2, *tok3, *saveptr;
+	char *tok1, *tok2, *tok3, *extra, *saveptr;
 
 	/* Zero the out-params FIRST so every failure return below leaves
 	 * them deterministic -- the API contract does not require callers
@@ -821,6 +832,13 @@ int nats_cache_raw_query_impl(cachedb_con *con, str *attr,
 
 	if (!tok1) {
 		LM_ERR("empty raw_query command\n");
+		return -1;
+	}
+	extra = strtok_r(NULL, " \t", &saveptr);
+	if (tok2 && !extra && strcasecmp(tok2, "KEYS") == 0)
+		extra = tok3;
+	if (extra) {
+		LM_ERR("raw_query: '%s %s' does not take '%s'\n", tok1, tok2, extra);
 		return -1;
 	}
 
@@ -867,6 +885,40 @@ int nats_cache_raw_query_impl(cachedb_con *con, str *attr,
 	return -1;
 }
 
+/* the columns that a command does not fill are read as null */
+static cdb_raw_entry *raw_row(int ncols)
+{
+	cdb_raw_entry *row = pkg_malloc(ncols * sizeof *row);
+	int i;
+
+	if (!row)
+		return NULL;
+	memset(row, 0, ncols * sizeof *row);
+	for (i = 0; i < ncols; i++)
+		row[i].type = CDB_NULL;
+	return row;
+}
+
+/* a script integer has 32 bits: a larger number is given as a string.  Returns
+ * 0, or -1 without memory. */
+static int raw_set_number(cdb_raw_entry *e, int64_t n)
+{
+	char buf[INT2STR_MAX_LEN + 1];
+
+	if (n >= INT_MIN && n <= INT_MAX) {
+		e->type = CDB_INT32;
+		e->val.n = (int)n;
+		return 0;
+	}
+	e->val.s.len = snprintf(buf, sizeof buf, "%lld", (long long)n);
+	e->val.s.s = pkg_malloc(e->val.s.len);
+	if (!e->val.s.s)
+		return -1;
+	memcpy(e->val.s.s, buf, e->val.s.len);
+	e->type = CDB_STR;
+	return 0;
+}
+
 /**
  * raw_kv_keys() — List all keys in the NATS KV bucket.
  *
@@ -881,13 +933,15 @@ static int raw_kv_keys(kvStore *kv, cdb_raw_entry ***reply,
                        int expected_kv_no, int *reply_no)
 {
 	kvKeysList keys;
+	kvWatchOptions wo;
 	natsStatus s;
 	cdb_raw_entry **rows;
 	int i, key_count;
 	int ncols_per_row;
 
 	memset(&keys, 0, sizeof(keys));
-	s = nats_dl.kvStore_Keys(&keys, kv, NULL);
+	s = nats_dl.kvStore_Keys(&keys, kv,
+		list_opts(&wo, NATS_KV_LIST_TIMEOUT_MS));
 
 	if (s == NATS_NOT_FOUND) {
 		/* empty bucket */
@@ -912,9 +966,7 @@ static int raw_kv_keys(kvStore *kv, cdb_raw_entry ***reply,
 	/* The cachedb core frees expected_kv_no columns per row, so each row
 	 * MUST have at least that many cdb_raw_entry slots -- allocating only
 	 * the single column we fill leaves the core's free loop reading past
-	 * the row (OOB free) when the caller asked for more columns.  The
-	 * extra slots are zero-initialised (type 0, NULL val), so the core
-	 * frees them harmlessly. */
+	 * the row (OOB free) when the caller asked for more columns. */
 	ncols_per_row = (expected_kv_no >= 1) ? expected_kv_no : 1;
 
 	/* Allocate the cdb_raw_entry reply array.  The cachedb core expects
@@ -934,7 +986,7 @@ static int raw_kv_keys(kvStore *kv, cdb_raw_entry ***reply,
 	 * the NATS client library.  We must copy each key before calling
 	 * nats_dl.kvKeysList_Destroy() which frees the underlying storage. */
 	for (i = 0; i < key_count; i++) {
-		rows[i] = pkg_malloc(ncols_per_row * sizeof(cdb_raw_entry));
+		rows[i] = raw_row(ncols_per_row);
 		if (!rows[i]) {
 			LM_ERR("no more pkg memory for key entry %d\n", i);
 			/* free what we allocated so far */
@@ -945,8 +997,6 @@ static int raw_kv_keys(kvStore *kv, cdb_raw_entry ***reply,
 			nats_dl.kvKeysList_Destroy(&keys);
 			return -1;
 		}
-		memset(rows[i], 0, ncols_per_row * sizeof(cdb_raw_entry));
-
 		rows[i][0].type = CDB_STR;
 		int klen = strlen(keys.Keys[i]);
 		rows[i][0].val.s.s = pkg_malloc(klen + 1);
@@ -1028,11 +1078,12 @@ static int raw_kv_purge(kvStore *kv, const char *key)
  * Queries the NATS KV bucket status and returns a single-row result with
  * six columns describing the bucket configuration and usage:
  *   col 0: bucket name (CDB_STR)
- *   col 1: number of live values (CDB_INT32)
- *   col 2: max history depth per key (CDB_INT32)
- *   col 3: TTL in seconds (CDB_INT32, converted from NATS nanoseconds)
- *   col 4: replica count (CDB_INT32)
- *   col 5: total bytes stored (CDB_INT32)
+ *   col 1: number of live values
+ *   col 2: max history depth per key
+ *   col 3: TTL in seconds (converted from NATS nanoseconds)
+ *   col 4: replica count
+ *   col 5: total bytes stored
+ * The numbers are CDB_INT32, or CDB_STR when they do not fit.
  *
  * Returns: 0 on success, -1 on error.
  */
@@ -1043,7 +1094,7 @@ static int raw_kv_bucket_info(kvStore *kv, cdb_raw_entry ***reply,
 	natsStatus s;
 	cdb_raw_entry **rows;
 	const char *bname;
-	int blen;
+	int blen, i;
 
 	s = nats_dl.kvStore_Status(&sts, kv);
 	if (s != NATS_OK) {
@@ -1055,23 +1106,19 @@ static int raw_kv_bucket_info(kvStore *kv, cdb_raw_entry ***reply,
 	 * expected_kv_no columns per row (free_raw_fetch), so the row MUST have
 	 * at least that many cdb_raw_entry slots -- a caller asking for > 6
 	 * output vars would otherwise make the core read+free past the row (heap
-	 * OOB).  Size to max(expected_kv_no, 6); the extra slots are zeroed so
-	 * they free harmlessly as NULL.  (Mirrors the raw_kv_keys ncols_per_row
-	 * fix.) */
+	 * OOB). */
 	int bi_ncols = (expected_kv_no > 6) ? expected_kv_no : 6;
 	rows = pkg_malloc(sizeof(cdb_raw_entry *));
 	if (!rows) {
 		nats_dl.kvStatus_Destroy(sts);
 		return -1;
 	}
-	rows[0] = pkg_malloc(bi_ncols * sizeof(cdb_raw_entry));
+	rows[0] = raw_row(bi_ncols);
 	if (!rows[0]) {
 		pkg_free(rows);
 		nats_dl.kvStatus_Destroy(sts);
 		return -1;
 	}
-	memset(rows[0], 0, bi_ncols * sizeof(cdb_raw_entry));
-
 	/* col 0: bucket name */
 	bname = nats_dl.kvStatus_Bucket(sts);
 	blen = bname ? strlen(bname) : 0;
@@ -1084,27 +1131,19 @@ static int raw_kv_bucket_info(kvStore *kv, cdb_raw_entry ***reply,
 		}
 	}
 
-	/* col 1: values count */
-	rows[0][1].type = CDB_INT32;
-	rows[0][1].val.n = (int)nats_dl.kvStatus_Values(sts);
-
-	/* col 2: history */
-	rows[0][2].type = CDB_INT32;
-	rows[0][2].val.n = (int)nats_dl.kvStatus_History(sts);
-
-	/* col 3: ttl (in nanoseconds from NATS, convert to seconds) */
-	rows[0][3].type = CDB_INT32;
-	rows[0][3].val.n = (int)(nats_dl.kvStatus_TTL(sts) / 1000000000LL);
-
-	/* col 4: replicas */
-	rows[0][4].type = CDB_INT32;
-	rows[0][4].val.n = (int)nats_dl.kvStatus_Replicas(sts);
-
-	/* col 5: bytes */
-	rows[0][5].type = CDB_INT32;
-	rows[0][5].val.n = (int)nats_dl.kvStatus_Bytes(sts);
+	i = raw_set_number(&rows[0][1], (int64_t)nats_dl.kvStatus_Values(sts)) |
+		raw_set_number(&rows[0][2], (int64_t)nats_dl.kvStatus_History(sts)) |
+		raw_set_number(&rows[0][3],
+			(int64_t)nats_dl.kvStatus_TTL(sts) / 1000000000LL) |
+		raw_set_number(&rows[0][4], (int64_t)nats_dl.kvStatus_Replicas(sts)) |
+		raw_set_number(&rows[0][5], (int64_t)nats_dl.kvStatus_Bytes(sts));
 
 	nats_dl.kvStatus_Destroy(sts);
+	if (i) {
+		LM_ERR("no more pkg memory\n");
+		free_raw_fetch(rows, bi_ncols, 1);
+		return -1;
+	}
 
 	if (reply)
 		*reply = rows;
@@ -1349,12 +1388,14 @@ static int map_list_consumer(kvStore *kv, const char *filter,
 		struct map_keys *out)
 {
 	const char *filters[1] = { filter };
+	kvWatchOptions wo;
 	kvKeysList keys;
 	natsStatus s;
 	int i;
 
 	memset(&keys, 0, sizeof keys);
-	s = nats_dl.kvStore_KeysWithFilters(&keys, kv, filters, 1, NULL);
+	s = nats_dl.kvStore_KeysWithFilters(&keys, kv, filters, 1,
+		list_opts(&wo, NATS_KV_LIST_TIMEOUT_MS));
 	if (s == NATS_NOT_FOUND)
 		return 0;
 	if (s != NATS_OK) {
