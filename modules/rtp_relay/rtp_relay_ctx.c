@@ -20,6 +20,7 @@
 
 #include "rtp_relay_ctx.h"
 #include "rtp_relay_load.h"
+#include "../../status_report.h"
 #include "../../mem/shm_mem.h"
 #include "../tm/tm_load.h"
 #include "../dialog/dlg_load.h"
@@ -363,8 +364,9 @@ static void rtp_relay_b2b_end(void *param)
 	RTP_RELAY_CTX_LOCK(ctx);
 	if (rtp_relay_ctx_established(ctx)) {
 		/* there may be no established session left: then there is
-		 * nothing to delete */
-		if (ctx->established)
+		 * nothing to delete; and a shutdown does not end the call: it
+		 * goes on at the media relay and is restored at the next start */
+		if (ctx->established && sr_get_core_status() != STATE_TERMINATING)
 			rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
 		RTP_RELAY_CTX_UNLOCK(ctx);
 		lock_start_write(rtp_relay_contexts_lock);
