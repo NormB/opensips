@@ -450,7 +450,7 @@ static int mod_init(void)
 				" value of the real size\n");
 		return -1;
 	}
-	b2bl_hsize = 1<<b2bl_hsize;
+	b2bl_hsize = 1;
 
 	if (server_address.s)
 	{

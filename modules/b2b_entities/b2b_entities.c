@@ -335,8 +335,8 @@ static int mod_init(void)
 				" value of the real size\n");
 		return -1;
 	}
-	server_hsize = 1<<server_hsize;
-	client_hsize = 1<<client_hsize;
+	server_hsize = 1;
+	client_hsize = 1;
 
 	if (adv_contact.s)
 		adv_contact.len = strlen(adv_contact.s);
