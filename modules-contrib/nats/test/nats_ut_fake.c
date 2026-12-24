@@ -62,7 +62,7 @@ static void f_Sleep(int64_t ms)
 static const char *f_GetText(natsStatus s)
 { (void)s; return "fake"; }
 static const char *f_LastError(natsStatus *s)
-{ (void)s; return NULL; }
+{ (void)s; return nf.lib_error; }
 static natsStatus f_ErrStack(char *buf, size_t len)
 {
 	if (len)
@@ -228,11 +228,15 @@ static natsStatus f_PubMsgAsync(jsCtx *js, natsMsg **m, jsPubOptions *o)
 
 /* each bound bucket gets its own handle, so a leak or a double destroy
  * shows in the counters */
+extern int64_t nats_ut_clock_skip_ms;
 static char kv_handles[64];
 static natsStatus f_KeyValue(kvStore **kv, jsCtx *js, const char *bucket)
 {
 	(void)js; (void)bucket;
-	if (nf.kv_bind_status != NATS_OK)
+	nats_ut_clock_skip_ms += nf.kv_bind_takes_ms;
+	nf.n_kv_ask++;
+	if (nf.kv_bind_status != NATS_OK
+	    && (!nf.kv_bind_fails || nf.n_kv_ask <= nf.kv_bind_fails))
 		return nf.kv_bind_status;
 	*kv = (kvStore *)&kv_handles[nf.n_kv_bind++ % (int)sizeof(kv_handles)];
 	return NATS_OK;
@@ -241,6 +245,8 @@ static natsStatus f_CreateKeyValue(kvStore **kv, jsCtx *js, kvConfig *cfg)
 {
 	(void)js;
 	nf.marker_ttl = cfg->LimitMarkerTTL;
+	if (nf.n_kv_create_ask++ == 0 && nf.kv_create_status != NATS_OK)
+		return nf.kv_create_status;
 	if (nf.no_marker_ttl && cfg->LimitMarkerTTL)
 		return NATS_ERR;
 	*kv = (kvStore *)&kv_handles[nf.n_kv_create++ % (int)sizeof(kv_handles)];
@@ -322,6 +328,7 @@ static void reset_recorders(void)
 	nf.servers_status = NATS_OK;
 	nf.resend_status = NATS_OK;
 	nf.kv_bind_status = NATS_OK;
+	nf.kv_create_status = NATS_OK;
 	nf.connurl_status = NATS_OK;
 	nf.ignore_auth_status = NATS_OK;
 	nf.flush_status = NATS_OK;

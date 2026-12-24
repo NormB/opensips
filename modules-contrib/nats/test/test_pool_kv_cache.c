@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../../../globals.h"   /* ready_time */
 #include "../nats_pool.h"
 
 #include "nats_ut.h"
@@ -118,6 +119,80 @@ static int s_no_answer_not_created(void)
 	nf.kv_bind_status = NATS_OK;
 	return nats_pool_get_kv("users", 3, 5, 60) != NULL
 		&& nf.n_kv_create == 0;
+}
+
+#define NO_LEADER "JetStream system temporarily unavailable"
+
+/* get "users" as a process does that has not started up yet */
+static kvStore *get_at_start(void)
+{
+	time_t ready = ready_time;
+	kvStore *kv;
+
+	ready_time = 0;
+	kv = nats_pool_get_kv("users", 3, 1, 0);
+	ready_time = ready;
+	return kv;
+}
+
+static int s_start_waits_for_leader(void)
+{
+	nf.kv_bind_status = NATS_TIMEOUT;
+	nf.kv_bind_fails = 2;
+	nf.kv_bind_takes_ms = 1000;
+	return open_js() && get_at_start() != NULL && nf.n_kv_ask == 3
+		&& nf.n_kv_create == 0
+		&& strstr(nats_ut_log(), "has no leader yet") != NULL
+		&& strstr(nats_ut_log(), "cannot be bound") == NULL;
+}
+
+static int s_start_waits_after_refusal(void)
+{
+	nf.kv_bind_status = NATS_ERR;
+	nf.lib_error = NO_LEADER;
+	nf.kv_bind_fails = 1;
+	return open_js() && get_at_start() != NULL && nf.n_kv_ask == 2
+		&& nf.slept_ms >= 100;          /* no busy loop */
+}
+
+static int s_start_wait_ends(void)
+{
+	/* 5 s, for all buckets together */
+	nf.kv_bind_status = NATS_TIMEOUT;
+	nf.kv_bind_takes_ms = 1000;
+	if (!open_js() || get_at_start() != NULL || nf.n_kv_ask != 5
+	    || strstr(nats_ut_log(), "cannot be bound") == NULL)
+		return 0;
+	return get_at_start() == NULL && nf.n_kv_ask == 6;
+}
+
+static int s_start_other_errors_at_once(void)
+{
+	nf.kv_bind_status = NATS_ERR;
+	nf.lib_error = "permissions violation";
+	if (!open_js() || get_at_start() != NULL || nf.n_kv_ask != 1)
+		return 0;
+	nf.kv_bind_status = NATS_INVALID_ARG;
+	return get_at_start() == NULL && nf.n_kv_ask == 2 && nf.slept_ms == 0;
+}
+
+static int s_running_does_not_wait(void)
+{
+	nf.kv_bind_status = NATS_TIMEOUT;
+	nf.kv_bind_fails = 1;
+	return open_js() && nats_pool_get_kv("users", 3, 1, 0) == NULL
+		&& nf.n_kv_ask == 1 && nf.slept_ms == 0;
+}
+
+static int s_no_leader_not_an_old_server(void)
+{
+	/* the bucket would be created without expiry, for good */
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	nf.kv_create_status = NATS_ERR;
+	nf.lib_error = NO_LEADER;
+	return open_js() && get_at_start() != NULL && nf.n_kv_create == 1
+		&& nf.marker_ttl != 0
+		&& strstr(nats_ut_log(), "cannot expire") == NULL;
 }
 
 static int s_cache_full_refused_not_leaked(void)
@@ -226,6 +301,17 @@ void nats_ut_pool_kv_cache(void)
 		s_bucket_info);
 	nats_ut_run("a bucket is not created because the bind got no answer",
 		s_no_answer_not_created);
+	nats_ut_run("start: a bucket without a leader is asked for again",
+		s_start_waits_for_leader);
+	nats_ut_run("... after a refusal at once too, with a pause",
+		s_start_waits_after_refusal);
+	nats_ut_run("... for 5 s, all buckets together", s_start_wait_ends);
+	nats_ut_run("... and not after any other error",
+		s_start_other_errors_at_once);
+	nats_ut_run("a running process does not wait for a leader",
+		s_running_does_not_wait);
+	nats_ut_run("a bucket created without a leader keeps its expiry",
+		s_no_leader_not_an_old_server);
 	nats_ut_run("17th bucket: its handle is destroyed and the call refused",
 		s_cache_full_refused_not_leaked);
 	nats_ut_run("after a reconnect the handles are destroyed and bound again",

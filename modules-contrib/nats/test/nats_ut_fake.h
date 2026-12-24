@@ -38,6 +38,10 @@ struct nats_ut_fake {
 	natsStatus servers_status;     /* of natsOptions_SetServers */
 	natsStatus resend_status;      /* of js_PublishMsgAsync */
 	natsStatus kv_bind_status;     /* of js_KeyValue */
+	int kv_bind_fails;             /* ... for so many calls; 0: for all */
+	int kv_bind_takes_ms;          /* ... and it takes so long */
+	natsStatus kv_create_status;   /* of the first js_CreateKeyValue */
+	const char *lib_error;         /* of nats_GetLastError */
 	natsStatus ignore_auth_status; /* of natsOptions_SetIgnoreAuthErrorAbort */
 	natsStatus flush_status;       /* of natsConnection_FlushTimeout */
 	natsStatus complete_status;    /* of js_PublishAsyncComplete */
@@ -78,6 +82,7 @@ struct nats_ut_fake {
 	long long slept_ms;
 	int n_conn_destroy, n_js_destroy, n_kv_destroy, n_flush;
 	int n_kv_bind, n_kv_create;
+	int n_kv_ask, n_kv_create_ask; /* the refused calls too */
 	long long marker_ttl;          /* kvConfig.LimitMarkerTTL */
 	/* order of the teardown calls: each takes the next number, 0 = never */
 	int seq;

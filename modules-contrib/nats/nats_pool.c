@@ -82,7 +82,7 @@
 #include "../../mem/shm_mem.h"
 #include "../../mem/mem.h"
 #include "../../ut.h"
-#include "../../globals.h"   /* process_no */
+#include "../../globals.h"   /* process_no, ready_time */
 #include "../../config.h"    /* GRACEFUL_SHUTDOWN_TIMEOUT */
 #include "../../ipc.h"
 #include "nats_url_scheme.h"
@@ -2409,13 +2409,103 @@ int nats_pool_bucket_info(const char *bucket, struct nats_bucket_info *out)
 	return 0;
 }
 
+/* A process that starts asks again for a bucket without a leader, for this
+ * long in all.  A new bucket of a cluster has none for about a second, and
+ * the processes that start next to the one that created it need it, too. */
+#define NATS_KV_START_WAIT_MS   5000
+#define NATS_KV_START_PAUSE_MS  200
+
+static int64_t _kv_start_until;   /* 0: no bind had to wait yet */
+
+/* No answer, or the server's "JetStream system temporarily unavailable"
+ * (10008): not the refusal of a name or of a right.  js_KeyValue() gives
+ * no error code, only the text. */
+static int pool_kv_no_leader(natsStatus s)
+{
+	const char *text;
+
+	if (s == NATS_TIMEOUT || s == NATS_NO_RESPONDERS)
+		return 1;
+	text = s == NATS_ERR ? nats_dl.nats_GetLastError(NULL) : NULL;
+	return text && strstr(text, "temporarily unavailable") != NULL;
+}
+
+/* Whether to ask for @bucket once more after the answer @s, first asked for
+ * at @asked_ms; waits before that.  A running process is never held up. */
+static int pool_kv_wait_leader(natsStatus s, const char *bucket,
+	int64_t asked_ms)
+{
+	if (ready_time != 0 || !pool_kv_no_leader(s) || !nats_pool_is_connected())
+		return 0;
+	if (!_kv_start_until) {
+		_kv_start_until = asked_ms + NATS_KV_START_WAIT_MS;
+		LM_WARN("NATS pool: KV bucket '%s' has no leader yet; waiting up "
+			"to %d ms for it\n", bucket, NATS_KV_START_WAIT_MS);
+	}
+	if (pool_now_ms() >= _kv_start_until)
+		return 0;
+	nats_dl.nats_Sleep(NATS_KV_START_PAUSE_MS);
+	return 1;
+}
+
+/* Bind @bucket, or create it if the server has none (@creating). */
+static natsStatus pool_kv_open(kvStore **kv, const char *bucket, int replicas,
+	int history, int64_t ttl_secs, int *creating)
+{
+	kvConfig kvCfg;
+	natsStatus s;
+
+	/* Without an answer no bucket is created: that would only wait for the
+	 * timeout a second time. */
+	s = nats_dl.js_KeyValue(kv, _js, bucket);
+	*creating = s == NATS_NOT_FOUND;
+	if (s == NATS_OK)
+		LM_DBG("NATS pool: bound to existing KV bucket '%s'\n", bucket);
+	if (!*creating)
+		return s;
+
+	/* Bucket does not exist on server — create it */
+	LM_DBG("NATS pool: KV bucket '%s' not found, creating\n",
+		bucket);
+
+	memset(&kvCfg, 0, sizeof(kvCfg));
+	kvCfg.Bucket = bucket;
+	kvCfg.Replicas = replicas > 0 ? replicas : 1;
+	kvCfg.History = history > 0 ? history : 1;
+	if (ttl_secs > 0)
+		kvCfg.TTL = ttl_secs * 1000000000LL; /* seconds to nanos */
+	/* lets a key have an expiry of its own (allow_msg_ttl of the
+	 * stream, nats-server 2.11 or later).  With a history the server
+	 * raises each expiry to at least this one: the shortest there. */
+	kvCfg.LimitMarkerTTL = (kvCfg.History > 1 ? 1 :
+		NATS_KV_EXPIRY_MARKER_SECS) * 1000000000LL;
+
+	s = nats_dl.js_CreateKeyValue(kv, _js, &kvCfg);
+	if (s != NATS_OK && !pool_kv_no_leader(s) && nats_pool_is_connected()) {
+		/* nats-server before 2.11 refuses LimitMarkerTTL */
+		kvCfg.LimitMarkerTTL = 0;
+		s = nats_dl.js_CreateKeyValue(kv, _js, &kvCfg);
+		if (s == NATS_OK)
+			LM_WARN("NATS pool: KV bucket '%s' created, but its keys "
+				"cannot expire: that needs nats-server 2.11 or later, "
+				"then: nats kv edit %s --marker-ttl %ds\n", bucket,
+				bucket, kvCfg.History > 1 ? 1 : 30);
+	}
+	if (s == NATS_OK)
+		LM_INFO("NATS pool: KV bucket '%s' created "
+			"(replicas=%d, history=%d, ttl=%llds)\n",
+			bucket, kvCfg.Replicas, kvCfg.History,
+			(long long)ttl_secs);
+	return s;
+}
+
 kvStore *nats_pool_get_kv(const char *bucket, int replicas,
                           int history, int64_t ttl_secs)
 {
-	int i;
+	int64_t asked_ms;
+	int i, creating;
 	natsStatus s;
 	kvStore *kv = NULL;
-	kvConfig kvCfg;
 
 	if (!bucket || !*bucket) {
 		LM_ERR("NATS pool: empty KV bucket name\n");
@@ -2466,54 +2556,15 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 			return _kv_cache[i].kv;
 	}
 
-	/* Try to bind to existing bucket on the server first */
-	s = nats_dl.js_KeyValue(&kv, _js, bucket);
-	if (s != NATS_OK && s != NATS_NOT_FOUND) {
-		/* No answer, as while the servers elect a leader.  To ask for a new
-		 * bucket now would only wait for the timeout a second time. */
-		LM_ERR("NATS pool: KV bucket '%s' cannot be bound: %s\n",
-			bucket, NATS_ERR_TEXT(s));
-		return NULL;
-	}
-	if (s == NATS_NOT_FOUND) {
-		/* Bucket does not exist on server — create it */
-		LM_DBG("NATS pool: KV bucket '%s' not found, creating\n",
-			bucket);
-
-		memset(&kvCfg, 0, sizeof(kvCfg));
-		kvCfg.Bucket = bucket;
-		kvCfg.Replicas = replicas > 0 ? replicas : 1;
-		kvCfg.History = history > 0 ? history : 1;
-		if (ttl_secs > 0)
-			kvCfg.TTL = ttl_secs * 1000000000LL; /* seconds to nanos */
-		/* lets a key have an expiry of its own (allow_msg_ttl of the
-		 * stream, nats-server 2.11 or later).  With a history the server
-		 * raises each expiry to at least this one: the shortest there. */
-		kvCfg.LimitMarkerTTL = (kvCfg.History > 1 ? 1 :
-			NATS_KV_EXPIRY_MARKER_SECS) * 1000000000LL;
-
-		s = nats_dl.js_CreateKeyValue(&kv, _js, &kvCfg);
-		if (s != NATS_OK && s != NATS_TIMEOUT && nats_pool_is_connected()) {
-			/* nats-server before 2.11 refuses LimitMarkerTTL */
-			kvCfg.LimitMarkerTTL = 0;
-			s = nats_dl.js_CreateKeyValue(&kv, _js, &kvCfg);
-			if (s == NATS_OK)
-				LM_WARN("NATS pool: KV bucket '%s' created, but its keys "
-					"cannot expire: that needs nats-server 2.11 or later, "
-					"then: nats kv edit %s --marker-ttl %ds\n", bucket,
-					bucket, kvCfg.History > 1 ? 1 : 30);
-		}
-		if (s != NATS_OK) {
-			LM_ERR("NATS pool: KV bucket '%s' create failed: %s\n",
-				bucket, NATS_ERR_TEXT(s));
+	asked_ms = pool_now_ms();
+	while ((s = pool_kv_open(&kv, bucket, replicas, history, ttl_secs,
+			&creating)) != NATS_OK) {
+		if (!pool_kv_wait_leader(s, bucket, asked_ms)) {
+			LM_ERR("NATS pool: KV bucket '%s' %s: %s\n", bucket,
+				creating ? "create failed" : "cannot be bound",
+				NATS_ERR_TEXT(s));
 			return NULL;
 		}
-		LM_INFO("NATS pool: KV bucket '%s' created "
-			"(replicas=%d, history=%d, ttl=%llds)\n",
-			bucket, kvCfg.Replicas, kvCfg.History,
-			(long long)ttl_secs);
-	} else {
-		LM_DBG("NATS pool: bound to existing KV bucket '%s'\n", bucket);
 	}
 
 	/* Cache the handle for future lookups */
@@ -2591,6 +2642,7 @@ static void pool_prefork_teardown(void)
 	atomic_store(&_connected, 0);
 	atomic_store(&_kv_stale, 1);
 	atomic_fetch_add(&_reconnect_epoch, 1);
+	_kv_start_until = 0;
 }
 
 /**
@@ -2806,6 +2858,7 @@ void nats_pool_test_reset(void)
 	_given_up.from = 0;
 	_given_up.unnamed = 0;
 	nats_ut_clock_skip_ms = 0;
+	_kv_start_until = 0;
 
 	/* what the modules and their modparams set */
 	_tls_api = NULL;
