@@ -710,8 +710,10 @@ void b2bl_delete(b2bl_tuple_t* tuple, unsigned int hash_index,
 		tuple->cb.f(&cb_params, B2B_DESTROY_CB);
 	}
 	context_destroy(CONTEXT_B2B_LOGIC, context_of(tuple));
-	if(db_del)
+	if(db_del) {
+		if (getenv("B2BL_SLOW")) sleep(8); /* TEST ONLY: a slow store */
 		b2bl_db_delete(tuple);
+	}
 	if(b2bl_htable[hash_index].first == tuple)
 	{
 		b2bl_htable[hash_index].first = tuple->next;
