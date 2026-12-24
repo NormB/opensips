@@ -32,6 +32,7 @@ void cn_ut_json_foreach(void);
 void cn_ut_json_limits(void);
 void cn_ut_json_name_passthrough(void);
 void cn_ut_json_parse_guard(void);
+void cn_ut_key_expiry(void);
 void cn_ut_kv_epoch_refresh(void);
 void cn_ut_kv_history_bounds(void);
 void cn_ut_kv_key_encode(void);

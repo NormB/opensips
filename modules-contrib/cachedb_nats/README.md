@@ -222,9 +222,10 @@ an initial value equal to *increment*.
 
 
 The counter is stored as a plain decimal integer string in the KV
-bucket.  The *expires* argument is accepted for
-API compatibility but does not set a per-key TTL (see
-[kv_ttl](#kv_ttl-integer)).
+bucket.  With a positive *expires* the counter is removed that many
+seconds after its last change.  With `0` it keeps the time it has left,
+as in Redis; that time is computed with the clock of this host.  See
+[Expiry of a key](#expiry-of-a-key).
 
 
 ```opensips title="cache_add with nats"
@@ -811,6 +812,71 @@ are [index_resync_on_reconnect](#index_resync_on_reconnect-integer)
 [cas_retries](#cas_retries-integer) (CAS budget per write).
 
 
+### Expiry of a key
+
+
+A positive *expires* of `cache_store`, `cache_add` and `cache_sub` is
+written with the value, and the server removes the key after that many
+seconds.  This holds for modules that store through this backend too,
+such as *dns_cache*, *ratelimit*, *sql_cacher* and *dialog* profiles.
+
+
+The bucket must allow it, which needs nats-server 2.11 or later.  Use
+2.14.8, 2.15.1 or later: the ones before keep an entry in memory and on disk
+for each key that is replaced before its end (nats-server issue 8594).  A
+bucket that this module creates allows it.  Switch it on for an older one
+with
+
+
+```
+nats kv edit <bucket> --marker-ttl 30s
+```
+
+
+and with `1s` instead of `30s` if the bucket has a history of more than 1:
+there the server makes no expiry shorter than that time.  When a key is
+to expire sooner, the module logs a warning once.  It reads the
+settings of a bucket when it needs them first after a connect, so restart
+OpenSIPS after changing the history of a bucket.
+
+
+On a bucket that does not allow it, such a call fails with an error in
+the log and nothing is stored: a key that should expire is never kept
+for ever.  A negative *expires* fails as well.
+
+
+- `cache_store` without an *expires* stores a key that stays, also over
+one that would have expired.
+[nats_kv_put()](#nats_kv_putbucket-key-value) does the same.
+[nats_kv_update()](#nats_kv_updatebucket-key-value-expected_rev) keeps the
+time that the key has left.
+- A write with an expiry drops the key's older revisions: when it ends,
+the value before it must not appear again.
+[nats_kv_history()](#nats_kv_historykey-result_pvar) shows one revision
+for such a key.
+- When a server is killed, an expired key can come back for a while on
+that node (nats-server issue 8505).  Do not rely on the expiry alone
+where that matters.
+- With `nats_kv_update`, and with `cache_add` and `cache_sub` without an
+*expires*, on a bucket that allows an expiry, the user needs the right to
+publish to `$JS.API.STREAM.MSG.GET.KV_<bucket>`: the expiry of the key is
+read there.
+
+
+### Upgrading
+
+
+- **An *expires* is now applied.**  Earlier versions dropped it, and the key
+stayed for ever.  On an existing bucket that does not allow an expiry per
+key, `cache_store`, `cache_add` and `cache_sub` with an *expires* now
+**fail**, until the bucket is changed:
+`nats kv edit <bucket> --marker-ttl 30s` (`1s` with a history of more than 1).
+- The core modules that pass a lifetime have it applied, and fail in the same
+way on such a bucket: *ratelimit*, *dialog*, *dns_cache* and *sql_cacher*.
+Keys that they stored before the upgrade stay until they are written again or
+removed by hand.
+
+
 ### Limitations
 
 
@@ -824,8 +890,9 @@ and [kv_ttl](#kv_ttl-integer) are ignored for an existing
 bucket.  An existing bucket with a maximum age only produces a warning,
 unless [require_usrloc_safe_bucket](#require_usrloc_safe_bucket-integer)
 is set.
-- **The `expires` argument of `cache_store` and `cache_add` is
-ignored.**  Only usrloc rows expire.
+- **An expiry needs a bucket that allows it.**  `cache_store`,
+`cache_add` and `cache_sub` with an *expires* fail on any other bucket
+and store nothing (see [Expiry of a key](#expiry-of-a-key)).
 - **Keys** are at most 511 bytes and may contain only letters, digits
 and `.` `_` `-` `/` `\` `=` (see [KV Key Validation](#kv-key-validation)).
 - **Values:** usrloc rows are limited by
@@ -1139,9 +1206,8 @@ expire every key, including permanent registrations
 existing configurations that set it to 0 still load.
 
 
-The *expires* argument to `cache_store` and `cache_add` is accepted
-for API compatibility but sets no per-key TTL.  Per-key expiry
-applies only to usrloc rows.
+The *expires* argument of `cache_store` and `cache_add` is
+independent of it: see [Expiry of a key](#expiry-of-a-key).
 
 
 *Default value is "0".*

@@ -32,6 +32,7 @@ void cn_ut_all(void)
 	cn_ut_json_limits();
 	cn_ut_json_name_passthrough();
 	cn_ut_json_parse_guard();
+	cn_ut_key_expiry();
 	cn_ut_kv_epoch_refresh();
 	cn_ut_kv_history_bounds();
 	cn_ut_kv_key_encode();

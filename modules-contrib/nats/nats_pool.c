@@ -1779,8 +1779,23 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 		kvCfg.History = history > 0 ? history : 1;
 		if (ttl_secs > 0)
 			kvCfg.TTL = ttl_secs * 1000000000LL; /* seconds to nanos */
+		/* lets a key have an expiry of its own (allow_msg_ttl of the
+		 * stream, nats-server 2.11 or later).  With a history the server
+		 * raises each expiry to at least this one: the shortest there. */
+		kvCfg.LimitMarkerTTL = (kvCfg.History > 1 ? 1 :
+			NATS_KV_EXPIRY_MARKER_SECS) * 1000000000LL;
 
 		s = nats_dl.js_CreateKeyValue(&kv, _js, &kvCfg);
+		if (s != NATS_OK && s != NATS_TIMEOUT && nats_pool_is_connected()) {
+			/* nats-server before 2.11 refuses LimitMarkerTTL */
+			kvCfg.LimitMarkerTTL = 0;
+			s = nats_dl.js_CreateKeyValue(&kv, _js, &kvCfg);
+			if (s == NATS_OK)
+				LM_WARN("NATS pool: KV bucket '%s' created, but its keys "
+					"cannot expire: that needs nats-server 2.11 or later, "
+					"then: nats kv edit %s --marker-ttl %ds\n", bucket,
+					bucket, kvCfg.History > 1 ? 1 : 30);
+		}
 		if (s != NATS_OK) {
 			LM_ERR("NATS pool: KV bucket '%s' create failed: %s\n",
 				bucket, NATS_ERR_TEXT(s));

@@ -167,7 +167,8 @@ static void keep(const void *data, int len)
 static natsStatus f_CreateWithTTL(uint64_t *rev, kvStore *kv, const char *key,
 	const void *data, int len, int64_t ttl)
 {
-	(void)kv; (void)ttl;
+	(void)kv;
+	cf.create_ttl = ttl;
 	rec("create", key);
 	keep(data, len);
 	if (cf.create_status == NATS_OK && rev)
@@ -206,6 +207,7 @@ static natsStatus f_PublishMsg(jsPubAck **pa, jsCtx *js, natsMsg *m,
 
 	(void)js; (void)m;
 	cf.expect_last_seq = o ? o->ExpectLastSubjectSeq : 0;
+	cf.publish_ttl = o ? o->MsgTTL : 0;
 	snprintf(at, sizeof at, "%llu", (unsigned long long)cf.expect_last_seq);
 	rec("publish", at);
 	if (je)
@@ -218,7 +220,11 @@ static natsStatus f_PublishMsg(jsPubAck **pa, jsCtx *js, natsMsg *m,
 	return cf.publish_status;
 }
 
+static natsStatus f_JsOptInit(jsOptions *o) { memset(o, 0, sizeof *o); return NATS_OK; }
+static jsStreamStateSubject fake_subject;
+static jsStreamStateSubjects fake_subjects = { &fake_subject, 1 };
 static jsStreamInfo fake_si;
+static jsStreamConfig fake_sc;
 static natsStatus f_StreamInfo(jsStreamInfo **si, jsCtx *js, const char *stream,
 	jsOptions *o, jsErrCode *je)
 {
@@ -228,6 +234,14 @@ static natsStatus f_StreamInfo(jsStreamInfo **si, jsCtx *js, const char *stream,
 		return NATS_ERR;
 	memset(&fake_si, 0, sizeof fake_si);
 	fake_si.State.LastSeq = cf.stream_last;
+	fake_subject.Subject = cf.subject;
+	if (cf.subject)
+		fake_si.State.Subjects = &fake_subjects;
+	memset(&fake_sc, 0, sizeof fake_sc);
+	fake_sc.AllowMsgTTL = cf.allow_msg_ttl;
+	fake_sc.MaxMsgsPerSubject = cf.max_per_key;
+	fake_sc.SubjectDeleteMarkerTTL = cf.marker_ttl;
+	fake_si.Config = &fake_sc;
 	*si = &fake_si;
 	return NATS_OK;
 }
@@ -236,10 +250,46 @@ static void f_SIDestroy(jsStreamInfo *si) { (void)si; }
 static natsStatus f_History(kvEntryList *l, kvStore *kv, const char *key,
 	const kvWatchOptions *o)
 {
-	(void)kv; (void)o;
+	(void)kv;
 	rec("history", key);
+	cf.list_timeout = o ? o->Timeout : 0;
 	memset(l, 0, sizeof *l);
 	return NATS_NOT_FOUND;
+}
+
+static natsStatus f_LastMsg(natsMsg **m, jsCtx *js, const char *stream,
+	const char *subject, jsOptions *o, jsErrCode *je)
+{
+	(void)js; (void)stream; (void)o; (void)je;
+	rec("last_msg", subject);
+	*m = (natsMsg *)&obj_msg;
+	return NATS_OK;
+}
+static uint64_t f_MsgSeq(natsMsg *m) { (void)m; return cf.last_seq; }
+static int64_t f_MsgTime(natsMsg *m) { (void)m; return cf.last_time; }
+static natsStatus f_HeaderGet(natsMsg *m, const char *k, const char **v)
+{
+	(void)m;
+	if (strcmp(k, "Nats-TTL") || !cf.last_ttl)
+		return NATS_NOT_FOUND;
+	*v = cf.last_ttl;
+	return NATS_OK;
+}
+static natsStatus f_Put(uint64_t *rev, kvStore *kv, const char *key,
+	const void *data, int len)
+{
+	(void)kv;
+	rec("put", key);
+	keep(data, len);
+	*rev = 1;
+	return NATS_OK;
+}
+
+static natsStatus f_Delete(kvStore *kv, const char *key)
+{
+	(void)kv;
+	rec("delete", key);
+	return cf.delete_status;
 }
 
 static void f_AckDestroy(jsPubAck *pa) { (void)pa; }
@@ -295,6 +345,14 @@ static int f_query(const cdb_filter_t *f, char ***keys, int *count)
 	*keys = cf.match;
 	*count = cf.n_match;
 	return 0;
+}
+static int f_resolve(const str *field, const str *val, char *out, int out_len)
+{
+	(void)field; (void)val;
+	rec("resolve", NULL);
+	if (cf.resolve_rc == 1)
+		snprintf(out, (size_t)out_len, "%s", cf.resolve_key);
+	return cf.resolve_rc;
 }
 static void f_release(char **keys, int count)
 { (void)keys; (void)count; cf.n_release++; }
@@ -366,7 +424,14 @@ void cn_ut_fake_begin(void)
 	fake_dl.kvStore_UpdateString = f_UpdateString;
 	fake_dl.kvStore_PutString = f_PutString;
 	fake_dl.kvStore_CreateString = f_CreateString;
+	fake_dl.jsOptions_Init = f_JsOptInit;
 	fake_dl.js_GetStreamInfo = f_StreamInfo;
+	fake_dl.js_GetLastMsg = f_LastMsg;
+	fake_dl.natsMsg_GetSequence = f_MsgSeq;
+	fake_dl.natsMsg_GetTime = f_MsgTime;
+	fake_dl.natsMsgHeader_Get = f_HeaderGet;
+	fake_dl.kvStore_Put = f_Put;
+	fake_dl.kvStore_Delete = f_Delete;
 	fake_dl.kvStore_History = f_History;
 	fake_dl.jsStreamInfo_Destroy = f_SIDestroy;
 
@@ -384,6 +449,7 @@ void cn_ut_fake_begin(void)
 	cdbn_fts.count = f_count;
 	cdbn_fts.remove_fields = f_remove_fields;
 	cdbn_fts.query_match_keys = f_query;
+	cdbn_fts.resolve_key = f_resolve;
 	cdbn_fts.release_keyset = f_release;
 	cdbn_fts_on = 1;
 	index_resync_on_reconnect = 1;
@@ -432,6 +498,7 @@ int cn_ut_pk_read(const char *aor, const char *stored, int *n_contacts,
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)&obj_kv;
+	ncon.bucket_name = kv_bucket;
 	con.data = &ncon;
 	memset(&f, 0, sizeof f);
 	f.key.name.s = "aor";

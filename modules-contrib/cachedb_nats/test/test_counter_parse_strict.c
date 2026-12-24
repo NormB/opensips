@@ -52,6 +52,8 @@ static int counter_op(const char *stored, int delta, int *new_val,
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)cn_ut_fake_kv();
+	ncon.bucket_name = "b";
+	cf.have_stream_last = 1;
 	con.data = &ncon;
 	cf.seq[0] = '\0';
 	cf.published[0] = '\0';

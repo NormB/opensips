@@ -91,6 +91,16 @@ typedef struct _nats_cachedb_con {
     nats_epoch_t kv_epoch;              /* epoch tag of the kv
                                          * handle (modules-contrib/nats/nats_epoch.h);
                                          * see nats_con_refresh_kv(). */
+    int key_ttl;                        /* whether the bucket takes an
+                                         * expiry per key: 1 yes, -1 no,
+                                         * 0 not asked since the last
+                                         * connect */
+    unsigned int key_ttl_asked;         /* get_ticks() of the answer */
+    time_t key_ttl_logged;              /* time() of the last error "no" */
+    int one_msg;                        /* the bucket has a history of 1 */
+    int64_t key_ttl_min;                /* a shorter expiry, in seconds, is
+                                         * raised to this by the server */
+    int key_ttl_warned;                 /* ... which was logged */
 } nats_cachedb_con;
 
 /*
@@ -159,11 +169,9 @@ int nats_cache_get(cachedb_con *con, str *attr, str *val);
  * @param con      cachedb connection.
  * @param attr     Key string.
  * @param val      Value string to store.
- * @param expires  TTL in seconds (0 = use bucket default).
- *                 Note: NATS KV TTL is bucket-wide; per-key TTL is
- *                 not supported.  This parameter is accepted for API
- *                 compatibility but only takes effect at bucket creation.
- * @return         0 on success, -1 on error.
+ * @param expires  Seconds after which the server removes the key; 0: never.
+ * @return         0 on success, -1 on error, also when the bucket takes no
+ *                 expiry per key: nothing is stored then.
  */
 int nats_cache_set(cachedb_con *con, str *attr, str *val, int expires);
 
@@ -202,7 +210,8 @@ int nats_cache_remove_unsupported(cachedb_con *con, str *attr, const str *key);
  * @param con      cachedb connection.
  * @param attr     Key string.
  * @param val      Value to add (can be negative for subtraction).
- * @param expires  TTL in seconds (see nats_cache_set note).
+ * @param expires  Seconds after which the server removes the key; 0: the key
+ *                 keeps the expiry it has.
  * @param new_val  Output: the resulting counter value after addition.
  * @return         0 on success, -1 on error (including CAS exhaustion).
  */
@@ -216,7 +225,7 @@ int nats_cache_add(cachedb_con *con, str *attr, int val, int expires, int *new_v
  * @param con      cachedb connection.
  * @param attr     Key string.
  * @param val      Value to subtract.
- * @param expires  TTL in seconds (see nats_cache_set note).
+ * @param expires  As for nats_cache_add().
  * @param new_val  Output: the resulting counter value after subtraction.
  * @return         0 on success, -1 on error.
  */

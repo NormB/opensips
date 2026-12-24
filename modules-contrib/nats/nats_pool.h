@@ -283,6 +283,11 @@ void nats_pool_unregister(void);
 int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns);
 #endif
 
+/* A bucket that the pool creates keeps the server's marker of an expired key
+ * for so long, in seconds: a watcher learns of the expiry from it.  With a
+ * history above 1 it is 1 s (see nats_pool_get_kv()). */
+#define NATS_KV_EXPIRY_MARKER_SECS   60
+
 /*
  *: read the bound bucket's backing-stream MaxMsgsPerSubject
  * (the KV history depth) into *out_mmps, for startup surfacing of a

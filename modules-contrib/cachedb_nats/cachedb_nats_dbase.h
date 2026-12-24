@@ -107,6 +107,50 @@ extern int   nats_map_marker_ttl;
  */
 int validate_kv_key(const str *s);
 
+/* Limit, in ms, for a whole listing of keys.  It is many messages and not one
+ * request, so kv_op_timeout_ms does not fit; libnats has no limit of its own. */
+#define NATS_KV_LIST_TIMEOUT_MS   30000
+
+/* The expiry of a single key (cachedb_nats_dbase.c).  Of @ncon they use the
+ * bucket name and the remembered answer only. */
+
+/**
+ * Whether the bucket takes an expiry per key (allow_msg_ttl).
+ *
+ * @param must  the caller cannot do without: a "no" is asked again at once
+ *              and logged as an error.
+ * @return 1 yes, 0 no, -1 without an answer (logged).
+ */
+int nats_con_key_ttl(nats_cachedb_con *ncon, int must);
+
+/* what an error proposes for `nats kv edit --marker-ttl`: no expiry can be
+ * shorter where a key has more than one message */
+#define NATS_MARKER_TTL(ncon)   ((ncon)->one_msg ? "30s" : "1s")
+
+/**
+ * Log, once per connection, that the server will keep a key longer than the
+ * @ttl seconds asked (after nats_con_key_ttl()).
+ */
+void nats_key_ttl_check_min(nats_cachedb_con *ncon, int64_t ttl);
+
+/**
+ * The seconds that the value of @key at revision @rev has left, at least 1;
+ * 0 if it does not expire.  Its age is taken with this host's clock.
+ *
+ * @return 0, 1 if the key has another revision by now, -1 on error (logged).
+ */
+int nats_key_ttl_left(nats_cachedb_con *ncon, const char *key, uint64_t rev,
+	int64_t *left);
+
+/**
+ * Write a value that the server removes after @ttl seconds; with @last, only
+ * over that revision.  Older revisions of the key are dropped.  @je is the
+ * server's error code: 10071 for another revision than @last.
+ */
+natsStatus nats_put_expiring(nats_cachedb_con *ncon, const char *key,
+	const char *data, int len, int64_t ttl, uint64_t last, uint64_t *rev,
+	jsErrCode *je);
+
 /**
  * Should a failed KV compare-and-swap write be retried?  Only an actual
  * conflict (revision mismatch / key already exists) is retryable; a

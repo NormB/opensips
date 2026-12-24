@@ -48,6 +48,8 @@ static void fake_con(void)
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)cn_ut_fake_kv();
+	ncon.bucket_name = "b";
+	cf.have_stream_last = 1;
 	con.data = &ncon;
 }
 

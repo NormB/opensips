@@ -56,6 +56,7 @@ struct cn_ut_fake {
 	int  n_next, i_next;
 	struct cn_ut_entry get;      /* kvStore_Get's answer */
 	int  create_status;          /* kvStore_CreateWithTTL */
+	int  delete_status;          /* kvStore_Delete */
 	int  publish_status;         /* js_PublishMsg */
 	int  publish_jerr;
 	uint64_t publish_seq;        /* the ack's sequence */
@@ -63,8 +64,20 @@ struct cn_ut_fake {
 	char published[512];         /* the last row value written */
 	const char *msg_data;        /* ... as handed to natsMsg_Create */
 	int  msg_len;
+	int64_t publish_ttl;         /* jsPubOptions.MsgTTL, ms */
+	int64_t create_ttl;          /* kvStore_CreateWithTTL's, ms */
+	uint64_t last_seq;           /* js_GetLastMsg: the message's sequence */
+	const char *last_ttl;        /* ... its Nats-TTL header, or NULL */
+	int64_t last_time;           /* ... its time, ns */
+	int  allow_msg_ttl;          /* the stream takes an expiry per key */
 	int  have_stream_last;       /* js_GetStreamInfo answers */
 	uint64_t stream_last;
+	int64_t max_per_key;         /* ... MaxMsgsPerSubject */
+	int64_t marker_ttl;          /* ... SubjectDeleteMarkerTTL, ns */
+	int64_t list_timeout;        /* the limit given to the last listing, ms */
+	int  resolve_rc;             /* fts resolve_key: its answer and key */
+	const char *resolve_key;
+	const char *subject;         /* the one subject js_GetStreamInfo lists */
 	char val_buf[128];           /* a mutable value (see scribble) */
 	int  scribble;               /* kvEntry_Destroy overwrites val_buf */
 	char *match[4];              /* query_match_keys answers these */
@@ -82,6 +95,7 @@ struct cn_ut_fake {
 };
 
 extern struct cn_ut_fake cf;
+extern char *kv_bucket;          /* the bucket that the search index covers */
 
 void cn_ut_fake_begin(void);
 void cn_ut_fake_end(void);

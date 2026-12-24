@@ -56,9 +56,13 @@
 
 #include "../../dprint.h"
 #include "../../mem/mem.h"
+#include "../../timer.h"
 #include "../../cachedb/cachedb.h"
 
 #include "cachedb_nats_dbase.h"
+#include "cachedb_nats_expiry.h"   /* subject, publish classification */
+#include "cachedb_nats_json_internal.h"   /* row key, cdbn_fts */
+#include "cachedb_nats_json.h"
 #include "cachedb_nats_url.h"
 #include "cachedb_nats_watch.h"
 #include "cachedb_nats_stats.h"
@@ -259,6 +263,7 @@ int nats_con_refresh_kv(nats_cachedb_con *ncon)
 		return -1;
 	}
 	nats_epoch_adopt(&ncon->kv_epoch, epoch);
+	ncon->key_ttl = 0;
 
 	LM_INFO("refreshed KV handle (epoch %d)\n", epoch);
 	return 0;
@@ -474,26 +479,215 @@ int nats_cache_get(cachedb_con *con, str *attr, str *val)
 	return 0;
 }
 
+/* A "no" is asked again after so many seconds: the bucket can be changed */
+#define NATS_KEY_TTL_REASK   60
+
+/* Asked, and not learned from a refused write: a server before 2.11 stores the
+ * value and ignores the expiry. */
+int nats_con_key_ttl(nats_cachedb_con *ncon, int must)
+{
+	char stream[160];
+	jsStreamInfo *si = NULL;
+	jsErrCode je = 0;
+	jsCtx *js;
+	natsStatus s;
+
+	if (ncon->key_ttl > 0)
+		return 1;
+	if (ncon->key_ttl < 0 && !must &&
+			get_ticks() - ncon->key_ttl_asked < NATS_KEY_TTL_REASK)
+		return 0;
+
+	js = nats_pool_get_js();
+	snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name);
+	s = js ? nats_dl.js_GetStreamInfo(&si, js, stream, NULL, &je) :
+		NATS_NOT_YET_CONNECTED;
+	if (s != NATS_OK || !si || !si->Config) {
+		LM_ERR("cannot tell whether bucket '%s' takes an expiry per key: "
+			"%s (jsErrCode %d)\n", ncon->bucket_name, NATS_ERR_TEXT(s), je);
+		if (si)
+			nats_dl.jsStreamInfo_Destroy(si);
+		return -1;
+	}
+	ncon->key_ttl = si->Config->AllowMsgTTL ? 1 : -1;
+	ncon->one_msg = si->Config->MaxMsgsPerSubject == 1;
+	/* the server's rule (stream.go, processJetStreamMsg()) */
+	ncon->key_ttl_min = ncon->one_msg ? 0 :
+		si->Config->SubjectDeleteMarkerTTL / 1000000000LL;
+	ncon->key_ttl_asked = get_ticks();
+	nats_dl.jsStreamInfo_Destroy(si);
+	if (ncon->key_ttl > 0)
+		return 1;
+
+	if (must && nats_rl_pass(&ncon->key_ttl_logged, time(NULL), 30))
+		LM_ERR("bucket '%s' takes no expiry per key: nothing with an expiry "
+			"is stored there.  Switch it on (nats-server 2.11 or later): "
+			"nats kv edit %s --marker-ttl %s (repeats suppressed for "
+			"30s)\n", ncon->bucket_name, ncon->bucket_name,
+			NATS_MARKER_TTL(ncon));
+	return 0;
+}
+
+void nats_key_ttl_check_min(nats_cachedb_con *ncon, int64_t ttl)
+{
+	if (ncon->key_ttl_warned || ttl >= ncon->key_ttl_min)
+		return;
+	ncon->key_ttl_warned = 1;
+	LM_WARN("bucket '%s': the server makes an expiry of %lld s last %lld s, "
+		"the TTL of the stream's delete markers, as the stream keeps more "
+		"than one message per key.  Shorten that TTL: nats kv edit %s "
+		"--marker-ttl 1s (logged once)\n", ncon->bucket_name,
+		(long long)ttl, (long long)ncon->key_ttl_min, ncon->bucket_name);
+}
+
+/* nats_key_ttl_parse() — a Nats-TTL header in seconds, rounded up: a number of
+ * seconds or a duration such as "1h2m3s"; 0 for "never", -1 if it is neither */
+static int64_t nats_key_ttl_parse(const char *v)
+{
+	static const struct { const char *unit; double secs; } units[] = {
+		/* "ms" before "m" */
+		{"ms", 1e-3}, {"us", 1e-6}, {"\xc2\xb5s", 1e-6}, {"ns", 1e-9},
+		{"h", 3600}, {"m", 60}, {"s", 1} };
+	double secs = 0, n;
+	int64_t whole;
+	char *end;
+	size_t i;
+
+	if (!strcmp(v, "never"))
+		return 0;
+	if (!*v)
+		return -1;
+	while (*v) {
+		if ((*v < '0' || *v > '9') && *v != '.')
+			return -1;
+		n = strtod(v, &end);
+		if (end == v)
+			return -1;
+		if (!*end && secs == 0) {
+			secs = n;
+			break;
+		}
+		for (i = 0; i < sizeof units / sizeof *units; i++)
+			if (!strncmp(end, units[i].unit, strlen(units[i].unit)))
+				break;
+		if (i == sizeof units / sizeof *units)
+			return -1;
+		secs += n * units[i].secs;
+		v = end + strlen(units[i].unit);
+	}
+	if (!(secs < 1e10))
+		return -1;
+	whole = (int64_t)secs;
+	return whole + (whole < secs);
+}
+
+int nats_key_ttl_left(nats_cachedb_con *ncon, const char *key,
+		uint64_t rev, int64_t *left)
+{
+	char stream[160], subject[NATS_KEY_BUF_SIZE + 160];
+	natsMsg *msg = NULL;
+	const char *v = NULL;
+	struct timespec now;
+	jsErrCode je = 0;
+	jsCtx *js = nats_pool_get_js();
+	natsStatus s;
+	int64_t ttl;
+	int rc = 0;
+
+	*left = 0;
+	if (nats_kv_key_to_subject(ncon->bucket_name, key, subject,
+			sizeof subject) < 0)
+		return -1;
+	snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name);
+	s = js ? nats_dl.js_GetLastMsg(&msg, js, stream, subject, NULL, &je) :
+		NATS_NOT_YET_CONNECTED;
+	if (s == NATS_NOT_FOUND)
+		return 1;
+	if (s != NATS_OK || !msg) {
+		LM_ERR("cannot read the expiry of a key in bucket '%s': %s "
+			"(jsErrCode %d)\n", ncon->bucket_name, NATS_ERR_TEXT(s), je);
+		return -1;
+	}
+	if (nats_dl.natsMsg_GetSequence(msg) != rev)
+		rc = 1;
+	else if (nats_dl.natsMsgHeader_Get(msg, "Nats-TTL", &v) == NATS_OK && v) {
+		ttl = nats_key_ttl_parse(v);
+		if (ttl < 0) {
+			LM_ERR("a key in bucket '%s' has the expiry '%s', which "
+				"is not understood\n", ncon->bucket_name, v);
+			rc = -1;
+		} else if (ttl > 0) {
+			clock_gettime(CLOCK_REALTIME, &now);
+			*left = ttl - ((int64_t)now.tv_sec -
+				nats_dl.natsMsg_GetTime(msg) / 1000000000LL);
+			if (*left < 1)
+				*left = 1;
+			if (*left > ttl)
+				*left = ttl;
+		}
+	}
+	nats_dl.natsMsg_Destroy(msg);
+	return rc;
+}
+
+/* The rollup drops the older revisions of the key, if the bucket keeps any: at
+ * the end of this one the value before it would be the last one again.  Not
+ * without need: a server before 2.14.8 / 2.15.1 leaks an entry for a message
+ * with a TTL that a rollup removes. */
+natsStatus nats_put_expiring(nats_cachedb_con *ncon, const char *key,
+		const char *data, int len, int64_t ttl, uint64_t last,
+		uint64_t *rev, jsErrCode *je)
+{
+	char subject[NATS_KEY_BUF_SIZE + 160];
+	natsMsg *m = NULL;
+	jsPubAck *pa = NULL;
+	jsPubOptions o;
+	jsCtx *js = nats_pool_get_js();
+	natsStatus s;
+
+	*je = 0;
+	if (!js)
+		return NATS_NOT_YET_CONNECTED;
+	if (nats_kv_key_to_subject(ncon->bucket_name, key, subject,
+			sizeof subject) < 0)
+		return NATS_INVALID_SUBJECT;
+	nats_key_ttl_check_min(ncon, ttl);
+	s = nats_dl.natsMsg_Create(&m, subject, NULL, data, len);
+	if (s != NATS_OK)
+		return s;
+	if (!ncon->one_msg)
+		s = nats_dl.natsMsgHeader_Set(m, "Nats-Rollup", "sub");
+	if (s == NATS_OK) {
+		nats_dl.jsPubOptions_Init(&o);
+		o.MsgTTL = ttl * 1000;
+		o.ExpectLastSubjectSeq = last;
+		s = nats_dl.js_PublishMsg(&pa, js, m, &o, je);
+		if (s == NATS_OK && pa)
+			*rev = pa->Sequence;
+		nats_dl.jsPubAck_Destroy(pa);
+	}
+	nats_dl.natsMsg_Destroy(m);
+	return s;
+}
+
 /**
  * nats_cache_set() — store a key-value pair in the NATS KV store.
  *
- * Performs a kvStore_PutString to write (or overwrite) the value for the
- * given key.  The value is copied into a null-terminated buffer before
- * passing to the NATS C API.
+ * Writes (or overwrites) the value of the given key.
  *
  * @param con      cachedb connection handle.
  * @param attr     Key (OpenSIPS str).
  * @param val      Value to store (OpenSIPS str).
- * @param expires  Per-key TTL in seconds.  Accepted for API compatibility
- *                 but ignored — NATS JetStream KV only supports bucket-level
- *                 TTL, which is configured at bucket creation time.
- * @return  0 on success, -1 on error.
+ * @param expires  Seconds after which the server removes the key; 0: never.
+ * @return  0 on success, -1 on error, also when the bucket takes no expiry
+ *          per key: nothing is stored then.
  */
 int nats_cache_set(cachedb_con *con, str *attr, str *val, int expires)
 {
 	nats_cachedb_con *ncon;
 	natsStatus s;
-	uint64_t rev;
+	uint64_t rev = 0;
+	jsErrCode je = 0;
 	char key_buf[NATS_KEY_BUF_SIZE];
 
 	if (!con || !attr || !val) {
@@ -503,6 +697,10 @@ int nats_cache_set(cachedb_con *con, str *attr, str *val, int expires)
 	/* A negative length would reach kvStore_Put as a garbage size. */
 	if (val->len < 0) {
 		LM_ERR("negative value length (%d)\n", val->len);
+		return -1;
+	}
+	if (expires < 0) {
+		LM_ERR("negative expiry (%d s): nothing is stored\n", expires);
 		return -1;
 	}
 
@@ -521,26 +719,29 @@ int nats_cache_set(cachedb_con *con, str *attr, str *val, int expires)
 	if (nats_str_to_buf(attr, key_buf, sizeof(key_buf)) < 0)
 		return -1;
 
-	/* Generic cache_store() path: no per-key TTL here.  usrloc rows expire
-	 * through the reaper (cachedb_nats_expiry.c). */
-	if (expires > 0)
-		LM_DBG("per-key TTL (%d s) ignored on generic cache_store — "
-			"NATS KV uses bucket-level TTL on this path\n",
-			expires);
+	if (expires > 0 && nats_con_key_ttl(ncon, 1) != 1) {
+		NATS_CDB_STATS_INC(op_failed);
+		return -1;
+	}
 
 	/* length-aware write: the value travels as (ptr,len) --
 	 * the old NUL-termination copy (stack or a pkg alloc per >4 KB
 	 * set) existed solely to feed kvStore_PutString, which would
 	 * also silently truncate an embedded-NUL value. */
-	s = nats_dl.kvStore_Put(&rev, ncon->kv, key_buf,
-		(val->s && val->len > 0) ? val->s : NULL,
-		val->len > 0 ? val->len : 0);
+	if (expires > 0)
+		s = nats_put_expiring(ncon, key_buf,
+			(val->s && val->len > 0) ? val->s : NULL,
+			val->len > 0 ? val->len : 0, expires, 0, &rev, &je);
+	else
+		s = nats_dl.kvStore_Put(&rev, ncon->kv, key_buf,
+			(val->s && val->len > 0) ? val->s : NULL,
+			val->len > 0 ? val->len : 0);
 
 	if (s != NATS_OK) {
 		char _rk[NATS_REDACT_KEY_BUF];
 		nats_redact_key(key_buf, _rk, sizeof(_rk));
-		LM_ERR("kvStore_Put failed for key '%s': %s\n",
-			_rk, NATS_ERR_TEXT(s));
+		LM_ERR("storing key '%s' failed: %s (jsErrCode %d)\n",
+			_rk, NATS_ERR_TEXT(s), je);
 		NATS_CDB_STATS_INC(op_failed);
 		return -1;
 	}
@@ -634,6 +835,9 @@ int nats_cache_remove_unsupported(cachedb_con *con, str *attr, const str *key)
  *   4. If another writer modified the key between steps 1 and 3, the
  *      update fails with a CAS conflict — retry from step 1.
  *
+ * With an expiry the key lives that long from this write on.  Without one it
+ * keeps the time it has left, as a counter in Redis does.
+ *
  * If the key does not exist yet, kvStore_CreateString is used instead
  * (initial value = delta).  Retries up to the nats_cas_retries modparam
  * (default 10) times.
@@ -641,7 +845,8 @@ int nats_cache_remove_unsupported(cachedb_con *con, str *attr, const str *key)
  * @param con      cachedb connection handle.
  * @param attr     Counter key (OpenSIPS str).
  * @param delta    Value to add (positive) or subtract (negative).
- * @param expires  Per-key TTL (ignored, see nats_cache_set).
+ * @param expires  Seconds after which the server removes the key; 0: leave
+ *                 the expiry of the key as it is.
  * @param new_val  [out] Receives the new counter value on success (may be NULL).
  * @return  0 on success, -1 on error or CAS exhaustion.
  */
@@ -679,7 +884,10 @@ static int nats_cache_counter_op(cachedb_con *con, str *attr, int delta,
 	natsStatus s;
 	kvEntry *entry = NULL;
 	int64_t current;
-	uint64_t last_rev, new_rev;
+	uint64_t last_rev, new_rev = 0;
+	int64_t ttl;
+	int key_ttl;
+	jsErrCode je;
 	int max_retries = nats_cas_retries > 0 ? nats_cas_retries : 1;
 	int retries = max_retries;
 	char key_buf[NATS_KEY_BUF_SIZE];
@@ -687,6 +895,11 @@ static int nats_cache_counter_op(cachedb_con *con, str *attr, int delta,
 
 	if (!con || !attr) {
 		LM_ERR("null parameter\n");
+		return -1;
+	}
+	if (expires < 0) {
+		LM_ERR("negative expiry (%d s): the counter is not changed\n",
+			expires);
 		return -1;
 	}
 
@@ -705,9 +918,11 @@ static int nats_cache_counter_op(cachedb_con *con, str *attr, int delta,
 	if (nats_str_to_buf(attr, key_buf, sizeof(key_buf)) < 0)
 		return -1;
 
-	if (expires > 0)
-		LM_DBG("per-key TTL (%d s) ignored for counter '%s'\n",
-			expires, key_buf);
+	key_ttl = nats_con_key_ttl(ncon, expires > 0);
+	if (key_ttl < 0 || (expires > 0 && !key_ttl)) {
+		NATS_CDB_STATS_INC(op_failed);
+		return -1;
+	}
 
 	/* CAS retry loop: each iteration reads the current value and
 	 * attempts a conditional write.  On conflict (another process
@@ -777,14 +992,36 @@ static int nats_cache_counter_op(cachedb_con *con, str *attr, int delta,
 		}
 		snprintf(buf, sizeof(buf), "%lld", (long long)current);
 
+		ttl = expires;
+		if (!expires && key_ttl && last_rev > 0) {
+			int rc = nats_key_ttl_left(ncon, key_buf, last_rev, &ttl);
+
+			if (rc < 0) {
+				NATS_CDB_STATS_INC(op_failed);
+				return -1;
+			}
+			if (rc > 0) {
+				NATS_CDB_STATS_INC(cas_retry);
+				continue;
+			}
+		}
+
 		/* Step 3: conditional write.  UpdateString checks that the
 		 * key's revision still matches last_rev (CAS semantics).
 		 * CreateString fails if the key already exists (another
 		 * process created it between our Get and this call). */
-		if (last_rev > 0)
+		je = 0;
+		if (last_rev > 0 && ttl > 0)
+			s = nats_put_expiring(ncon, key_buf, buf, (int)strlen(buf),
+				ttl, last_rev, &new_rev, &je);
+		else if (last_rev > 0)
 			s = nats_dl.kvStore_UpdateString(&new_rev, ncon->kv, key_buf,
 				buf, last_rev);
-		else
+		else if (ttl > 0) {
+			nats_key_ttl_check_min(ncon, ttl);
+			s = nats_dl.kvStore_CreateWithTTL(&new_rev, ncon->kv, key_buf,
+				buf, (int)strlen(buf), ttl * 1000);
+		} else
 			s = nats_dl.kvStore_CreateString(&new_rev, ncon->kv, key_buf, buf);
 
 		if (s == NATS_OK) {
@@ -800,10 +1037,11 @@ static int nats_cache_counter_op(cachedb_con *con, str *attr, int delta,
 		 * is worth retrying.  A timeout or connection error is not a
 		 * conflict -- retrying it just burns the whole budget on a
 		 * degraded broker, stalling the worker -- so bail immediately. */
-		if (!nats_cas_should_retry(s) || !nats_pool_is_connected()) {
-			LM_WARN("counter '%s' CAS write failed (%s); not a conflict "
-				"-- bailing instead of exhausting the retry budget\n",
-				key_buf, NATS_ERR_TEXT(s));
+		if (!nats_cas_should_retry(s) || !nats_pool_is_connected() ||
+				(je && cdbn_ttl_classify(TTL_PUB_JS_ERR, je) != TTL_RETRY)) {
+			LM_WARN("counter '%s' CAS write failed (%s, jsErrCode %d); not "
+				"a conflict -- bailing instead of exhausting the retry "
+				"budget\n", key_buf, NATS_ERR_TEXT(s), je);
 			return -1;
 		}
 
@@ -830,7 +1068,7 @@ static int nats_cache_counter_op(cachedb_con *con, str *attr, int delta,
  * @param con      cachedb connection handle.
  * @param attr     Counter key (OpenSIPS str).
  * @param val      Amount to add.
- * @param expires  Per-key TTL (ignored).
+ * @param expires  See nats_cache_counter_op().
  * @param new_val  [out] Receives the new counter value (may be NULL).
  * @return  0 on success, -1 on error.
  */
@@ -849,7 +1087,7 @@ int nats_cache_add(cachedb_con *con, str *attr, int val, int expires,
  * @param con      cachedb connection handle.
  * @param attr     Counter key (OpenSIPS str).
  * @param val      Amount to subtract.
- * @param expires  Per-key TTL (ignored).
+ * @param expires  See nats_cache_counter_op().
  * @param new_val  [out] Receives the new counter value (may be NULL).
  * @return  0 on success, -1 on error.
  */
