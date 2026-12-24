@@ -1798,7 +1798,9 @@ run_cb:
 		logic_key.len = dlg->logic_key.len;
 	}
 
-	set_dlg_state( dlg, method_value);
+	/* the CANCEL of a re-INVITE does not end the call */
+	if (method_value != METHOD_CANCEL || dlg->state != B2B_MODIFIED)
+		set_dlg_state( dlg, method_value);
 
 	UPDATE_DBFLAG(dlg);
 /*
@@ -1857,6 +1859,9 @@ run_cb:
 		B2BE_LOCK_RELEASE(table, hash_index);
 		goto scb_drop_msg;
 	}
+	/* the 200 OK may have been sent before b2b_logic saw the CANCEL */
+	if (dlg_ref && method_value == METHOD_CANCEL)
+		dlg_state = dlg->state;
 
 	if(dlg_state>B2B_CONFIRMED)
 	{
