@@ -90,11 +90,11 @@ static int s_no_jetstream_context(void)
 	ef.pool_js = NULL;
 	good = event_nats_test_child_init(1) == 0 && ef.n_pool_get_js == 1
 		&& strstr(en_ut_log(), "JetStream publishes will fail") != NULL
-		/* without a context a JetStream publish goes out as a core
-		 * one: delivered, though not stored */
-		&& nats_js_publish_async("ut.subject", "x", 1, NULL) == 0
-		&& ef.n_js_publish == 0 && ef.n_publish == 1
-		&& en_ut_counters_added(c, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+		/* not sent as a core publish: that is not stored */
+		&& nats_js_publish_async("ut.subject", "x", 1, NULL) == -1
+		&& ef.n_js_publish == 0 && ef.n_publish == 0
+		&& en_ut_counters_added(c, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+		&& strstr(en_ut_log(), "no JetStream context") != NULL;
 	nats_jetstream = saved;
 	return good;
 }
@@ -136,7 +136,7 @@ void en_ut_degraded(void)
 		s_rank_not_admitted);
 	en_ut_run("a connection: publishes go out", s_connection);
 	en_ut_run("jetstream=1 without a JetStream context: child_init succeeds, "
-		"publishes go out as core publishes", s_no_jetstream_context);
+		"JetStream publishes fail and are counted", s_no_jetstream_context);
 	en_ut_run("jetstream=1 with a context: JetStream publishes",
 		s_jetstream_context);
 }

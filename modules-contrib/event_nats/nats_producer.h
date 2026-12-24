@@ -61,7 +61,7 @@ void nats_producer_set_connection(natsConnection *nc);
  * Set the JetStream context handle for this worker process.
  *
  * Must be called from child_init.  If NULL is passed (JetStream not
- * available), nats_js_publish_async() will fall back to core publish.
+ * available), nats_js_publish_async() fails.
  *
  * @param js  JetStream context handle, or NULL if JS is unavailable.
  *
@@ -95,13 +95,14 @@ int nats_publish(const char *subject, const void *data, int len);
  * wait of js_ack_timeout_ms; it returns immediately and the pool's
  * AckHandler tracks the ack, resending the message if the ack fails
  * (updating the js_ack_ok / js_ack_failed / js_retried / js_duplicate
- * stats).  If no JetStream context is set, falls back to nats_publish().
+ * stats).  Without a JetStream context it fails: a core publish would
+ * neither be stored nor acknowledged.
  *
  * @param subject  NATS subject string (must map to a JetStream stream).
  * @param data     Pointer to message payload.
  * @param len      Length of the payload in bytes.
  * @param msg_id   Nats-Msg-Id (NUL-terminated), or NULL to generate one.
- * @return         0 on success (or successful fallback), -1 on error.
+ * @return         0 on success, -1 on error.
  *
  * Thread safety: Safe to call from any OpenSIPS worker process context.
  */

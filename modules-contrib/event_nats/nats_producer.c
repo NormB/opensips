@@ -165,7 +165,7 @@ int nats_publish(const char *subject, const void *data, int len)
  * context for async publish, with a Nats-Msg-Id header (@msg_id, or a
  * generated one) and a wait of js_ack_timeout_ms for its ack; the pool's
  * ack handler resends it if the ack fails (nats_js_retry.h).
- * Falls back to core NATS publish if the JetStream context is not set.
+ * Fails if the JetStream context is not set.
  *
  * @param subject  Null-terminated NATS subject string.
  * @param data     Message payload bytes.
@@ -179,7 +179,12 @@ int nats_js_publish_async(const char *subject, const void *data, int len,
     char gen[NATS_MSG_ID_BUF];
     jsPubOptions po;
 
-    if (!_js) return nats_publish(subject, data, len);
+    if (!_js) {
+        LM_ERR("JetStream async publish to '%s': no JetStream context\n",
+               subject);
+        NATS_STATS_BUMP(failed);
+        return -1;
+    }
 
     if (!msg_id) {
         if (nats_producer_next_msg_id(gen, sizeof gen) < 0) {
