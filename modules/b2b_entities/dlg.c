@@ -1652,6 +1652,23 @@ logic_notify:
 					B2BE_LOCK_RELEASE(table, hash_index);
 					goto scb_drop_msg;
 				} else
+				if(dlg->uas_tran && dlg->uas_tran!=T_UNDEFINED &&
+				method_value==METHOD_BYE && dlg->state>=B2B_CONFIRMED)
+				{
+					/* a BYE that overtook the ACK of the 200 OK, or that
+					 * meets an open re-INVITE of its own: the call is up,
+					 * and this ends it as any BYE does */
+					if (dlg->uas_tran->uas.status>=200) {
+						tmb.t_release_trans(dlg->uas_tran);
+					} else {
+						str text_term = str_init("Request Terminated");
+						if(run_tm_api(&tmb, t_reply_with_body, dlg->uas_tran, 487,
+						&text_term, 0, 0, &to_tag) < 0)
+							LM_ERR("failed to send reply with tm\n");
+					}
+					tmb.unref_cell(dlg->uas_tran);
+					dlg->uas_tran = NULL;
+				} else
 				if(dlg->uas_tran && dlg->uas_tran!=T_UNDEFINED)
 				{
 					if (method_value != METHOD_BYE) {

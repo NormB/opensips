@@ -1881,6 +1881,12 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 		switch (request_id)
 		{
 			case B2B_ACK:
+				if (!(flags & B2B_NOTIFY_FL_ACK_NEG)) {
+					/* overtaken by the BYE of the same end, whose answer
+					 * ends the session */
+					LM_DBG("ACK for a 200 OK after the end of the call\n");
+					goto done;
+				}
 				LM_DBG("ACK for a negative reply\n");
 				break;
 			case B2B_BYE:
