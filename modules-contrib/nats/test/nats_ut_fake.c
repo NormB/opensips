@@ -29,6 +29,7 @@
 #include <fcntl.h>
 
 #include "../../../dprint.h"
+#include "../../../ipc.h"
 #include "../nats_dl.h"
 #include "../nats_pool.h"
 
@@ -36,6 +37,12 @@
 #include "nats_ut_log.h"
 
 struct nats_ut_fake nf;
+
+/* what the pool's callbacks report is logged at once, by this process */
+extern int (*nats_ut_notice_dispatch)(ipc_rpc_f *rpc, void *param);
+
+static int f_notice(ipc_rpc_f *rpc, void *param)
+{ rpc(0, param); return 0; }
 
 static int fake_obj;
 
@@ -77,8 +84,6 @@ static natsStatus f_ClosedCB(natsOptions *o, natsConnectionHandler cb, void *cl)
 { (void)o; (void)cl; nf.closed_cb = cb; return NATS_OK; }
 static natsStatus f_ErrorHandler(natsOptions *o, natsErrHandler cb, void *cl)
 { (void)o; (void)cl; nf.error_cb = cb; return NATS_OK; }
-static natsStatus f_IgnoreAuthErrorAbort(natsOptions *o, bool v)
-{ (void)o; nf.last_ignore_auth = v ? 1 : 0; return nf.ignore_auth_status; }
 static natsStatus f_ReconnectOnProtocolError(natsOptions *o, bool v)
 { (void)o; nf.last_reconnect_on_error = v ? 1 : 0; return NATS_OK; }
 static natsStatus f_ReadLastError(natsConnection *nc, char *buf, size_t n)
@@ -87,7 +92,7 @@ static natsStatus f_ReadLastError(natsConnection *nc, char *buf, size_t n)
 static natsStatus f_MaxPingsOut(natsOptions *o, int v)
 { (void)o; nf.last_max_pings_out = v; return NATS_OK; }
 static natsStatus f_IgnoreAuthAbort(natsOptions *o, bool v)
-{ (void)o; nf.ignore_auth_abort = v; return NATS_OK; }
+{ (void)o; nf.ignore_auth_abort = v; return nf.ignore_auth_status; }
 static natsStatus f_MaxReconnect(natsOptions *o, int v)
 { (void)o; nf.last_max_reconnect = v; return NATS_OK; }
 static natsStatus f_NoRandomize(natsOptions *o, bool v)
@@ -258,7 +263,6 @@ static void fill_table(void)
 	nats_dl.natsOptions_SetReconnectedCB = f_ReconnectedCB;
 	nats_dl.natsOptions_SetClosedCB = f_ClosedCB;
 	nats_dl.natsOptions_SetErrorHandler = f_ErrorHandler;
-	nats_dl.natsOptions_SetIgnoreAuthErrorAbort = f_IgnoreAuthErrorAbort;
 	nats_dl.natsOptions_SetReconnectOnProtocolError = f_ReconnectOnProtocolError;
 	nats_dl.natsConnection_ReadLastError = f_ReadLastError;
 	nats_dl.natsOptions_LoadCATrustedCertificates = f_CAFile;
@@ -343,6 +347,7 @@ void nats_ut_begin(void)
 	fill_table();
 	reset_recorders();
 	nats_pool_test_reset();
+	nats_ut_notice_dispatch = f_notice;
 	ut_log_start(L_WARN);
 }
 

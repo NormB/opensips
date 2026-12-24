@@ -777,6 +777,140 @@ static void nats_pool_unsafe_log(const char *buf, size_t len)
 	(void)n;
 }
 
+#define NATS_POOL_NOTICE_SECS 30
+
+/* What a libnats thread has to report, logged by a worker (see the callback
+ * doctrine above: LM_* is not for these threads). */
+struct pool_notice {
+	int  pid;
+	int  closed;
+	char text[256];
+};
+
+static void pool_notice_rpc(int sender, void *param)
+{
+	struct pool_notice *n = (struct pool_notice *)param;
+
+	if (n->closed)
+		LM_ERR("NATS pool: the connection of process %d is closed for good "
+			"(%s): it does without NATS until OpenSIPS is restarted\n",
+			n->pid, n->text);
+	else
+		LM_WARN("NATS pool: process %d: %s (repeats suppressed for %ds)\n",
+			n->pid, n->text, NATS_POOL_NOTICE_SECS);
+	shm_free(n);
+}
+
+#ifdef UNIT_TESTS
+/* the unit tests see what is reported */
+int (*nats_ut_notice_dispatch)(ipc_rpc_f *rpc, void *param) = ipc_dispatch_rpc;
+#define NOTICE_DISPATCH(cb, n) nats_ut_notice_dispatch((cb), (n))
+#else
+#define NOTICE_DISPATCH(cb, n) ipc_dispatch_rpc((cb), (n))
+#endif
+
+static void pool_notice(int closed, const char *text)
+{
+	struct pool_notice *n = shm_malloc(sizeof *n);
+
+	if (n) {
+		n->pid = (int)getpid();
+		n->closed = closed;
+		snprintf(n->text, sizeof n->text, "%s", text);
+		if (NOTICE_DISPATCH(pool_notice_rpc, n) == 0)
+			return;
+		shm_free(n);
+	}
+	nats_pool_unsafe_log(text, strlen(text));
+	nats_pool_unsafe_log("\n", 1);
+}
+
+/* A KV key can hold an AoR: of "$KV.<bucket>.<key>" the key is not shown. */
+static void pool_hide_kv_key(char *text)
+{
+	char *p = strstr(text, "$KV."), *end;
+
+	if (!p || !(p = strchr(p + 4, '.')) || !*++p)
+		return;
+	end = strchr(p, '"');
+	if (!end)
+		end = p + strlen(p);
+	if (end > p) {
+		*p = '*';
+		memmove(p + 1, end, strlen(end) + 1);
+	}
+}
+
+/* May @text be reported now?  Each text once per NATS_POOL_NOTICE_SECS, and at
+ * most NATS_POOL_NOTICES different ones in that time.  libnats runs its
+ * callbacks on one thread. */
+#define NATS_POOL_NOTICES 8
+static struct { unsigned int hash; time_t at; } _notices[NATS_POOL_NOTICES];
+
+static int pool_notice_due(const char *text, time_t now)
+{
+	unsigned int hash = 5381;
+	int i, slot = -1;
+
+	for (; *text; text++)
+		hash = hash * 33 + (unsigned char)*text;
+	for (i = 0; i < NATS_POOL_NOTICES; i++) {
+		if (now - _notices[i].at >= NATS_POOL_NOTICE_SECS ||
+				now < _notices[i].at)
+			slot = i;
+		else if (_notices[i].hash == hash)
+			return 0;
+	}
+	if (slot < 0)
+		return 0;
+	_notices[slot].hash = hash;
+	_notices[slot].at = now;
+	return 1;
+}
+
+/**
+ * Error callback, on a nats.c thread: the server refuses the credentials, a
+ * publish or a subscription, or libnats has another error to tell.
+ */
+static void pool_error_cb(natsConnection *nc, natsSubscription *sub,
+	natsStatus err, void *closure)
+{
+	char detail[160], text[256];
+
+	(void)sub; (void)closure;
+	detail[0] = '\0';
+	nats_dl.natsConnection_ReadLastError(nc, detail, sizeof detail);
+	if (!detail[0])
+		snprintf(detail, sizeof detail, "%s",
+			nats_dl.natsStatus_GetText(err));
+	pool_hide_kv_key(detail);
+	if (err == NATS_CONNECTION_AUTH_FAILED)
+		snprintf(text, sizeof text, "the server refuses the credentials "
+			"(%s); retrying", detail);
+	else if (err == NATS_NOT_PERMITTED)
+		snprintf(text, sizeof text, "refused by the server: %s", detail);
+	else
+		snprintf(text, sizeof text, "NATS error: %s", detail);
+	if (pool_notice_due(text, time(NULL)))
+		pool_notice(0, text);
+}
+
+/** Closed callback, on a nats.c thread: libnats will not reconnect again. */
+static void pool_closed_cb(natsConnection *nc, void *closure)
+{
+	char detail[160];
+
+	(void)closure;
+	if (atomic_load(&_closing))
+		return;
+	atomic_store(&_connected, 0);
+	atomic_store(&_closed, 1);
+	detail[0] = '\0';
+	nats_dl.natsConnection_ReadLastError(nc, detail, sizeof detail);
+	pool_hide_kv_key(detail);
+	pool_notice(1, detail[0] ? detail : "no reason given");
+}
+
 /**
  * Disconnect callback — called by nats.c I/O thread when the connection drops.
  *
@@ -1171,7 +1305,8 @@ int nats_pool_register_default(const char *url, const char *module,
  * Subsequent calls return the cached connection handle.
  *
  * The connection is NEVER destroyed or replaced after creation (except
- * at shutdown in nats_pool_destroy).  Multiple components (watcher threads,
+ * at shutdown in nats_pool_destroy), not even when libnats has closed it for
+ * good: that is logged as an error.  Multiple components (watcher threads,
  * producers, nats.c I/O threads) cache pointers to _nc and objects derived
  * from it (_js, kvStore, kvWatcher).  Destroying _nc would invalidate all
  * of them.  nats.c's built-in reconnection handles failover transparently.
@@ -1480,6 +1615,7 @@ void nats_pool_at_exit(void)
 
 natsConnection *nats_pool_get(void)
 {
+	static time_t rl_closed;
 	natsOptions *opts = NULL;
 	natsStatus s;
 
@@ -1494,8 +1630,12 @@ natsConnection *nats_pool_get(void)
 	 * Operations during the disconnected window return NATS errors,
 	 * which callers handle gracefully. The reconnect callback bumps
 	 * _reconnect_epoch so modules know to refresh KV handles. */
-	if (_nc)
+	if (_nc) {
+		if (atomic_load(&_closed) && nats_rl_pass(&rl_closed, time(NULL), 30))
+			LM_ERR("NATS pool: the connection is closed for good; restart "
+				"OpenSIPS (repeats suppressed for 30s)\n");
 		return _nc;
+	}
 
 	if (!pool_cfg) {
 		LM_ERR("NATS pool: not registered (call nats_pool_register first)\n");
@@ -1615,13 +1755,15 @@ natsConnection *nats_pool_get(void)
 	 * (INFO connect_urls) keeps working through any partition length.
 	 */
 	nats_dl.natsOptions_SetMaxReconnect(opts, -1);
-	/* A server that refuses the login twice, as one whose password is not
-	 * changed yet, would else end the connection for good, whatever the
-	 * other servers answer. */
+	/* Unlimited in spite of errors, too: by default libnats closes the
+	 * connection for good when one server refuses the credentials twice,
+	 * whatever the others answer, and at once on any other -ERR. */
 	s = nats_dl.natsOptions_SetIgnoreAuthErrorAbort(opts, true);
+	if (s == NATS_OK)
+		s = nats_dl.natsOptions_SetReconnectOnProtocolError(opts, true);
 	if (s != NATS_OK) {
-		LM_ERR("NATS pool: natsOptions_SetIgnoreAuthErrorAbort failed: %s\n",
-			nats_dl.natsStatus_GetText(s));
+		LM_ERR("NATS pool: libnats refuses to keep reconnecting after an "
+			"error of the server: %s\n", nats_dl.natsStatus_GetText(s));
 		goto error;
 	}
 	nats_dl.natsOptions_SetReconnectWait(opts, pool_cfg->reconnect_wait);
@@ -1666,6 +1808,8 @@ natsConnection *nats_pool_get(void)
 	nats_dl.natsOptions_SetMaxPingsOut(opts, nats_pool_max_pings_out);
 	nats_dl.natsOptions_SetDisconnectedCB(opts, pool_disconnected_cb, NULL);
 	nats_dl.natsOptions_SetReconnectedCB(opts, pool_reconnected_cb, NULL);
+	nats_dl.natsOptions_SetErrorHandler(opts, pool_error_cb, NULL);
+	nats_dl.natsOptions_SetClosedCB(opts, pool_closed_cb, NULL);
 
 	/* Async first connect: with the broker unreachable at BOOT,
 	 * natsConnection_Connect() returns NATS_NOT_YET_CONNECTED
@@ -1692,6 +1836,8 @@ natsConnection *nats_pool_get(void)
 
 	/* Retry connection with bounded attempts. pool_cfg->max_reconnect
 	 * gates startup only; runtime reconnection is unlimited (set above). */
+	atomic_store(&_closing, 0);
+	atomic_store(&_closed, 0);
 	{
 		int attempts = 0;
 		for (;;) {
@@ -1722,8 +1868,9 @@ natsConnection *nats_pool_get(void)
 			 * (~minutes) in every process's child_init.  Only what
 			 * libnats returns before it starts dialing lands here; a
 			 * refused password or handshake surfaces as
-			 * NATS_NOT_YET_CONNECTED above, like a down broker. */
-			if (s == NATS_SSL_ERROR ||
+			 * NATS_NOT_YET_CONNECTED above, like a down broker.
+			 * NATS_ERR is a URL that cannot be decoded. */
+			if (s == NATS_ERR || s == NATS_SSL_ERROR ||
 			    s == NATS_CONNECTION_AUTH_FAILED ||
 			    s == NATS_INVALID_ARG) {
 				char stack_buf[1024];
@@ -2084,6 +2231,7 @@ static void pool_prefork_teardown(void)
 
 	LM_INFO("NATS pool: closing the connection opened before fork; "
 		"each process connects on its own\n");
+	atomic_store(&_closing, 1);
 	for (i = 0; i < _kv_cache_cnt; i++) {
 		if (_kv_cache[i].kv) {
 			nats_dl.kvStore_Destroy(_kv_cache[i].kv);
@@ -2314,6 +2462,10 @@ void nats_pool_test_reset(void)
 	atomic_store(&_connected, 0);
 	atomic_store(&_reconnect_epoch, 0);
 	atomic_store(&_kv_stale, 0);
+	atomic_store(&_closing, 0);
+	atomic_store(&_closed, 0);
+	memset(_notices, 0, sizeof(_notices));
+	nats_ut_notice_dispatch = ipc_dispatch_rpc;
 
 	/* what the modules and their modparams set */
 	_tls_api = NULL;

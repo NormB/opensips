@@ -62,7 +62,7 @@ struct nats_ut_fake {
 	long long last_jitter, last_jitter_tls;
 	natsConnectionHandler retry_cb, disconnected_cb, reconnected_cb, closed_cb;
 	natsErrHandler error_cb;
-	int last_ignore_auth, last_reconnect_on_error;
+	int last_reconnect_on_error;
 	/* TLS: what each call was given, "" if not called */
 	char tls_ca_file[64], tls_ca_pem[128], tls_cert_file[64], tls_key_file[64],
 	    tls_cert_pem[128], tls_key_pem[128];

@@ -38,6 +38,7 @@
  */
 
 #include <tap.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -133,6 +134,8 @@ static int s_auth_error_not_retried(void)
 { return no_retry(NATS_CONNECTION_AUTH_FAILED); }
 static int s_invalid_arg_not_retried(void)
 { return no_retry(NATS_INVALID_ARG); }
+static int s_bad_url_not_retried(void)
+{ return no_retry(NATS_ERR); }
 
 static int s_other_error_retried_bounded(void)
 {
@@ -216,6 +219,116 @@ static int s_disconnect_reconnect(void)
 		&& nats_pool_get_reconnect_epoch() == epoch + 1;
 }
 
+/* ── errors of the server ───────────────────────────────────────── */
+
+static int s_errors_do_not_end_retries(void)
+{
+	/* libnats would close the connection for good on the second refusal
+	 * by one server, and on any other -ERR */
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.ignore_auth_abort == 1 && nf.last_reconnect_on_error == 1;
+}
+
+static int s_no_endless_retry_refused(void)
+{
+	nf.ignore_auth_status = NATS_ERR;
+	return reg() == 0 && nats_pool_get() == NULL && nf.n_connect == 0;
+}
+
+static int n_lines(const char *text)
+{
+	const char *p = nats_ut_log();
+	int n = 0;
+
+	while ((p = strstr(p, text)) != NULL) {
+		n++;
+		p++;
+	}
+	return n;
+}
+
+static int s_auth_refusal_reported(void)
+{
+	if (reg() != 0 || nats_pool_get() == NULL)
+		return 0;
+	nf.last_error = "Authorization Violation";
+	nf.error_cb(nats_pool_get(), NULL, NATS_CONNECTION_AUTH_FAILED, NULL);
+	nf.error_cb(nats_pool_get(), NULL, NATS_CONNECTION_AUTH_FAILED, NULL);
+	return n_lines("refuses the credentials (Authorization Violation)") == 1;
+}
+
+static int s_permission_refusals_reported(void)
+{
+	if (reg() != 0 || nats_pool_get() == NULL)
+		return 0;
+	/* each subject once: one refusal does not hide another */
+	nf.last_error = "Permissions Violation for Publish to \"a.b\"";
+	nf.error_cb(nats_pool_get(), NULL, NATS_NOT_PERMITTED, NULL);
+	nf.last_error = "Permissions Violation for Subscription to \"c.d\"";
+	nf.error_cb(nats_pool_get(), NULL, NATS_NOT_PERMITTED, NULL);
+	nf.error_cb(nats_pool_get(), NULL, NATS_NOT_PERMITTED, NULL);
+	return n_lines("Publish to \"a.b\"") == 1
+		&& n_lines("Subscription to \"c.d\"") == 1;
+}
+
+static int s_refused_kv_key_hidden(void)
+{
+	if (reg() != 0 || nats_pool_get() == NULL)
+		return 0;
+	nf.last_error = "Permissions Violation for Publish to "
+		"\"$KV.usrloc.json_alice\"";
+	nf.error_cb(nats_pool_get(), NULL, NATS_NOT_PERMITTED, NULL);
+	return n_lines("\"$KV.usrloc.*\"") == 1 && n_lines("alice") == 0;
+}
+
+static int s_refusals_bounded(void)
+{
+	char text[64];
+	int i;
+
+	if (reg() != 0 || nats_pool_get() == NULL)
+		return 0;
+	nf.last_error = text;
+	for (i = 0; i < 50; i++) {
+		snprintf(text, sizeof text, "Permissions Violation %d", i);
+		nf.error_cb(nats_pool_get(), NULL, NATS_NOT_PERMITTED, NULL);
+	}
+	return n_lines("refused by the server") == 8;
+}
+
+static int s_closed_for_good_reported(void)
+{
+	if (reg() != 0 || nats_pool_get() == NULL)
+		return 0;
+	nf.last_error = "some reason";
+	nf.closed_cb(nats_pool_get(), NULL);
+	return !nats_pool_is_connected()
+		&& n_lines("closed for good (some reason)") == 1
+		/* the handle stays: others keep pointers to it */
+		&& nats_pool_get() != NULL && nf.n_connect == 1
+		&& n_lines("closed for good; restart") == 1;
+}
+
+static int s_own_close_quiet(void)
+{
+	natsConnectionHandler closed;
+
+	if (reg() != 0 || nats_pool_get() == NULL)
+		return 0;
+	closed = nf.closed_cb;
+	nats_pool_destroy();
+	closed(NULL, NULL);
+	return n_lines("closed for good") == 0;
+}
+
+static int s_max_reconnect_warned(void)
+{
+	return nats_pool_register("nats://h:1", "quiet", 0, 0) == 0
+		&& n_lines("max_reconnect") == 0
+		&& nats_pool_register("nats://h:1", "second", 0, 5) == 0
+		&& n_lines("[second] max_reconnect=5 has almost no effect") == 1;
+}
+
 /* ── request timeout ────────────────────────────────────────────── */
 
 static int s_kv_op_timeout_default(void)
@@ -262,6 +375,8 @@ void nats_ut_pool_connect(void)
 	nats_ut_run("authentication failure: not retried",
 		s_auth_error_not_retried);
 	nats_ut_run("invalid argument: not retried", s_invalid_arg_not_retried);
+	nats_ut_run("a URL that cannot be decoded: not retried",
+		s_bad_url_not_retried);
 	nats_ut_run("any other error: max_reconnect attempts, then give up",
 		s_other_error_retried_bounded);
 	nats_ut_run("the wait between attempts has a per-process jitter",
@@ -276,6 +391,21 @@ void nats_ut_pool_connect(void)
 		s_reconnect_unlimited);
 	nats_ut_run("disconnect, then reconnect: connected flag and epoch",
 		s_disconnect_reconnect);
+
+	/* errors of the server */
+	nats_ut_run("errors of the server do not end the reconnects",
+		s_errors_do_not_end_retries);
+	nats_ut_run("...and without that there is no connection",
+		s_no_endless_retry_refused);
+	nats_ut_run("refused credentials: one warning", s_auth_refusal_reported);
+	nats_ut_run("refused publish and subscription: a warning for each",
+		s_permission_refusals_reported);
+	nats_ut_run("...without the KV key", s_refused_kv_key_hidden);
+	nats_ut_run("...8 different ones at most", s_refusals_bounded);
+	nats_ut_run("connection closed by libnats: an error",
+		s_closed_for_good_reported);
+	nats_ut_run("connection closed by the pool: nothing", s_own_close_quiet);
+	nats_ut_run("max_reconnect set: a warning", s_max_reconnect_warned);
 
 	/* request timeout */
 	nats_ut_run("kv_op_timeout_ms: 1000 ms by default, handed to libnats",

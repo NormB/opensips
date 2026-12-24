@@ -142,7 +142,16 @@ If the broker is down at startup, OpenSIPS still starts. The pool logs
 or TLS refused); continuing degraded with background connect retries` and
 connects when the broker appears. libnats reports a refused password or
 TLS handshake at startup the same way, without saying which, so check
-the credentials and TLS settings if the broker is up.
+the credentials and TLS settings if the broker is up. The attempts go on
+for ever, also after a refused password: once the broker accepts it, the
+process connects without a restart.
+
+What the broker refuses on a running connection is logged as a warning:
+the credentials, and a publish or a subscription that the NATS user has no
+right to (`refused by the server: Permissions Violation ...`), each text
+at most every 30 seconds per process. Should libnats close a connection for
+good, that is an error in the log: this process has no NATS until OpenSIPS is
+restarted.
 
 
 ### TLS
