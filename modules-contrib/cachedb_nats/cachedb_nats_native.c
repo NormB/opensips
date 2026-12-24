@@ -1285,11 +1285,12 @@ int cn_ut_map_subject(char *out, int out_size, const char *ns,
 { return map_subject(out, out_size, ns, a, b, b_len, wildcard); }
 #endif
 
-/* the live keys of a listing, sorted (pkg memory) */
+/* the keys of a listing (pkg memory): the live ones, sorted, then those of
+ * delete markers, sorted too */
 struct map_keys {
 	char **keys;
 	int count;
-	int seen;       /* the keys of delete markers included */
+	int dead;
 };
 
 /* one stored message seen by a listing */
@@ -1303,12 +1304,12 @@ static void map_keys_free(struct map_keys *keys)
 {
 	int i;
 
-	for (i = 0; i < keys->count; i++)
+	for (i = 0; i < keys->count + keys->dead; i++)
 		pkg_free(keys->keys[i]);
 	if (keys->keys)
 		pkg_free(keys->keys);
 	keys->keys = NULL;
-	keys->count = 0;
+	keys->count = keys->dead = 0;
 }
 
 /* by key, then oldest first: the last message of each key ends its run */
@@ -1470,27 +1471,27 @@ static int map_list(nats_cachedb_con *ncon, const char *filter,
 
 	if (n > 1)
 		qsort(msgs, n, sizeof *msgs, map_msg_cmp);
+	out->keys = n ? pkg_malloc(n * sizeof(char *)) : NULL;
+	if (n && !out->keys) {
+		LM_ERR("no more pkg memory\n");
+		goto done;
+	}
+	/* the last message of a key says what it is: the live from the front, the
+	 * dead from the back */
 	for (i = 0; i < n; i++) {
-		if (i + 1 == n || strcmp(msgs[i].key, msgs[i + 1].key))
-			out->seen++;
-		if (msgs[i].live && (i + 1 == n || strcmp(msgs[i].key, msgs[i + 1].key)))
-			msgs[out->count++].key = msgs[i].key;   /* in place: count <= i */
-		else
+		if (i + 1 < n && !strcmp(msgs[i].key, msgs[i + 1].key))
 			pkg_free(msgs[i].key);
+		else if (msgs[i].live)
+			out->keys[out->count++] = msgs[i].key;
+		else
+			out->keys[n - ++out->dead] = msgs[i].key;
+	}
+	if (out->dead) {
+		memmove(out->keys + out->count, out->keys + n - out->dead,
+			out->dead * sizeof(char *));
+		qsort(out->keys + out->count, out->dead, sizeof(char *), map_keycmp);
 	}
 	n = 0;
-	if (out->count) {
-		out->keys = pkg_malloc(out->count * sizeof(char *));
-		if (!out->keys) {
-			LM_ERR("no more pkg memory\n");
-			for (i = 0; i < out->count; i++)
-				pkg_free(msgs[i].key);
-			out->count = 0;
-			goto done;
-		}
-		for (i = 0; i < out->count; i++)
-			out->keys[i] = msgs[i].key;
-	}
 	rc = 0;
 	goto done;
 
@@ -1652,12 +1653,15 @@ void cn_ut_map_current_wait(int s) { map_current_wait = s; }
 #endif
 #define MAP_READS 3     /* so often are all maps read at most */
 #define MAP_HEARD 5     /* s; a replica not heard for longer answers nobody */
+#define MAP_NAMES_WAIT 10       /* s, for one page of the leader's names */
+#define MAP_COMPARE 120         /* s, for all comparisons of one restore */
 
 /* the replicas of a bucket's stream, as its leader sees them */
 struct map_replicas {
 	int behind;     /* heard, but without all that the leader has */
 	int unheard;    /* never heard by this leader, which may be a new one */
 	int away;       /* offline or not heard for MAP_HEARD; the unheard too */
+	char leader[64];
 };
 
 /* map_replicas_get() — asks the leader.  Any replica answers a direct get, and
@@ -1677,6 +1681,8 @@ static int map_replicas_get(nats_cachedb_con *ncon, struct map_replicas *r)
 	if (!js || nats_dl.js_GetStreamInfo(&si, js, stream, NULL, NULL) !=
 			NATS_OK || !si)
 		return -1;
+	if (si->Cluster && si->Cluster->Leader)
+		snprintf(r->leader, sizeof r->leader, "%s", si->Cluster->Leader);
 	for (i = 0; si->Cluster && i < si->Cluster->ReplicasLen; i++) {
 		peer = si->Cluster->Replicas[i];
 		if (peer->Offline || peer->Active > MAP_HEARD * 1000000000LL)
@@ -1716,40 +1722,176 @@ static void map_replicas_wait(nats_cachedb_con *ncon, struct map_replicas *r)
 			"leader", ncon->bucket_name, map_current_wait);
 }
 
-/* map_stored() — how many keys the leader has under filter, those of delete
- * markers included, or -1.  An offset past the end keeps their names out of
- * the answer, which js_GetStreamInfo() cannot. */
-static int map_stored(nats_cachedb_con *ncon, const char *filter)
+/* map_info() — the leader's answer about its keys under filter, with their
+ * names from offset on: js_GetStreamInfo() cannot ask for them.  *total is
+ * their number, delete markers included.  Returns the message or NULL. */
+static natsMsg *map_info(nats_cachedb_con *ncon, const char *filter,
+		int offset, int *total)
 {
-	char subject[192], req[NATS_MAP_KEY_BUF + 256], buf[256], *p;
+	char subject[192], req[NATS_MAP_KEY_BUF + 256], head[256], *p;
 	natsConnection *nc = nats_pool_get();
 	natsMsg *msg = NULL;
-	int len;
+	natsStatus s = NATS_ERR;
+	int i, len;
 
 	snprintf(subject, sizeof subject, "$JS.API.STREAM.INFO.KV_%s",
 		ncon->bucket_name);
 	snprintf(req, sizeof req, "{\"subjects_filter\":\"$KV.%s.%s\","
-		"\"offset\":2000000000}", ncon->bucket_name, filter);
-	if (!nc || nats_dl.natsConnection_RequestString(&msg, nc, subject, req,
-			5000) != NATS_OK || !msg)
-		return -1;
+		"\"offset\":%d}", ncon->bucket_name, filter, offset);
+	/* one slow answer is no reason to read everything again */
+	for (i = 0; nc && i < MAP_READS; i++) {
+		msg = NULL;
+		s = nats_dl.natsConnection_RequestString(&msg, nc, subject, req,
+			MAP_NAMES_WAIT * 1000);
+		if (s != NATS_TIMEOUT)
+			break;
+	}
+	if (s != NATS_OK || !msg) {
+		LM_ERR("map_get: the leader of KV_%s does not tell its keys: %s\n",
+			ncon->bucket_name, NATS_ERR_TEXT(s));
+		return NULL;
+	}
 	/* {"type":"...","total":N, comes first */
 	len = nats_dl.natsMsg_GetDataLength(msg);
-	if (len > (int)sizeof buf - 1)
-		len = sizeof buf - 1;
-	memcpy(buf, nats_dl.natsMsg_GetData(msg), len);
-	buf[len] = '\0';
-	nats_dl.natsMsg_Destroy(msg);
-	p = strstr(buf, "\"total\":");
-	return p ? atoi(p + strlen("\"total\":")) : -1;
+	if (len > (int)sizeof head - 1)
+		len = sizeof head - 1;
+	memcpy(head, nats_dl.natsMsg_GetData(msg), len);
+	head[len] = '\0';
+	p = strstr(head, "\"total\":");
+	if (!p) {
+		LM_ERR("map_get: the leader of KV_%s answers: %s\n",
+			ncon->bucket_name, head);
+		nats_dl.natsMsg_Destroy(msg);
+		return NULL;
+	}
+	*total = atoi(p + strlen("\"total\":"));
+	return msg;
 }
 
-/* map_read() — the maps under filter, added to res.  Returns the number of
- * keys found, those of delete markers included, or -1 with res empty. */
-static int map_read(nats_cachedb_con *ncon, const char *filter, cdb_res_t *res)
+/* map_last() — what the leader has as the last message of key: 1 a value, 0 a
+ * delete marker or nothing, -1 without an answer.  *marker tells the two
+ * apart.  A direct get would not do: a replica may lack the key. */
+static int map_last(nats_cachedb_con *ncon, const char *key, int *marker)
+{
+	char stream[160], subject[NATS_MAP_KEY_BUF + 160];
+	natsMsg *msg = NULL;
+	jsCtx *js = nats_pool_get_js();
+	natsStatus s;
+	int live;
+
+	*marker = 0;
+	snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name);
+	snprintf(subject, sizeof subject, "$KV.%s.%s", ncon->bucket_name, key);
+	s = js ? nats_dl.js_GetLastMsg(&msg, js, stream, subject, NULL, NULL) :
+		NATS_NOT_YET_CONNECTED;
+	if (s == NATS_NOT_FOUND)
+		return 0;
+	if (s != NATS_OK || !msg) {
+		LM_ERR("map_get: the leader of KV_%s does not tell of '%s': %s\n",
+			ncon->bucket_name, key, NATS_ERR_TEXT(s));
+		return -1;
+	}
+	live = map_msg_live(msg);
+	nats_dl.natsMsg_Destroy(msg);
+	*marker = !live;
+	return live;
+}
+
+/* map_keys_has() — whether the reading saw key, live or deleted */
+static int map_keys_has(const struct map_keys *keys, const char *key)
+{
+	return (keys->count && bsearch(&key, keys->keys, keys->count,
+			sizeof(char *), map_keycmp)) ||
+		(keys->dead && bsearch(&key, keys->keys + keys->count, keys->dead,
+			sizeof(char *), map_keycmp));
+}
+
+/* map_keys_add() — for a message only: without memory the key is left out */
+static void map_keys_add(struct map_keys *keys, const char *key)
+{
+	char **k = pkg_realloc(keys->keys, (keys->count + 1) * sizeof *k);
+
+	if (!k)
+		return;
+	keys->keys = k;
+	k[keys->count] = pkg_malloc(strlen(key) + 1);
+	if (k[keys->count])
+		strcpy(k[keys->count++], key);
+}
+
+/* map_lacking() — how many of the leader's live keys under filter the reading
+ * lacks, or -1 if the leader does not tell all of them by the deadline.  Names
+ * are compared, not numbers: replicas can differ for good in the markers of
+ * deleted keys, and a marker too many would hide a live key too few.  The
+ * markers that the reading lacks are added to differ. */
+static int map_lacking(nats_cachedb_con *ncon, const char *filter,
+		const struct map_keys *keys, struct map_keys *differ, time_t deadline)
+{
+	const str list = str_init("\"subjects\":{");    /* the one of the state */
+	str data;
+	char name[NATS_MAP_KEY_BUF + 160], prefix[160];
+	const char *p, *end, *q;
+	natsMsg *msg;
+	int plen, len, total, all = -1, offset = 0, got, lack = 0, live, marker;
+
+	plen = snprintf(prefix, sizeof prefix, "$KV.%s.", ncon->bucket_name);
+	do {
+		msg = map_info(ncon, filter, offset, &total);
+		if (!msg)
+			return -1;
+		p = nats_dl.natsMsg_GetData(msg);
+		end = p + nats_dl.natsMsg_GetDataLength(msg);
+		data.s = (char *)p;
+		data.len = end - p;
+		p = str_strstr(&data, &list);
+		/* "NAME":N,"NAME":N}; the server gives 100,000 names at a time */
+		for (got = 0, p = p ? p + list.len : end;
+				p < end && *p == '"'; got++) {
+			q = memchr(++p, '"', end - p);
+			if (!q || (len = q - p - plen) <= 0 || len >= (int)sizeof name ||
+					memcmp(p, prefix, plen))
+				break;
+			memcpy(name, p + plen, len);
+			name[len] = '\0';
+			if (!map_keys_has(keys, name)) {
+				live = -1;
+				if (time(NULL) >= deadline)
+					LM_ERR("map_get: comparing with the leader of KV_%s took "
+						"more than %d s\n", ncon->bucket_name, MAP_COMPARE);
+				else
+					live = map_last(ncon, name, &marker);
+				if (live < 0) {
+					nats_dl.natsMsg_Destroy(msg);
+					return -1;
+				}
+				lack += live;
+				if (marker)
+					map_keys_add(differ, name);
+			}
+			for (p = q; p < end && *p != ',' && *p != '}'; p++);
+			if (p < end && *p == ',')
+				p++;
+		}
+		nats_dl.natsMsg_Destroy(msg);
+		if (all < 0)
+			all = total;
+		offset += got;
+		/* the pages must be of one and the same list */
+		if (total != all || (!got && offset < all)) {
+			LM_WARN("map_get: the leader of KV_%s told %d of %d keys, then of "
+				"%d\n", ncon->bucket_name, offset, all, total);
+			return -1;
+		}
+	} while (offset < all);
+	return lack;
+}
+
+/* map_read() — the maps under filter, added to res.  Returns 0 with the keys
+ * read, for the caller to free, or -1 with res and keys empty. */
+static int map_read(nats_cachedb_con *ncon, const char *filter, cdb_res_t *res,
+		struct map_keys *keys)
 {
 	char mkey[NATS_MAP_KEY_BUF], field[NATS_MAP_KEY_BUF];
-	struct map_keys keys;
 	cdb_pair_t *map = NULL, *pair;
 	cdb_row_t *row;
 	cdb_key_t ck;
@@ -1757,13 +1899,13 @@ static int map_read(nats_cachedb_con *ncon, const char *filter, cdb_res_t *res)
 	const char *cur_enc = NULL;
 	natsStatus s;
 	int cur_enc_len = 0, ns_len = sizeof(NATS_MAP_NS) - 1;
-	int i, mlen, flen, gone = 0;
+	int i, n, mlen, flen;
 
-	if (map_list(ncon, filter, &keys) < 0)
+	if (map_list(ncon, filter, keys) < 0)
 		return -1;
 
-	for (i = 0; i < keys.count; i++) {
-		const char *k = keys.keys[i], *enc_key, *enc_field;
+	for (i = 0; i < keys->count; i++) {
+		const char *k = keys->keys[i], *enc_key, *enc_field;
 		int enc_key_len;
 
 		/* "_map." enc(key) "." enc(field) */
@@ -1814,7 +1956,8 @@ static int map_read(nats_cachedb_con *ncon, const char *filter, cdb_res_t *res)
 		entry = NULL;
 		s = nats_dl.kvStore_Get(&entry, ncon->kv, k);
 		if (s == NATS_NOT_FOUND) {
-			gone++;     /* deleted since the listing */
+			/* deleted since the listing, or the replica lacks it */
+			keys->keys[i][0] = '\0';
 			continue;
 		}
 		if (s != NATS_OK || !entry) {
@@ -1839,15 +1982,20 @@ static int map_read(nats_cachedb_con *ncon, const char *filter, cdb_res_t *res)
 		}
 		nats_dl.kvEntry_Destroy(entry);
 	}
-	map_keys_free(&keys);   /* seen stays */
+	for (i = n = 0; i < keys->count + keys->dead; i++)
+		if (keys->keys[i][0])
+			keys->keys[n++] = keys->keys[i];
+		else
+			pkg_free(keys->keys[i]);
+	keys->count = n - keys->dead;
 
 	LM_DBG("map_get: %d map(s)\n", res->count);
-	return keys.seen - gone;
+	return 0;
 
 oom:
 	LM_ERR("no more pkg memory\n");
 error:
-	map_keys_free(&keys);
+	map_keys_free(keys);
 	cdb_free_rows(res);
 	cdb_res_init(res);
 	return -1;
@@ -1867,7 +2015,9 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	nats_cachedb_con *ncon;
 	char filter[NATS_MAP_KEY_BUF];
 	struct map_replicas before, after;
-	int i, n, stored, back;
+	struct map_keys keys, differ;
+	time_t start;
+	int i, k, n, lack, marker, changed, spent = 0;
 
 	if (!con || !res) {
 		LM_ERR("null parameter\n");
@@ -1890,40 +2040,64 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 		LM_ERR("map_get: invalid or too long map key\n");
 		return -1;
 	}
-	if (key)
-		return map_read(ncon, filter, res) < 0 ? -1 : 0;
+	if (key) {
+		if (map_read(ncon, filter, res, &keys) < 0)
+			return -1;
+		map_keys_free(&keys);
+		return 0;
+	}
 
 	for (i = 1; ; i++) {
 		map_replicas_wait(ncon, &before);
-		n = map_read(ncon, filter, res);
-		if (n < 0)
+		if (map_read(ncon, filter, res, &keys) < 0)
 			return -1;
-		stored = map_stored(ncon, filter);
-		/* A replica that came back may have answered before it had all.
-		 * A lag now is no fault: the others had all before the reading. */
-		back = before.away && (map_replicas_get(ncon, &after) < 0 ||
-			after.away < before.away);
-		/* more than the leader has is no harm: markers that expired since,
-		 * or replicas that differ */
-		if (stored >= 0 && n >= stored && !back) {
-			if (n > stored)
-				LM_INFO("map_get: KV_%s: %d keys read, the leader has %d\n",
-					ncon->bucket_name, n, stored);
+		memset(&differ, 0, sizeof differ);
+		start = time(NULL);
+		lack = map_lacking(ncon, filter, &keys, &differ,
+			start + MAP_COMPARE - spent);
+		map_keys_free(&keys);
+		/* a marker does not expire at the same moment everywhere: one that
+		 * the leader still has a while later tells that replicas differ */
+		if (lack == 0 && differ.count)
+			sleep(2);
+		for (k = marker = 0; lack == 0 && !marker && k < differ.count &&
+				time(NULL) - start < MAP_COMPARE - spent; k++)
+			if (map_last(ncon, differ.keys[k], &marker) < 0)
+				break;
+		n = differ.count;
+		map_keys_free(&differ);
+		spent += time(NULL) - start;
+		/* A replica that came back may have answered before it had all, and a
+		 * new leader need not have what the old one had.  A lag now is no
+		 * fault: the others had all before the reading. */
+		changed = map_replicas_get(ncon, &after) < 0 ? before.away :
+			after.away < before.away || (before.leader[0] &&
+			strcmp(before.leader, after.leader));
+		if (lack == 0 && !changed) {
+			if (marker)
+				LM_ERR("map_get: the replicas of KV_%s differ in up to %d "
+					"deleted keys; nothing is missing. To build them again: 'nats "
+					"stream edit KV_%s --replicas 1', then the same with 3\n",
+					ncon->bucket_name, n, ncon->bucket_name);
 			return 0;
 		}
-		LM_WARN("map_get: reading %d of KV_%s: %d of %d keys%s\n", i,
-			ncon->bucket_name, n, stored, back ?
-			", and a replica came back meanwhile" : "");
+		if (lack < 0)
+			LM_WARN("map_get: reading %d of KV_%s: not compared with the "
+				"leader's keys\n", i, ncon->bucket_name);
+		else
+			LM_WARN("map_get: reading %d of KV_%s: %d keys of the leader are "
+				"missing%s\n", i, ncon->bucket_name, lack, changed ? ", and a "
+				"replica came back or the leader changed" : "");
 		cdb_free_rows(res);
 		cdb_res_init(res);
-		if (i == MAP_READS)
+		if (i == MAP_READS || spent >= MAP_COMPARE)
 			break;
 		sleep(1);
 	}
 	LM_ERR("map_get: KV_%s could not be read whole, %d times. If no NATS server "
 		"is away or just back, its replicas differ: 'nats stream edit KV_%s "
 		"--replicas 1', then the same with 3, builds them again\n",
-		ncon->bucket_name, MAP_READS, ncon->bucket_name);
+		ncon->bucket_name, i, ncon->bucket_name);
 	return -1;
 }
 

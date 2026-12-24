@@ -300,11 +300,13 @@ NATS, or when the reading breaks off.  It first waits up
 to 30 s until every replica of the bucket's stream that its leader hears has
 all that the leader has: one that is behind, as after its server's return,
 would leave maps out.  One not heard for 5 s is not waited for.  It reads
-again, three times at most, when it found fewer keys than the leader has or
-a replica came back meanwhile, and then fails.  If that lasts with every
+again, three times at most, when a key that the leader has was not read and
+is not shown to be deleted, or when a replica came back or the leader changed
+meanwhile, and then fails.  If that lasts with every
 server up, the replicas differ for good, as nats-server 2.15.4 can leave them
 after a kill: set the stream to one replica and back to three, which builds
-the others again from the leader's.
+the others again from the leader's.  Replicas that differ only in the markers
+of deleted keys do not fail it: an ERROR line tells it.
 - *map_remove(key)* deletes a map; *map_remove(key, group)* also drops
 its group membership; *map_remove(NULL, group)* deletes every map of the
 group.  Removing what does not exist succeeds.
