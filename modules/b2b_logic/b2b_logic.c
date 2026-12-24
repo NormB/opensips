@@ -737,8 +737,8 @@ next_hdr:
 	if(b2bl_db_mode == WRITE_BACK)
 		register_timer("b2bl-dbupdate", b2bl_db_timer_update, 0,
 			b2b_update_period, TIMER_FLAG_SKIP_ON_DELAY);
-	register_timer("b2bl-bridge-retry", b2bl_timer_bridge_retry, 0, 1,
-		TIMER_FLAG_SKIP_ON_DELAY);
+	register_utimer("b2bl-bridge-retry", b2bl_timer_bridge_retry, 0,
+		B2BL_BRIDGE_RETRY_INTERVAL, TIMER_FLAG_SKIP_ON_DELAY);
 
 	if (ent_term_interval) {
 		register_timer("b2bl-term-entities", b2bl_term_entities_timer, 0, 1,
