@@ -38,6 +38,39 @@
  */
 nats_dl_funcs_t nats_dl;
 
+#include <execinfo.h>
+#include <time.h>
+static nats_dl_funcs_t _real;
+static double tnow(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec*1e3+t.tv_nsec/1e6; }
+static void tslow(const char *op, const char *key, int st, double t0)
+{
+	double d = tnow() - t0; void *a[14]; char **n, b[900]; int i, c, l = 0;
+	if (d < 100) return;
+	c = backtrace(a, 14); n = backtrace_symbols(a, c); b[0] = 0;
+	for (i = 2; n && i < c && l < 780; i++) {
+		const char *q = strrchr(n[i], '/'); char *e = strchr(n[i], ')');
+		if (e) e[1] = 0;
+		l += snprintf(b + l, 100, " %.95s", q ? q + 1 : n[i]);
+	}
+	free(n);
+	LM_NOTICE("NATSTIME %.0f ms %s %.60s st=%d <%s\n", d, op, key ? key : "", st, b);
+}
+#define W(sym, key, params, args) \
+static natsStatus t_##sym params { double t0 = tnow(); natsStatus st = _real.sym args; tslow(#sym, key, st, t0); return st; }
+W(kvStore_Get, key, (kvEntry **e, kvStore *kv, const char *key), (e, kv, key))
+W(kvStore_Put, key, (uint64_t *r, kvStore *kv, const char *key, const void *d, int n), (r, kv, key, d, n))
+W(kvStore_Delete, key, (kvStore *kv, const char *key), (kv, key))
+W(kvStore_CreateString, key, (uint64_t *r, kvStore *kv, const char *key, const char *d), (r, kv, key, d))
+W(kvStore_UpdateString, key, (uint64_t *r, kvStore *kv, const char *key, const char *d, uint64_t l), (r, kv, key, d, l))
+W(kvStore_CreateWithTTL, key, (uint64_t *r, kvStore *kv, const char *key, const void *d, int n, int64_t ttl), (r, kv, key, d, n, ttl))
+W(kvStore_KeysWithFilters, f ? f[0] : "", (kvKeysList *k, kvStore *kv, const char **f, int n, const kvWatchOptions *o), (k, kv, f, n, o))
+W(kvStore_Keys, "", (kvKeysList *k, kvStore *kv, const kvWatchOptions *o), (k, kv, o))
+W(js_KeyValue, b, (kvStore **kv, jsCtx *js, const char *b), (kv, js, b))
+W(js_CreateKeyValue, c->Bucket, (kvStore **kv, jsCtx *js, kvConfig *c), (kv, js, c))
+W(js_PublishMsg, "", (jsPubAck **a, jsCtx *js, natsMsg *m, jsPubOptions *o, jsErrCode *e), (a, js, m, o, e))
+W(js_GetStreamInfo, n, (jsStreamInfo **i, jsCtx *js, const char *n, jsOptions *o, jsErrCode *e), (i, js, n, o, e))
+W(js_DirectGetMsg, n, (natsMsg **m, jsCtx *js, const char *n, jsOptions *o, jsDirectGetMsgOptions *d), (m, js, n, o, d))
+
 /*
  * dlopen handle and the path that was successfully loaded.  Both
  * are owned by this translation unit; nats_dl_path() returns a
@@ -225,6 +258,20 @@ loaded:
 #include "nats_dl_table.def"
 #undef NATS_DL_FN
 
+	_real = nats_dl;
+	nats_dl.kvStore_Get = t_kvStore_Get;
+	nats_dl.kvStore_Put = t_kvStore_Put;
+	nats_dl.kvStore_Delete = t_kvStore_Delete;
+	nats_dl.kvStore_CreateString = t_kvStore_CreateString;
+	nats_dl.kvStore_UpdateString = t_kvStore_UpdateString;
+	nats_dl.kvStore_CreateWithTTL = t_kvStore_CreateWithTTL;
+	nats_dl.kvStore_KeysWithFilters = t_kvStore_KeysWithFilters;
+	nats_dl.kvStore_Keys = t_kvStore_Keys;
+	nats_dl.js_KeyValue = t_js_KeyValue;
+	nats_dl.js_CreateKeyValue = t_js_CreateKeyValue;
+	nats_dl.js_PublishMsg = t_js_PublishMsg;
+	nats_dl.js_GetStreamInfo = t_js_GetStreamInfo;
+	nats_dl.js_DirectGetMsg = t_js_DirectGetMsg;
 	LM_INFO("nats_dl: loaded '%s'; %zu libnats symbols resolved\n",
 	        _path, sizeof(nats_dl) / sizeof(void *));
 	return 0;
