@@ -1674,9 +1674,8 @@ int _b2b_pass_request(struct sip_msg *msg, b2bl_tuple_t *tuple,
 	switch (request_id)
 	{
 	case B2B_CANCEL:
-		/* a call that is up goes on: the CANCEL is for a re-INVITE, or the
-		 * 200 OK was passed on before it */
-		if (entity->state != B2BL_ENT_CONFIRMED)
+		/* set by b2b_logic_notify_request(), unless the call is up */
+		if (entity->state == B2BL_ENT_CANCELING)
 			tuple->state = B2B_CANCEL_STATE;
 		break;
 
@@ -2046,7 +2045,11 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 		break;
 
 	case B2B_CANCEL:
-		if (entity->state != B2BL_ENT_CONFIRMED)
+		/* a call that is up goes on: the CANCEL is for a re-INVITE, or the
+		 * 200 OK was passed on before it. The state of the entity alone does
+		 * not tell: a bridge sets it back while its re-INVITE is open */
+		if (!(flags & B2B_NOTIFY_FL_CANCEL_REINV) &&
+				entity->state != B2BL_ENT_CONFIRMED)
 			entity->state = B2BL_ENT_CANCELING;
 		break;
 

@@ -54,6 +54,8 @@
 /* entity has been terminated on the spot when receiving a BYE request
  * while another transaction was ongoing(no final reply sent) */
 #define B2B_NOTIFY_FL_TERM_BYE   (1<<2)
+/* the CANCEL is for a re-INVITE: the call was answered before */
+#define B2B_NOTIFY_FL_CANCEL_REINV (1<<3)
 
 #define B2B_MAX_PREFIX_LEN    5
 #define B2B_MAX_KEY_SIZE	(B2B_MAX_PREFIX_LEN+5+10+10+INT2STR_MAX_LEN+10)

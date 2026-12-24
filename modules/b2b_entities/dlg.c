@@ -1801,7 +1801,9 @@ run_cb:
 	}
 
 	/* the CANCEL of a re-INVITE does not end the call */
-	if (method_value != METHOD_CANCEL || dlg->state != B2B_MODIFIED)
+	if (method_value == METHOD_CANCEL && dlg->state >= B2B_CONFIRMED)
+		b2b_cb_flags |= B2B_NOTIFY_FL_CANCEL_REINV;
+	else
 		set_dlg_state( dlg, method_value);
 
 	UPDATE_DBFLAG(dlg);
