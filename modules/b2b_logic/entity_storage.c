@@ -71,10 +71,17 @@ static int unpack_context_vals(b2bl_tuple_t* tuple, bin_packet_t *storage)
 		shm_free(v);
 	}
 
-	bin_pop_int(storage, &no_vals);
+	/* the pop functions set nothing when the data has ended */
+	if (bin_pop_int(storage, &no_vals) != 0) {
+		LM_ERR("No number of context values\n");
+		return -1;
+	}
 	for (i = 0; i < no_vals; i++) {
-		bin_pop_str(storage, &name);
-		bin_pop_str(storage, &val);
+		if (bin_pop_str(storage, &name) != 0 || !name.len ||
+			bin_pop_str(storage, &val) != 0) {
+			LM_ERR("Only %d of %d context values found\n", i, no_vals);
+			return -1;
+		}
 
 		if (store_ctx_value(&tuple->vals, &name, &val) < 0) {
 			LM_ERR("Failed to store context value [%.*s]\n", name.len,name.s);
@@ -667,7 +674,12 @@ void entity_event_received(enum b2b_entity_type etype, str *entity_key,
 			return;
 		}
 
-		bin_pop_int(storage, &tuple_storage_type);
+		if (bin_pop_int(storage, &tuple_storage_type) != 0) {
+			LM_ERR("Empty storage for tuple [%.*s]\n",
+				b2bl_key->len, b2bl_key->s);
+			B2BL_LOCK_RELEASE(hash_index);
+			return;
+		}
 
 		switch (tuple_storage_type) {
 		case STORAGE_ONLY_VALS:
