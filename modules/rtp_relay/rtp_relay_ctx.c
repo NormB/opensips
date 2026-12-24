@@ -2442,12 +2442,9 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 					str_strcmp(&tmp->ctx->established->server.node,
 						&tmp->sess->server.node)) {
 				del_sess = tmp->ctx->established;
-				list_del(&del_sess->list);
-				INIT_LIST_HEAD(&del_sess->list);
-			} else {
-				/* otherwise cleanup the structure now */
-				rtp_relay_ctx_release_sess(tmp->ctx, tmp->ctx->established);
 			}
+			/* its memory lives as long as the context */
+			rtp_relay_ctx_release_sess(tmp->ctx, tmp->ctx->established);
 			tmp->ctx->established = tmp->sess;
 			list_add(&tmp->sess->list, &tmp->ctx->sessions);
 		} else {
@@ -2473,13 +2470,10 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 		ret = 0;
 	lock_release(&p->lock);
 
-	/* finally, delete the previous session */
-	if (del_sess) {
-		if (tmp->dlg)
-			rtp_relay_delete_ctx(tmp->ctx, del_sess,
-					(tmp->state == RTP_RELAY_TMP_OFFER?RTP_RELAY_CALLER:RTP_RELAY_CALLEE));
-		rtp_relay_ctx_release_sess(tmp->ctx, del_sess);
-	}
+	/* finally, delete the previous session from the relay */
+	if (del_sess && tmp->dlg)
+		rtp_relay_delete_ctx(tmp->ctx, del_sess,
+				(tmp->state == RTP_RELAY_TMP_OFFER?RTP_RELAY_CALLER:RTP_RELAY_CALLEE));
 	if (tmp->dlg)
 		rtp_relay_dlg.dlg_unref(tmp->dlg, 1);
 	tmp->dlg = NULL;
