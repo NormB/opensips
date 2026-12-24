@@ -3571,6 +3571,50 @@ error:
 }
 
 
+/* A 200 OK for an INVITE of ours whose entity is gone: it came after the
+ * timeout, or crossed the CANCEL. The callee has a call now, and would keep it
+ * and repeat the 200 OK until its own timer. Confirm the call and end it
+ * (RFC 3261, 13.2.2.4 and 9.1). There is no entity to use or to lock. */
+static void b2b_end_unwanted_call(struct sip_msg *msg, str *callid,
+		str *from_tag, str *to_tag)
+{
+	b2b_dlg_t dlg;
+	dlg_leg_t *leg;
+	dlg_t *td;
+
+	leg = b2b_new_leg(msg, to_tag, PKG_MEM_TYPE);
+	if (leg == NULL) {
+		LM_ERR("Failed to build the leg to be ended\n");
+		return;
+	}
+
+	memset(&dlg, 0, sizeof dlg);
+	dlg.callid = *callid;
+	dlg.tag[CALLER_LEG] = *from_tag;
+	dlg.from_uri = get_from(msg)->uri;
+	dlg.to_uri = get_to(msg)->uri;
+	dlg.cseq[CALLER_LEG] = leg->cseq;
+	dlg.send_sock = msg->rcv.bind_address;
+
+	td = b2b_client_build_dlg(&dlg, leg, 0);
+	if (td == NULL) {
+		LM_ERR("Failed to create dialog info structure\n");
+		pkg_free(leg);
+		return;
+	}
+
+	/* the ACK takes the number of the INVITE, the BYE the next one */
+	if (run_tm_api(&tmb, t_request_within, &ack, NULL, NULL, td,
+			NULL, NULL, NULL) < 0)
+		LM_ERR("Failed to send ACK request\n");
+	if (run_tm_api(&tmb, t_request_within, &bye, NULL, NULL, td,
+			NULL, NULL, NULL) < 0)
+		LM_ERR("Failed to send BYE request\n");
+
+	free_tm_dlg(td);
+	pkg_free(leg);
+}
+
 void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 {
 	struct sip_msg * msg;
@@ -3752,6 +3796,15 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 
 	if(dlg== NULL)
 	{
+		if(etype==B2B_CLIENT && method_id==METHOD_INVITE &&
+			statuscode>=200 && statuscode<300 && msg && msg!=FAKED_REPLY)
+		{
+			B2BE_LOCK_RELEASE(htable, hash_index);
+			LM_NOTICE("late reply %d for the INVITE of a deleted entity, "
+				"ending the call [%.*s]\n", statuscode, callid.len, callid.s);
+			b2b_end_unwanted_call(msg, &callid, &from_tag, &to_tag);
+			goto done;
+		}
 		if(callid.s)
 		{
 		    /* This is a special case of paralel forking:
