@@ -29,7 +29,7 @@
 
 
 /* size of TM hash table */
-#define TM_TABLE_ENTRIES     (1<<16)
+#define TM_TABLE_ENTRIES     1
 
 /* always use a power of 2 for hash table size */
 #define tm_hash( s1, s2 )     core_hash( &s1, &s2, TM_TABLE_ENTRIES)
