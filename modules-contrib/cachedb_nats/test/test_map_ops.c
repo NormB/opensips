@@ -67,6 +67,9 @@
 #include "cn_ut_fake.h"
 
 
+/* how long a restore waits for a replica (../cachedb_nats_native.c) */
+void cn_ut_map_current_wait(int s);
+
 static int broker_up = 1;
 
 static int f_is_connected(void) { return broker_up; }
@@ -155,6 +158,7 @@ static natsStatus fake_PutString(uint64_t *rev, kvStore *kv, const char *k,
 { return fake_Put(rev, kv, k, v, (int)strlen(v)); }
 
 static int get_fail_after = -1;  /* reads of a value fail after N */
+static int get_none_after = -1;  /* ... or find nothing */
 struct fentry { char *key; char *val; int len; uint64_t rev; };
 static natsStatus fake_Get(kvEntry **out, kvStore *kv, const char *k)
 {
@@ -165,6 +169,10 @@ static natsStatus fake_Get(kvEntry **out, kvStore *kv, const char *k)
 		return NATS_TIMEOUT;
 	if (get_fail_after > 0)
 		get_fail_after--;
+	if (get_none_after == 0)
+		return NATS_NOT_FOUND;
+	if (get_none_after > 0)
+		get_none_after--;
 	if (!key_valid(k)) { bad_keys++; return NATS_INVALID_ARG; }
 	e = kv_find(k);
 	if (!e || !e->live)
@@ -305,6 +313,8 @@ static uint64_t dg_last_seq;    /* the sequences asked must only grow */
 static natsStatus dg_status;    /* answer every request with this */
 static int dg_fail_after = -1;  /* ... or fail (timeout) after N answers */
 
+static uint64_t dg_hide_from;   /* the replica that answers lacks these */
+
 static natsStatus fake_DirectGet(natsMsg **out, jsCtx *js, const char *stream,
 	jsOptions *opts, jsDirectGetMsgOptions *dg)
 {
@@ -326,6 +336,7 @@ static natsStatus fake_DirectGet(natsMsg **out, jsCtx *js, const char *stream,
 	dg_last_seq = dg->Sequence;
 	for (i = 0; i < nslog; i++)
 		if (!slog[i].gone && slog[i].seq >= dg->Sequence &&
+				(!dg_hide_from || slog[i].seq < dg_hide_from) &&
 				subj_match(dg->NextBySubject + sizeof pfx - 1, slog[i].key) &&
 				(best < 0 || slog[i].seq < slog[best].seq))
 			best = i;
@@ -339,6 +350,53 @@ static natsStatus fake_DirectGet(natsMsg **out, jsCtx *js, const char *stream,
 	*out = (natsMsg *)m;
 	return NATS_OK;
 }
+/* the leader's view: a replica that is behind for N answers (-1: all), one
+ * that is offline, and its own count of the keys under a filter */
+static int rep_behind, rep_offline, info_fail, n_info, n_info_live;
+static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
+	const char *stream, jsOptions *o, jsErrCode *e)
+{
+	static jsClusterInfo cluster;
+	static jsPeerInfo peer[2], *peers[2] = { &peer[0], &peer[1] };
+	static jsStreamStateSubjects subjects;
+	jsStreamInfo *info;
+	int i, j;
+	(void)js; (void)e;
+	n_info++;
+	if (strcmp(stream, "KV_b2b"))
+		return NATS_NOT_FOUND;
+	if (info_fail)
+		return NATS_TIMEOUT;
+	memset(peer, 0, sizeof peer);
+	peer[0].Current = true;
+	peer[1].Current = !rep_behind && !rep_offline;
+	peer[1].Lag = rep_behind ? 7 : 0;
+	peer[1].Offline = rep_offline;
+	if (rep_behind > 0)
+		rep_behind--;
+	cluster.Replicas = peers;
+	cluster.ReplicasLen = 2;
+	info = calloc(1, sizeof *info);
+	info->Cluster = &cluster;
+	if (o->Stream.Info.SubjectsFilter) {
+		subjects.Count = 0;
+		for (i = 0; i < nkv; i++) {
+			for (j = 0; j < nslog && (slog[j].gone ||
+					strcmp(slog[j].key, kvs[i].key)); j++);
+			if (j < nslog && subj_match(o->Stream.Info.SubjectsFilter +
+					strlen("$KV.b2b."), kvs[i].key))
+				subjects.Count++;
+		}
+		info->State.Subjects = &subjects;
+	}
+	n_info_live++;
+	*si = info;
+	return NATS_OK;
+}
+static void fake_StreamInfo_Destroy(jsStreamInfo *si)
+{ if (si) { n_info_live--; free(si); } }
+static natsStatus fake_OptsInit(jsOptions *o)
+{ memset(o, 0, sizeof *o); return NATS_OK; }
 static natsStatus fake_DGOptsInit(jsDirectGetMsgOptions *o)
 { memset(o, 0, sizeof *o); return NATS_OK; }
 static const char *fake_MsgSubject(const natsMsg *msg)
@@ -509,6 +567,9 @@ void cn_ut_map_ops(void)
 	nats_dl.kvEntry_Destroy = fake_Destroy;
 	nats_dl.natsStatus_GetText = fake_GetText;
 	nats_dl.js_DirectGetMsg = fake_DirectGet;
+	nats_dl.js_GetStreamInfo = fake_StreamInfo;
+	nats_dl.jsStreamInfo_Destroy = fake_StreamInfo_Destroy;
+	nats_dl.jsOptions_Init = fake_OptsInit;
 	nats_dl.jsDirectGetMsgOptions_Init = fake_DGOptsInit;
 	nats_dl.natsMsg_GetSubject = fake_MsgSubject;
 	nats_dl.natsMsg_GetSequence = fake_MsgSeq;
@@ -734,6 +795,58 @@ void cn_ut_map_ops(void)
 	}
 	ASSERT(pkg_live == base, "listing: pkg balance back to its start");
 	ASSERT(live_keys() == 2, "listing: only the two foreign keys remain");
+
+	diag("every map: never from a replica that is behind:");
+	{
+		const char *p1[] = { "s:a=1", "s:b=2" };
+		set("R1", 2, NULL, 2, p1);
+		set("R2", 2, NULL, 2, p1);
+		fake_Delete(NULL, "_map.R2.b");      /* its marker counts as a key */
+		rep_behind = 2;
+		n_info = 0;
+		rc = nats_cache_map_get(con, NULL, &res);
+		ASSERT(rc == 0 && res.count == 2 && n_info == 4,
+			"one that is behind for two answers is waited for");
+		cdb_free_rows(&res);
+		rep_offline = 1;
+		n_info = 0;
+		rc = nats_cache_map_get(con, NULL, &res);
+		ASSERT(rc == 0 && res.count == 2 && n_info == 2,
+			"one that is offline is not waited for");
+		cdb_free_rows(&res);
+		rep_offline = 0;
+		cn_ut_map_current_wait(0);
+		rep_behind = -1;
+		rc = nats_cache_map_get(con, NULL, &res);
+		ASSERT(rc == -1 && res.count == 0 && list_empty(&res.rows),
+			"one that stays behind fails the map_get");
+		k.s = "R1"; k.len = 2;
+		rc = nats_cache_map_get(con, &k, &res);
+		ASSERT(rc == 0 && res.count == 1, "but not that of one map");
+		cdb_free_rows(&res);
+		rep_behind = 0;
+		info_fail = 1;
+		rc = nats_cache_map_get(con, NULL, &res);
+		ASSERT(rc == -1, "a leader that does not answer fails it");
+		info_fail = 0;
+		dg_hide_from = kv_rev;        /* the last message is missing */
+		rc = nats_cache_map_get(con, NULL, &res);
+		ASSERT(rc == -1 && res.count == 0 && list_empty(&res.rows),
+			"fewer keys than the leader has fail it");
+		dg_hide_from = 0;
+		get_none_after = 1;
+		rc = nats_cache_map_get(con, NULL, &res);
+		ASSERT(rc == -1 && res.count == 0,
+			"a value 'not found' that the leader has fails it");
+		get_none_after = -1;
+		cn_ut_map_current_wait(30);
+		rc = nats_cache_map_get(con, NULL, &res);
+		ASSERT(rc == 0 && res.count == 2, "and the next one brings every map");
+		cdb_free_rows(&res);
+		ASSERT(n_info_live == 0, "every answer of the leader is destroyed");
+		del("R1", NULL); del("R2", NULL);
+		ASSERT(pkg_live == base, "no leak");
+	}
 
 	diag("no aliasing, no wildcard injection:");
 	{

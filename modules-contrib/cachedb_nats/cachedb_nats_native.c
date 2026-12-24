@@ -1289,6 +1289,7 @@ int cn_ut_map_subject(char *out, int out_size, const char *ns,
 struct map_keys {
 	char **keys;
 	int count;
+	int seen;       /* the keys of delete markers included */
 };
 
 /* one stored message seen by a listing */
@@ -1470,6 +1471,8 @@ static int map_list(nats_cachedb_con *ncon, const char *filter,
 	if (n > 1)
 		qsort(msgs, n, sizeof *msgs, map_msg_cmp);
 	for (i = 0; i < n; i++) {
+		if (i + 1 == n || strcmp(msgs[i].key, msgs[i + 1].key))
+			out->seen++;
 		if (msgs[i].live && (i + 1 == n || strcmp(msgs[i].key, msgs[i + 1].key)))
 			msgs[out->count++].key = msgs[i].key;   /* in place: count <= i */
 		else
@@ -1643,6 +1646,49 @@ static int map_field_value(cdb_pair_t *pair, const char *v, int len)
 	return -1;
 }
 
+static int map_current_wait = 30;     /* s, for a replica that is behind */
+#ifdef UNIT_TESTS
+void cn_ut_map_current_wait(int s) { map_current_wait = s; }
+#endif
+
+/* map_stream_current() — whether every replica of the bucket's stream has all
+ * that its leader has.  Any of them answers a direct get, and one that is
+ * behind, as after its server's return, says "not found" for what it lacks.
+ * An offline one answers nothing.
+ *
+ * count, if not NULL, is set to the leader's number of keys under filter,
+ * those of delete markers included.
+ * Returns 1, 0 if one is behind, or -1 without an answer. */
+static int map_stream_current(nats_cachedb_con *ncon, const char *filter,
+		int *count)
+{
+	char stream[160], subject[320];
+	jsStreamInfo *si = NULL;
+	jsCtx *js = nats_pool_get_js();
+	jsPeerInfo *peer;
+	jsOptions o;
+	int i, rc = 1;
+
+	if (!js || snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name) >=
+			(int)sizeof stream || snprintf(subject, sizeof subject, "$KV.%s.%s",
+			ncon->bucket_name, filter) >= (int)sizeof subject)
+		return -1;
+	nats_dl.jsOptions_Init(&o);
+	if (count)
+		o.Stream.Info.SubjectsFilter = subject;
+	if (nats_dl.js_GetStreamInfo(&si, js, stream, &o, NULL) != NATS_OK || !si)
+		return -1;
+	for (i = 0; si->Cluster && i < si->Cluster->ReplicasLen; i++) {
+		peer = si->Cluster->Replicas[i];
+		if (!peer->Offline && (!peer->Current || peer->Lag))
+			rc = 0;
+	}
+	if (count)
+		*count = si->State.Subjects ? si->State.Subjects->Count : 0;
+	nats_dl.jsStreamInfo_Destroy(si);
+	return rc;
+}
+
 /**
  * nats_cache_map_get() — the maps at key (key NULL: every map).
  *
@@ -1665,7 +1711,8 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	const char *cur_enc = NULL;
 	natsStatus s;
 	int cur_enc_len = 0, ns_len = sizeof(NATS_MAP_NS) - 1;
-	int i, mlen, flen;
+	int i, mlen, flen, gone = 0, stored;
+	time_t end;
 
 	if (!con || !res) {
 		LM_ERR("null parameter\n");
@@ -1687,6 +1734,15 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	if (map_subject(filter, sizeof(filter), NATS_MAP_NS, key, NULL, 0, 1) < 0) {
 		LM_ERR("map_get: invalid or too long map key\n");
 		return -1;
+	}
+	end = time(NULL) + map_current_wait;
+	while (!key && map_stream_current(ncon, filter, NULL) != 1) {
+		if (time(NULL) >= end) {
+			LM_ERR("map_get: a replica of KV_%s is behind, or its leader does "
+				"not answer, for %d s\n", ncon->bucket_name, map_current_wait);
+			return -1;
+		}
+		usleep(250000);
 	}
 	if (map_list(ncon, filter, &keys) < 0)
 		return -1;
@@ -1742,8 +1798,10 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 		}
 		entry = NULL;
 		s = nats_dl.kvStore_Get(&entry, ncon->kv, k);
-		if (s == NATS_NOT_FOUND)
-			continue;   /* deleted since the listing */
+		if (s == NATS_NOT_FOUND) {
+			gone++;     /* deleted since the listing */
+			continue;
+		}
 		if (s != NATS_OK || !entry) {
 			/* never a map without some of its fields */
 			LM_ERR("map_get: reading '%s' failed: %s\n", k, NATS_ERR_TEXT(s));
@@ -1765,6 +1823,13 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 			list_add_tail(&pair->list, &map->val.val.dict);
 		}
 		nats_dl.kvEntry_Destroy(entry);
+	}
+	/* a server may have come back while the maps were read */
+	if (!key && (map_stream_current(ncon, filter, &stored) != 1 ||
+			keys.seen - gone < stored)) {
+		LM_ERR("map_get: a replica of KV_%s was behind while the maps were "
+			"read\n", ncon->bucket_name);
+		goto error;
 	}
 	map_keys_free(&keys);
 
