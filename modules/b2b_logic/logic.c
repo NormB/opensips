@@ -438,7 +438,6 @@ b2bl_entity_id_t* b2bl_create_new_entity(enum b2b_entity_type type, str* entity_
 void b2b_end_dialog(b2bl_entity_id_t* bentity, b2bl_tuple_t* tuple,
 	unsigned int hash_index)
 {
-	str *method;
 	b2b_req_data_t req_data;
 
 	if(!bentity)
@@ -454,22 +453,14 @@ void b2b_end_dialog(b2bl_entity_id_t* bentity, b2bl_tuple_t* tuple,
 	{
 		if(!bentity->disconnected && !bentity->rejected)
 		{
-			/* b2b_entities makes a CANCEL of the BYE to a client entity that
-			 * has not answered; it alone knows of an answer that is still on
-			 * its way to us */
-			if(bentity->state == B2BL_ENT_CONFIRMED ||
-				bentity->type == B2B_CLIENT)
-			{
-				method = &method_bye;
-			}
-			else
-			{
-				method = &method_cancel;
-			}
-
+			/* always a BYE: b2b_entities makes a CANCEL of it for a client
+			 * entity that has not answered, and it alone knows of an answer
+			 * that is still on its way to us. An entity that answers a
+			 * re-INVITE of the bridge is in a call: a CANCEL would end only
+			 * the re-INVITE */
 			memset(&req_data, 0, sizeof(b2b_req_data_t));
 			PREP_REQ_DATA(bentity);
-			req_data.method =method;
+			req_data.method =&method_bye;
 			run_b2be_api(&b2b_api, send_request, &req_data);
 
 			bentity->disconnected = 1;
