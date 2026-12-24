@@ -212,14 +212,24 @@ int nats_emit_close(struct nats_emit *e, mi_item_t *obj)
 	return nats_emit_attach_blob(obj, kind, blob, blen);
 }
 
+int nats_mi_opt_str(const mi_params_t *params, char *name, str *val)
+{
+	int rc = try_get_mi_string_param(params, name, &val->s, &val->len);
+
+	if (rc < 0)
+		memset(val, 0, sizeof *val);
+	return rc < -1 ? -1 : 0;   /* mi/item.c: -1 is a missing parameter */
+}
+
 int nats_mi_fmt_param(const mi_params_t *params,
 	int *kind, int *eol_lf, int *header)
 {
-	str fmtp = {NULL, 0};
+	str fmtp;
 
 	*kind = FMT_JSON; *eol_lf = 0; *header = 1;
-	if (try_get_mi_string_param(params, "format", &fmtp.s, &fmtp.len) == 0 &&
-	    fmtp.s &&
+	if (nats_mi_opt_str(params, "format", &fmtp) < 0)
+		return -1;
+	if (fmtp.s &&
 	    cdbn_fmt_opts_parse(fmtp.s, fmtp.len, kind, eol_lf, header) < 0)
 		return -1;
 	return 0;

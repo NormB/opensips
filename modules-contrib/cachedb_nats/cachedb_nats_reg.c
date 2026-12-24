@@ -625,8 +625,9 @@ mi_response_t *mi_nats_reg_summary(const mi_params_t *params,
 	int fk, f_eol, f_hdr;
 
 	(void)async_hdl;
-	if (try_get_mi_int_param(params, "domains", &domains) < 0)
-		domains = 0;
+	/* mi/item.c: -1 is a missing parameter */
+	if (try_get_mi_int_param(params, "domains", &domains) < -1)
+		return init_mi_param_error();
 	if (nats_mi_fmt_param(params, &fk, &f_eol, &f_hdr) < 0)
 		return init_mi_error(400, MI_SSTR("bad format (json|csv|txt"
 			"[;eol=lf|crlf][;header=0|1])"));
@@ -696,7 +697,7 @@ mi_response_t *mi_nats_reg_summary(const mi_params_t *params,
 		if (nats_emit_close(&em, obj) < 0)
 			goto oom;
 	}
-	if (fk == FMT_JSON && ctx->want_domains && ctx->dom_overflow_aors &&
+	if (ctx->dom_overflow_aors &&
 	    add_mi_number(obj, MI_SSTR("domains_overflow_aors"),
 			ctx->dom_overflow_aors) < 0)
 		goto oom;
@@ -814,6 +815,7 @@ static int reg_list_meta(mi_item_t *obj, const struct reg_list_ctx *ctx,
 	if (add_mi_number(obj, MI_SSTR("matched"), ctx->n) < 0 ||
 	    add_mi_number(obj, MI_SSTR("returned"), count) < 0 ||
 	    add_mi_number(obj, MI_SSTR("offset"), start) < 0 ||
+	    add_mi_number(obj, MI_SSTR("limit"), ctx->f->limit) < 0 ||
 	    add_mi_number(obj, MI_SSTR("scanned_aors"), tot->rows) < 0 ||
 	    add_mi_number(obj, MI_SSTR("scan_ms"), tot->ms) < 0)
 		return -1;
@@ -836,8 +838,8 @@ mi_response_t *mi_nats_reg_list(const mi_params_t *params,
 	time_t now = time(NULL);
 
 	(void)async_hdl;
-	if (try_get_mi_string_param(params, "filter", &fstr.s, &fstr.len) < 0)
-		fstr.s = NULL;
+	if (nats_mi_opt_str(params, "filter", &fstr) < 0)
+		return init_mi_param_error();
 
 	if (cdbn_reg_filter_parse(fstr.s ? fstr.s : "", fstr.s ? fstr.len : 0,
 			&f) < 0)

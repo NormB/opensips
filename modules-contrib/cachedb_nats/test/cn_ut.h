@@ -46,6 +46,7 @@ void cn_ut_last_mod_int64(void);
 void cn_ut_map_compose(void);
 void cn_ut_map_key_encode(void);
 void cn_ut_map_ops(void);
+void cn_ut_mi_params(void);
 void cn_ut_mod_exports(void);
 void cn_ut_modparam_guards(void);
 void cn_ut_native_key_validation(void);

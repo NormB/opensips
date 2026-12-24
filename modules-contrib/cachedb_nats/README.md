@@ -944,11 +944,12 @@ reconnect do not raise *E_NATS_KV_CHANGE*.  (With
 [index_resync_on_reconnect](#index_resync_on_reconnect-integer) = 1, the
 default, the *cachedb_nats_fts* index is rebuilt after the reconnect and
 is not affected.)
-- **MI listings** return at most 200 rows;
+- **MI listings** return at most 200 rows, and name the *limit* in force;
 [cachedb_nats:nats_reg_list](#cachedb_natsnats_reg_list) scans at
 most 100 000 records and
 [cachedb_nats:nats_reg_summary](#cachedb_natsnats_reg_summary) counts at
-most 64 domains.  Per-process statistics cover process numbers below
+most 64 domains (*domains_overflow_aors* counts the AoRs of the others).
+Per-process statistics cover process numbers below
 512.
 - **No per-key access control.**  NATS KV cannot restrict access per
 key, so separate trust domains need separate buckets (and NATS
@@ -2517,6 +2518,7 @@ opensips-cli -x mi cachedb_nats:nats_reg_summary domains=1 format=csv
 
 
 Per-AoR registration listing with filtering, sorting and pagination.
+The reply names the *limit* it used.
 An unknown key or malformed value refuses the whole command (a
 mistyped filter must never silently list the wrong subset).
 
@@ -2551,7 +2553,7 @@ opensips-cli -x mi cachedb_nats:nats_reg_list 'domain=example.com;sort=expiry;li
 
 ```json
 {
-    "matched": 2, "returned": 2, "offset": 0,
+    "matched": 2, "returned": 2, "offset": 0, "limit": 2,
     "scanned_aors": 2, "scan_ms": 12,
     "aors": [{
         "aor": "alice@example.com",
@@ -2670,7 +2672,7 @@ opensips-cli -x mi cachedb_nats:nats_stream_list 'kv=1'
 
 ```json
 {
-    "matched": 1, "returned": 1, "offset": 0,
+    "matched": 1, "returned": 1, "offset": 0, "limit": 50,
     "streams": [{
         "name": "KV_opensips", "kv_bucket": "opensips",
         "messages": 2, "bytes": 1044,
@@ -2771,7 +2773,7 @@ opensips-cli -x mi cachedb_nats:nats_kv_keys 'key=json_alice*;detail=1'
 ```json
 {
     "bucket": "opensips", "live_keys": 2,
-    "matched": 1, "returned": 1, "offset": 0,
+    "matched": 1, "returned": 1, "offset": 0, "limit": 50,
     "keys": [{
         "key": "json_alice=40example.com",
         "revision": 2, "created": 1783008207, "size": 731

@@ -201,8 +201,8 @@ mi_response_t *mi_nats_stream_list(const mi_params_t *params,
 	long n = 0, start, count, i;
 
 	(void)async_hdl;
-	if (try_get_mi_string_param(params, "filter", &fstr.s, &fstr.len) < 0)
-		fstr.s = NULL;
+	if (nats_mi_opt_str(params, "filter", &fstr) < 0)
+		return init_mi_param_error();
 	if (cdbn_kvobs_filter_parse(fstr.s ? fstr.s : "", fstr.s ? fstr.len : 0,
 			&f) < 0)
 		return init_mi_error(400, MI_SSTR("bad filter (keys: name kv "
@@ -243,7 +243,8 @@ mi_response_t *mi_nats_stream_list(const mi_params_t *params,
 		goto oom;
 	if (add_mi_number(obj, MI_SSTR("matched"), n) < 0 ||
 	    add_mi_number(obj, MI_SSTR("returned"), count) < 0 ||
-	    add_mi_number(obj, MI_SSTR("offset"), start) < 0)
+	    add_mi_number(obj, MI_SSTR("offset"), start) < 0 ||
+	    add_mi_number(obj, MI_SSTR("limit"), f.limit) < 0)
 		goto oom;
 	{
 		/* ONE walk; json rows land in the `streams` array,
@@ -510,14 +511,15 @@ static long kv_keys_match(const kvKeysList *keys, int have_keys,
 
 /* the kv_keys response envelope: bucket + counts + page.  0/-1. */
 static int kv_keys_meta(mi_item_t *obj, const char *bucket, long live,
-	long n, long start, long count)
+	long n, long start, long count, long limit)
 {
 	if (add_mi_string(obj, MI_SSTR("bucket"),
 			(char *)bucket, (int)strlen(bucket)) < 0 ||
 	    add_mi_number(obj, MI_SSTR("live_keys"), (double)live) < 0 ||
 	    add_mi_number(obj, MI_SSTR("matched"), n) < 0 ||
 	    add_mi_number(obj, MI_SSTR("returned"), count) < 0 ||
-	    add_mi_number(obj, MI_SSTR("offset"), start) < 0)
+	    add_mi_number(obj, MI_SSTR("offset"), start) < 0 ||
+	    add_mi_number(obj, MI_SSTR("limit"), limit) < 0)
 		return -1;
 	return 0;
 }
@@ -565,8 +567,8 @@ mi_response_t *mi_nats_kv_keys(const mi_params_t *params,
 	long n = 0, start, count, i;
 
 	(void)async_hdl;
-	if (try_get_mi_string_param(params, "filter", &fstr.s, &fstr.len) < 0)
-		fstr.s = NULL;
+	if (nats_mi_opt_str(params, "filter", &fstr) < 0)
+		return init_mi_param_error();
 	if (cdbn_kvobs_filter_parse(fstr.s ? fstr.s : "", fstr.s ? fstr.len : 0,
 			&f) < 0)
 		return init_mi_error(400, MI_SSTR("bad filter (keys: bucket key "
@@ -601,7 +603,7 @@ mi_response_t *mi_nats_kv_keys(const mi_params_t *params,
 	if (!resp)
 		goto oom;
 	if (kv_keys_meta(obj, bucket, s == NATS_OK ? keys.Count : 0,
-			n, start, count) < 0)
+			n, start, count, f.limit) < 0)
 		goto oom;
 	if (f.format == FMT_JSON && !f.detail) {
 		/* the plain page is a BARE string array, not objects */

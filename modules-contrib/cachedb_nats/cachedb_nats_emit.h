@@ -245,6 +245,15 @@ int nats_emit_close(struct nats_emit *e, mi_item_t *obj);
 int nats_emit_attach_blob(mi_item_t *obj, int kind, char *blob, int blen);
 
 /**
+ * Get an optional string MI parameter.
+ *
+ * @param val  [out] borrowed from @params; s is NULL when it is absent.
+ * @return 0 ok or absent, -1 of another type (caller answers
+ *         init_mi_param_error()).
+ */
+int nats_mi_opt_str(const mi_params_t *params, char *name, str *val);
+
+/**
  * Parse the optional trailing `format` MI parameter, one parse for all
  * handlers: "<fmt>[;eol=lf|crlf][;header=0|1]".
  *
