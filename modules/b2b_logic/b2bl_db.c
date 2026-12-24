@@ -458,6 +458,14 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 		return -1;
 	}
 
+	/* the same indexes from two starts, after the clock was set back */
+	if(b2bl_search_tuple_safe(hash_index, local_index))
+	{
+		LM_ERR("the indexes of stored call [%.*s] are in use; kept in the "
+			"store, not restored\n", tuple->key->len, tuple->key->s);
+		return -3;
+	}
+
 	memset(&init_params, 0, sizeof init_params);
 	init_params.id = tuple->scenario_id;
 	init_params.req_route = global_req_rt_ref;
@@ -465,7 +473,7 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 
 
 	shm_tuple = b2bl_insert_new(NULL, hash_index, &init_params,
-			NULL, local_index,
+			NULL, tuple->key,
 			&b2bl_key, UPDATEDB_FLAG, TUPLE_NO_REPL);
 	if(shm_tuple == NULL)
 	{

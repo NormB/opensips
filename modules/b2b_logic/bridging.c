@@ -1732,7 +1732,7 @@ int b2bl_api_bridge(str* key, str* new_dst, str *new_proxy, str* new_from_dname,
 
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key);
 	if(tuple == NULL)
 	{
 		LM_ERR("No entity found\n");
@@ -1852,7 +1852,7 @@ int b2bl_bridge_2calls(str* key1, str* key2)
 	/* extract the entity and delete the tuple */
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key2);
 	if(tuple == NULL)
 	{
 		LM_ERR("No entity found\n");
@@ -1959,7 +1959,7 @@ int b2bl_bridge_2calls(str* key1, str* key2)
 	/* extract the entity and delete the tuple */
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key1);
 	if(tuple == NULL)
 	{
 		LM_ERR("No entity found\n");

@@ -172,7 +172,7 @@ void entity_event_trigger(enum b2b_entity_type etype, str *entity_key,
 
 	B2BL_LOCK_GET_AUX(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 
 	if ((backend & B2BCB_BACKEND_DB) == B2BCB_BACKEND_DB) {
 		/* if the backend is only DB, use the entity storage to only persist
@@ -253,12 +253,17 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 
 	B2BL_LOCK_GET(hash_index);
 
-	old_tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	old_tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 
 	bin_pop_int(storage, &tuple_repl_type);
 
 	switch (tuple_repl_type) {
 	case REPL_TUPLE_NEW:
+		if (!old_tuple && b2bl_search_tuple_safe(hash_index, local_index)) {
+			LM_ERR("the indexes of tuple [%.*s] are in use here: it is not "
+				"replicated\n", b2bl_key->len, b2bl_key->s);
+			goto error;
+		}
 		if (!old_tuple) {
 			bin_pop_str(storage, &scenario_id);
 			bin_pop_str(storage, &extra_headers);
@@ -284,7 +289,7 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 
 			tuple = b2bl_insert_new(NULL, hash_index, &init_params,
 				&extra_headers,
-				local_index, &b2bl_key, INSERTDB_FLAG, TUPLE_REPL_RECV);
+				b2bl_key, &b2bl_key, INSERTDB_FLAG, TUPLE_REPL_RECV);
 			if (!tuple) {
 				LM_ERR("Failed to insert new tuple\n");
 				goto error;
@@ -457,7 +462,7 @@ static void receive_entity_update(enum b2b_entity_type entity_type,
 
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 	if (!tuple) {
 		LM_ERR("Tuple [%.*s] not found\n", b2bl_key->len, b2bl_key->s);
 		goto error;
@@ -544,7 +549,7 @@ static void receive_entity_ack(enum b2b_entity_type entity_type,
 
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 	if (!tuple) {
 		LM_ERR("Tuple [%.*s] not found\n", b2bl_key->len, b2bl_key->s);
 		B2BL_LOCK_RELEASE(hash_index);
@@ -589,7 +594,7 @@ static void receive_entity_delete(enum b2b_entity_type entity_type,
 
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 	if (!tuple) {
 		/* tuple might have already expired locally */
 		LM_DBG("Tuple [%.*s] not found, discarding entity [%.*s] delete\n",
@@ -655,7 +660,7 @@ void entity_event_received(enum b2b_entity_type etype, str *entity_key,
 
 		B2BL_LOCK_GET(hash_index);
 
-		tuple = b2bl_search_tuple_safe(hash_index, local_index);
+		tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 		if (!tuple) {
 			LM_ERR("Tuple [%.*s] not found\n", b2bl_key->len, b2bl_key->s);
 			B2BL_LOCK_RELEASE(hash_index);

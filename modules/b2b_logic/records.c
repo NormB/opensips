@@ -28,6 +28,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <ctype.h>
+#include <errno.h>
+#include <time.h>
+#include <sys/random.h>
 
 #include "../../mem/shm_mem.h"
 #include "../../ut.h"
@@ -174,9 +178,23 @@ void b2bl_print_tuple(b2bl_tuple_t* tuple, int level)
 	}
 }
 
+static str *dup_key(const str *key)
+{
+	str *dup = shm_malloc(sizeof *dup + key->len);
+
+	if (!dup) {
+		LM_ERR("no more shared memory\n");
+		return NULL;
+	}
+	dup->s = (char *)(dup + 1);
+	memcpy(dup->s, key->s, key->len);
+	dup->len = key->len;
+	return dup;
+}
+
 /* Function that inserts a new b2b_logic record - the lock remains taken */
 b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
-	struct b2b_params *init_params, str* custom_hdrs, int local_index,
+	struct b2b_params *init_params, str* custom_hdrs, str *stored_key,
 	str** b2bl_key_s, int db_flag, int repl_flag)
 {
 	b2bl_tuple_t *it, *prev_it;
@@ -188,6 +206,12 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 	struct sip_uri *ct_uri = NULL;
 	str *ct_user = NULL;
 	int locked = 0, linked = 0;
+	unsigned int stored_hash, local_index;
+
+	/* the caller has parsed it, for the hash index */
+	if (stored_key &&
+			b2bl_parse_key(stored_key, &stored_hash, &local_index) < 0)
+		return NULL;
 
 	if (server_address.len > 0)
 	{
@@ -286,7 +310,7 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 		locked = 1;
 	}
 
-	if(local_index>= 0) /* a local index specified */
+	if(stored_key)
 	{
 		tuple->id = local_index;
 		if(b2bl_htable[hash_index].first == NULL)
@@ -327,7 +351,7 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 		{
 			b2bl_htable[hash_index].first = tuple;
 			tuple->prev = tuple->next = NULL;
-			tuple->id = 0;
+			tuple->id = b2bl_htable[hash_index].next_id;
 		}
 		else
 		{
@@ -338,10 +362,13 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 			}
 			prev_it->next = tuple;
 			tuple->prev = prev_it;
-			tuple->id = prev_it->id +1;
+			tuple->id = b2bl_htable[hash_index].next_id;
 		}
 	}
 	linked = 1;
+	/* never the index of a tuple that was here, ended or not */
+	if (tuple->id >= b2bl_htable[hash_index].next_id)
+		b2bl_htable[hash_index].next_id = tuple->id + 1;
 
 	LM_DBG("hash index [%d]:\n", hash_index);
 	for(it = b2bl_htable[hash_index].first; it; it=it->next)
@@ -349,7 +376,8 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 		LM_DBG("id [%d]\n", it->id);
 	}
 
-	b2bl_key = b2bl_generate_key(hash_index, tuple->id);
+	b2bl_key = stored_key ? dup_key(stored_key) :
+		b2bl_generate_key(hash_index, tuple->id);
 	if(b2bl_key == NULL)
 	{
 		LM_ERR("failed to generate b2b logic key\n");
@@ -792,7 +820,7 @@ static int b2bl_parse_key_part(const char *s, int len, unsigned long long max,
 	unsigned long long v = 0;
 	int i;
 
-	/* no leading zeros: the key must be the one b2bl_generate_key() builds */
+	/* no leading zeros: one key only for a pair of indexes */
 	if(len <= 0 || len > 10 || (len > 1 && s[0] == '0'))
 		return -1;
 	for(i = 0; i < len; i++)
@@ -812,10 +840,11 @@ static int b2bl_parse_key_part(const char *s, int len, unsigned long long max,
 int b2bl_parse_key(str* key, unsigned int* hash_index,
 		unsigned int* local_index)
 {
-	char* p;
+	char *p, *end;
 	int hrc;
 
-	if(!key || !key->s || !key->len)
+	/* the copies of a key have a fixed size */
+	if(!key || !key->s || !key->len || key->len > MAX_B2BL_KEY)
 		return -1;
 
 	/* keys come from the DB and from cluster peers too: they are not
@@ -837,7 +866,12 @@ int b2bl_parse_key(str* key, unsigned int* hash_index,
 		return -1;
 	}
 
-	if(b2bl_parse_key_part(p + 1, key->s + key->len - (p + 1), INT_MAX,
+	/* what follows the indexes, with a key_id, is only compared as text */
+	p++;
+	end = q_memchr(p, '-', key->s + key->len - p);
+	if(!end)
+		end = key->s + key->len;
+	if(b2bl_parse_key_part(p, end - p, INT_MAX,
 		INT_MAX, local_index) < 0)
 	{
 		LM_ERR("b2b logic key [%.*s] has a bad local index\n",
@@ -856,25 +890,50 @@ int b2bl_parse_key(str* key, unsigned int* hash_index,
 }
 
 
+static char b2bl_key_tag[MAX_B2BL_KEY_ID + 19];  /* "-<key_id>-<hex>" */
+
+int init_b2bl_key_tag(const char *key_id)
+{
+	unsigned char rnd[8];
+	const char *p;
+	int i, len;
+
+	if (!key_id || !*key_id)
+		return 0;
+	for (p = key_id; *p; p++)
+		if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_') {
+			LM_ERR("key_id '%s': only letters, digits, '-' and '_'\n", key_id);
+			return -1;
+		}
+	if (p - key_id > MAX_B2BL_KEY_ID) {
+		LM_ERR("key_id '%s' is longer than %d characters\n",
+			key_id, MAX_B2BL_KEY_ID);
+		return -1;
+	}
+
+	if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd) {
+		LM_ERR("getrandom: %s\n", strerror(errno));
+		return -1;
+	}
+	len = sprintf(b2bl_key_tag, "-%s-", key_id);
+	for (i = 0; i < (int)sizeof rnd; i++)
+		len += sprintf(b2bl_key_tag + len, "%02x", rnd[i]);
+	return 0;
+}
+
+/* The key names the call outside of this process too: at the media relay,
+ * which several proxies can share and which outlives them, and in the store.
+ * With a key_id no other start of any proxy builds it again. */
 str* b2bl_generate_key(unsigned int hash_index, unsigned int local_index)
 {
 	char buf[MAX_B2BL_KEY];
-	str* b2b_key;
-	int len;
+	str key;
 
-	len = snprintf(buf, sizeof buf, "%u.%u", hash_index, local_index);
+	key.s = buf;
+	key.len = snprintf(buf, sizeof buf, "%u.%u%s", hash_index, local_index,
+		b2bl_key_tag);
 
-	b2b_key = (str*)shm_malloc(sizeof(str)+ len);
-	if(b2b_key== NULL)
-	{
-		LM_ERR("no more shared memory\n");
-		return NULL;
-	}
-	b2b_key->s = (char*)b2b_key + sizeof(str);
-	memcpy(b2b_key->s, buf, len);
-	b2b_key->len = len;
-
-	return b2b_key;
+	return dup_key(&key);
 }
 
 b2bl_tuple_t* b2bl_search_tuple_safe(unsigned int hash_index, unsigned int local_index)
@@ -891,9 +950,36 @@ b2bl_tuple_t* b2bl_search_tuple_safe(unsigned int hash_index, unsigned int local
 	return tuple;
 }
 
+b2bl_tuple_t* b2bl_search_tuple_key(unsigned int hash_index,
+		unsigned int local_index, const str *key)
+{
+	b2bl_tuple_t *tuple = b2bl_search_tuple_safe(hash_index, local_index);
+
+	return (tuple && !str_strcmp(tuple->key, key)) ? tuple : NULL;
+}
+
+int b2bl_find_key(str *key, unsigned int *hash_index,
+		unsigned int *local_index)
+{
+	b2bl_tuple_t *tuple;
+	int rc = b2bl_parse_key(key, hash_index, local_index);
+
+	if (rc < 0)
+		return rc;
+	B2BL_LOCK_GET_AUX(*hash_index);
+	tuple = b2bl_search_tuple_key(*hash_index, *local_index, key);
+	B2BL_LOCK_RELEASE_AUX(*hash_index);
+	return tuple ? 0 : -2;
+}
+
 int init_b2bl_htable(void)
 {
 	int i;
+	/* A tuple or an entity that is restored, or whose removal from the
+	 * store was lost, still has the indexes of an earlier start: begin above
+	 * them.  The mask keeps them below INT_MAX, for 34 years at a time. */
+	unsigned int first_id = (unsigned int)time(NULL) & 0x3fffffff;
+
 	b2bl_htable = (b2bl_table_t)shm_malloc(b2bl_hsize* sizeof(b2bl_entry_t));
 	if(!b2bl_htable)
 		ERR_MEM(SHARE_MEM);
@@ -903,6 +989,7 @@ int init_b2bl_htable(void)
 	{
 		lock_init(&b2bl_htable[i].lock);
 		b2bl_htable[i].first = NULL;
+		b2bl_htable[i].next_id = first_id;
 	}
 
 	return 0;
@@ -1085,7 +1172,7 @@ b2bl_tuple_t *b2bl_get_tuple(str *key)
 
 	B2BL_LOCK_GET_AUX(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key);
 	if (!tuple) {
 		B2BL_LOCK_RELEASE_AUX(hash_index);
 	}

@@ -187,6 +187,7 @@ static str default_headers[HDR_DEFAULT_LEN]=
 };
 int contact_user = 0;
 unsigned int max_duration = 12*3600;
+static char *b2bl_key_id; /* key_id modparam */
 
 static str requestTimeout = str_init("Request Timeout");
 
@@ -331,6 +332,7 @@ static const param_export_t params[]=
 	{"cachedb_url",     STR_PARAM, 				  &cdb_url.s         		 },
 	{"cachedb_key_prefix",    STR_PARAM, 	 	  &cdb_key_prefix.s  		 },
 	{"db_table",        STR_PARAM,                &b2bl_dbtable.s            },
+	{"key_id",          STR_PARAM,                &b2bl_key_id               },
 	{"max_duration",    INT_PARAM,                &max_duration              },
 	/*
 	{"b2bl_key_avp",    STR_PARAM,                &b2bl_key_avp_param.s      },
@@ -480,6 +482,9 @@ static int mod_init(void)
 		}
 	}
 
+	if (init_b2bl_key_tag(b2bl_key_id) < 0)
+		return -1;
+
 	if(init_b2bl_htable() < 0)
 	{
 		LM_ERR("Failed to initialize b2b logic hash table\n");
@@ -501,6 +506,12 @@ static int mod_init(void)
 
 	if(b2bl_db_mode && db_url.s)
 	{
+		if (b2bl_key_id && strlen(b2bl_key_id) > MAX_B2BL_KEY_ID_DB)
+		{
+			LM_ERR("key_id '%s' is longer than %d characters: the keys would "
+				"not fit in the database\n", b2bl_key_id, MAX_B2BL_KEY_ID_DB);
+			return -1;
+		}
 		b2bl_dbtable.len = strlen(b2bl_dbtable.s);
 		/* binding to database module  */
 		if (db_bind_mod(&db_url, &b2bl_dbf))
@@ -1680,6 +1691,16 @@ b2bl_tuple_t *get_entities_ctx_tuple(struct b2b_context *ctx, int *locked)
 		}
 
 		tuple = ctx_search_tuple(ctx, locked);
+		if (tuple && str_strcmp(tuple->key, &ctx->b2bl_key)) {
+			/* a session of an earlier start */
+			LM_ERR("Tuple [%.*s] not found\n", ctx->b2bl_key.len,
+				ctx->b2bl_key.s);
+			if (*locked) {
+				B2BL_LOCK_RELEASE_AUX(ctx->hash_index);
+				*locked = 0;
+			}
+			return NULL;
+		}
 		if (tuple)
 			ctx->init = 1;
 	} else {
@@ -2243,7 +2264,7 @@ int b2bl_register_cb(str* key, b2bl_cback_f cbf, void* cb_param,
 
 	B2BL_LOCK_GET_AUX(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key);
 	if(tuple == NULL)
 	{
 		LM_ERR("No tuple found\n");
@@ -2452,7 +2473,7 @@ int b2bl_restore_upper_info(str* b2bl_key, b2bl_cback_f cbf, void* param,
 	LM_DBG("hi= %d, li=%d\n", hash_index, local_index);
 
 	B2BL_LOCK_GET(hash_index);
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 	if(tuple == NULL)
 	{
 		LM_ERR("B2B logic record not found\n");

@@ -311,6 +311,43 @@ modparam("b2b_logic", "update_period", 60)
 ```
 
 
+#### key_id (string)
+
+
+A name of this OpenSIPS that makes the B2B key of each session unique among
+all proxies and all their starts.  With it a key is
+`<hash>.<index>-<key_id>-<16 hex digits>`; the digits are random, drawn once
+at each start.  Set it, to a different value at each proxy, when keys are used
+outside: *rtp_relay* gives the key to the media relay as the Call-ID of the
+call, and a relay that several proxies share, or that still holds the calls
+of a proxy that was killed, would otherwise join two calls that have the same
+key.
+
+
+A session that is restored or replicated keeps its key, also one without
+a *key_id*.  A version before this one cannot read keys with a *key_id*: end
+the calls before going back to it.  A proxy that gets sessions by replication
+while it makes sessions of its own can receive one whose `<hash>.<index>` is
+already in use there; that session is then not replicated.
+
+
+At most 32 letters, digits, `-` and `_`; at most 28 with a
+[db_url](#db_url-str), where the column of the key has 64 characters.
+
+
+*By default it is not set, and a key is `<hash>.<index>`.  An index does not
+come again while OpenSIPS runs, and after a restart it goes on above those
+given before, unless the clock was set back.*
+
+
+```opensips title="Set key_id parameter"
+...
+modparam("b2b_logic", "key_id", "proxy1")
+...
+	
+```
+
+
 #### max_duration (int)
 
 

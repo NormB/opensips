@@ -89,7 +89,11 @@ struct b2bl_new_entity {
 
 #define MAX_B2BL_ENT		3
 #define MAX_BRIDGE_ENT		3
-#define MAX_B2BL_KEY		24
+/* "<hash>.<index>-<key_id>-<16 hex digits>", see b2bl_generate_key() */
+#define MAX_B2BL_KEY		72
+#define MAX_B2BL_KEY_ID		32
+/* with it a key fits in the 64 characters of its database column */
+#define MAX_B2BL_KEY_ID_DB	28
 
 #define B2BL_RT_REQ_CTX 1
 #define B2BL_RT_RPL_CTX 2
@@ -144,6 +148,7 @@ typedef struct b2bl_entry
 	b2bl_tuple_t* first;
 	gen_lock_t lock;
 	int locked_by;
+	unsigned int next_id;	/* the least index a new tuple can get */
 }b2bl_entry_t;
 
 typedef b2bl_entry_t* b2bl_table_t;
@@ -199,19 +204,36 @@ static inline int bridge_get_entityno(b2bl_tuple_t* tuple, b2bl_entity_id_t* ent
 
 void b2bl_print_tuple(b2bl_tuple_t* tuple, int log_level);
 
+/* stored_key: the key of a tuple that existed before, which keeps it;
+ * NULL for a new tuple */
 b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
-	struct b2b_params *init_params, str* custom_hdrs, int local_index,
+	struct b2b_params *init_params, str* custom_hdrs, str *stored_key,
 	str** b2bl_key_s, int db_flag, int repl_flag);
 
 str* b2bl_generate_key(unsigned int hash_index, unsigned int local_index);
+
+/* sets what tells the keys of this start from those of any other;
+ * called once, before forking */
+int init_b2bl_key_tag(const char *key_id);
 
 /* 0 on success, -1 if the key is malformed, -2 if it is well formed but its
  * hash index is not below the hash table size (*hash_index is set) */
 int b2bl_parse_key(str* key, unsigned int* hash_index,
 		unsigned int* local_index);
 
+/* by the indexes alone: only for those of a tuple that this start had */
 b2bl_tuple_t* b2bl_search_tuple_safe(unsigned int hash_index,
 		unsigned int local_index);
+
+/* by a key from elsewhere, with its parsed indexes: the whole key counts */
+b2bl_tuple_t* b2bl_search_tuple_key(unsigned int hash_index,
+		unsigned int local_index, const str *key);
+
+/* parses the key and checks that its tuple exists; no index is used twice,
+ * so the indexes can stand for the key from then on.
+ * 0 on success, -1 if the key is malformed, -2 if there is no such tuple */
+int b2bl_find_key(str *key, unsigned int *hash_index,
+		unsigned int *local_index);
 
 void b2bl_delete(b2bl_tuple_t* tuple, unsigned int hash_index,
 		int db_del, int del_entities);

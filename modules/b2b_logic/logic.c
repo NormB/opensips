@@ -156,7 +156,7 @@ int b2b_add_dlginfo(str* key, str* entity_key, int src, b2b_dlginfo_t* dlginfo, 
 
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key);
 	if(tuple == NULL)
 	{
 		LM_ERR("No entity found\n");
@@ -1503,7 +1503,7 @@ int b2b_logic_notify_reply(int src, struct sip_msg* msg, str* key, str* body, st
 	B2BL_LOCK_GET(hash_index);
 	locked = 1;
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 	if(tuple == NULL)
 	{
 		LM_ERR("B2B logic record not found\n");
@@ -1824,7 +1824,7 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 	B2BL_LOCK_GET(hash_index);
 	locked = 1;
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 	if(tuple == NULL)
 	{
 		LM_ERR("B2B logic record not found\n");
@@ -2508,9 +2508,9 @@ static inline int get_b2b_dialog_by_replace(str *replaces, str *u_replaces,
 			replaces_b.from_tag_val.s);
 		return -1;
 	}
-	if(b2bl_parse_key(tuple_key, hash_idx, local_idx)< 0)
+	if(b2bl_find_key(tuple_key, hash_idx, local_idx)< 0)
 	{
-		LM_ERR("Failed to parse b2b logic key [%.*s]\n",
+		LM_ERR("Failed to find b2b logic key [%.*s]\n",
 			tuple_key->len, tuple_key->s);
 		pkg_free(tuple_key);
 		return -1;
@@ -2599,7 +2599,7 @@ int b2b_logic_notify(int src, struct sip_msg* msg, str* key, int type, str* b2bl
 	{
 		cust_headers = NULL;
 		B2BL_LOCK_GET(hash_index);
-		tuple = b2bl_search_tuple_safe(hash_index, local_index);
+		tuple = b2bl_search_tuple_key(hash_index, local_index, b2bl_key);
 		if (tuple == NULL)
 		{
 			LM_ERR("B2B logic record not found\n");
@@ -2915,7 +2915,7 @@ str* create_top_hiding_entities(struct sip_msg* msg, b2bl_cback_f cbf,
 
 	hash_index = core_hash(&to_uri, &from_uri, b2bl_hsize);
 	tuple = b2bl_insert_new(msg, hash_index, params,
-				custom_hdrs, -1, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
+				custom_hdrs, NULL, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
 	if(tuple== NULL)
 	{
 		LM_ERR("Failed to insert new scenario instance record\n");
@@ -3236,7 +3236,7 @@ str* b2bl_init_extern(struct b2b_params *init_params,
 		scen_params->e1_to.s, scen_params->e2_to.len, scen_params->e2_to.s);
 
 	tuple = b2bl_insert_new(NULL, hash_index, init_params,
-		NULL, -1, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
+		NULL, NULL, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
 	if(tuple== NULL)
 	{
 		LM_ERR("Failed to insert new scenario instance record\n");
@@ -3347,7 +3347,7 @@ str* b2b_process_scenario_init(struct sip_msg* msg, b2bl_cback_f cbf,
 
 	/* create new scenario instance record */
 	tuple = b2bl_insert_new(msg, hash_index, init_params,
-		custom_hdrs, -1, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
+		custom_hdrs, NULL, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
 	if(tuple== NULL)
 	{
 		LM_ERR("Failed to insert new scenario instance record\n");
@@ -3908,7 +3908,7 @@ int script_trigger_scenario(struct sip_msg* msg, str *id, str * params,
 	hash_index = core_hash(e1_to, e2_to, b2bl_hsize);
 
 	tuple = b2bl_insert_new(msg, hash_index, &init_params,
-		NULL, -1, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
+		NULL, NULL, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
 	if(tuple== NULL)
 	{
 		LM_ERR("Failed to insert new scenario instance record\n");
@@ -4203,7 +4203,7 @@ int b2bl_terminate_call(str* key)
 
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key);
 	if(tuple == NULL)
 	{
 		LM_DBG("No entity found [%.*s]\n", key->len, key->s);
@@ -4238,7 +4238,7 @@ int b2bl_get_stats(str* key, b2bl_dlg_stat_t* stat)
 
 	B2BL_LOCK_GET(hash_index);
 
-	tuple = b2bl_search_tuple_safe(hash_index, local_index);
+	tuple = b2bl_search_tuple_key(hash_index, local_index, key);
 	if(tuple == NULL)
 	{
 		LM_ERR("No entity found\n");
@@ -4292,7 +4292,7 @@ int b2bl_get_tuple_key(str *key, unsigned int *hash_index,
 		return -2;
 	}
 end:
-	ret = b2bl_parse_key(tuple, hash_index, local_index);
+	ret = b2bl_find_key(tuple, hash_index, local_index);
 	if (key != tuple)
 		pkg_free(tuple);
 	return ret;
