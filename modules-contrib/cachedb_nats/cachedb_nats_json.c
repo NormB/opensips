@@ -46,6 +46,7 @@
 #include "../nats/nats_dl.h"   /* libnats function-pointer table */
 #include "../nats/nats_err.h"   /* NATS_ERR_TEXT */
 #include "../nats/nats_redact.h"   /* nats_redact_key */
+#include "../nats/nats_rl.h"
 
 #include "cachedb_nats_json.h"
 #include "cachedb_nats.h"
@@ -481,6 +482,63 @@ static void free_apply_ops(apply_op_t *ops, int n)
 	pkg_free(ops);
 }
 
+/* A dict names a field, or a subkey of it, once.  Two values for one field, or
+ * a value for a field and for a subkey of it: refused, as one of them would be
+ * lost.  Two values for one subkey: the last one is stored, with an error, as
+ * usrloc answers 200 to a REGISTER whatever comes back and a refusal would lose
+ * all its contacts.  A set together with an unset of the same: the set stays.
+ * An unset field with new subkeys starts empty.  Returns the number of ops left;
+ * -1 when refused, with the ops freed. */
+static int resolve_pairs(apply_op_t *ops, int n)
+{
+	const cdb_pair_t *a, *b;
+	int i, j, drop;
+
+	for (i = 0; i < n; i++)
+		for (j = i + 1; j < n; ) {
+			a = ops[i].pair;
+			b = ops[j].pair;
+			if (a->key.name.len != b->key.name.len ||
+					memcmp(a->key.name.s, b->key.name.s, a->key.name.len)) {
+				j++;
+				continue;
+			}
+			if (a->subkey.len != b->subkey.len || (a->subkey.len > 0 &&
+					memcmp(a->subkey.s, b->subkey.s, a->subkey.len))) {
+				if ((a->subkey.len > 0 || a->unset) &&
+						(b->subkey.len > 0 || b->unset)) {
+					j++;
+					continue;
+				}
+				goto refuse;
+			}
+			if (!a->unset && !b->unset) {
+				static time_t rl;
+
+				if (a->subkey.len <= 0)
+					goto refuse;
+				if (nats_rl_pass(&rl, time(NULL), 30))
+					LM_ERR("update: two values for one key in field '%.*s', "
+						"only the last one is stored (repeats suppressed "
+						"for 30s)\n", a->key.name.len, a->key.name.s);
+			}
+			drop = b->unset ? j : i;
+			if (ops[drop].owned)
+				pkg_free(ops[drop].owned);
+			n--;
+			memmove(&ops[drop], &ops[drop + 1], (n - drop) * sizeof *ops);
+			if (drop == i)
+				j = i + 1;
+		}
+	return n;
+
+refuse:
+	LM_ERR("update: field '%.*s' is given two values\n", a->key.name.len,
+		a->key.name.s);   /* not PII: a field name */
+	free_apply_ops(ops, n);
+	return -1;
+}
+
 /* Translate cdb_pair_t types into the inline apply_op_t representation.
  * Materializes any CDB_DICT subtree once via the new sink-based
  * cdbn_serialize_cdb_dict (Tier-1 #1).  Returns NULL on alloc / unknown
@@ -550,7 +608,10 @@ static apply_op_t *classify_pairs(const cdb_dict_t *pairs, int *out_count)
 		}
 		i++;
 	}
-	*out_count = n;
+	i = resolve_pairs(ops, n);
+	if (i < 0)
+		return NULL;
+	*out_count = i;
 	return ops;
 }
 
@@ -574,7 +635,7 @@ static int sink_emit_op_value(json_sink_t *s, const apply_op_t *op)
 
 /* For a given field name, scan @ops in pair-order and pick the
  * effective top-level op:
- *   * the LAST top-level (no-subkey) op wins for a top-level set/unset
+ *   * the top-level (no-subkey) op, of which there is one at most
  *   * pairs with subkeys are returned via @subkey_count for the
  *     caller's inner-merge phase (their pointers are unchanged)
  *
@@ -590,7 +651,7 @@ static int find_top_op(apply_op_t *ops, int n,
 		    memcmp(p->key.name.s, fname, flen) != 0)
 			continue;
 		if (p->subkey.len > 0) sk++;
-		else                   top_idx = i; /* last top wins */
+		else                   top_idx = i;
 	}
 	*subkey_count = sk;
 	return top_idx;
@@ -618,7 +679,7 @@ static int merge_subkey_cb(const char *kfield, int kflen,
 	json_sink_t *s = c->s;
 	int op_idx = -1, i;
 
-	/* Is there an op for this subkey under @fname? Last wins. */
+	/* Is there an op for this subkey under @fname? */
 	for (i = 0; i < c->n; i++) {
 		const cdb_pair_t *q = c->ops[i].pair;
 		if (q->key.name.len != c->flen ||
@@ -643,18 +704,25 @@ static int merge_subkey_cb(const char *kfield, int kflen,
 		/* Same-subkey collision — keep the
 		 * higher cseq (tie-break last_mod).  When the NEW
 		 * write is stale versus the existing value, discard
-		 * it and keep the existing one.  Only an object value
-		 * carrying a cseq engages this; everything else falls
+		 * it and keep the existing one.  Only a contact of
+		 * usrloc carrying a cseq engages this; everything else falls
 		 * through to last-writer-wins (overwrite), unchanged. */
 		if (c->ops[op_idx].val_type == 'O' &&
+		    c->flen == 8 && !memcmp(c->fname, "contacts", 8) &&
 		    !cdbn_cseq_new_wins(c->ops[op_idx].val_str,
 				c->ops[op_idx].val_len,
 				kvstart, (int)(kvend - kvstart))) {
 			/* stale cseq: keep the existing
 			 * higher-cseq value, discard the incoming one
 			 * (no rollback). */
-			LM_DBG("discarded stale-cseq write; "
-				"kept the existing higher-cseq contact\n");
+			static time_t rl_stale;
+
+			if ((c->ops[op_idx].val_len != (int)(kvend - kvstart) ||
+					memcmp(c->ops[op_idx].val_str, kvstart,
+						kvend - kvstart)) &&
+					nats_rl_pass(&rl_stale, time(NULL), 30))
+				LM_WARN("a contact was not stored: the stored one is of a "
+					"later REGISTER (CSeq) (repeats suppressed for 30s)\n");
 			if (cdbn_sink_write(s, kvstart,
 					(int)(kvend - kvstart)) < 0)
 				return -1;
@@ -737,7 +805,7 @@ static int apply_field_cb(const char *fname, int flen,
 {
 	struct apply_walk_ctx *c = ud;
 	json_sink_t *s = c->s;
-	int sk_count = 0, top_idx, i;
+	int sk_count = 0, top_idx;
 
 	top_idx = find_top_op(c->ops, c->n_ops, fname, flen, &sk_count);
 
@@ -751,16 +819,6 @@ static int apply_field_cb(const char *fname, int flen,
 		if (cdbn_sink_emit_raw_string(s, fname, flen) < 0) return -1;
 		if (cdbn_sink_putc(s, ':') < 0) return -1;
 		if (sink_emit_op_value(s, &c->ops[top_idx]) < 0) return -1;
-		/* Mark any subkey ops on the same field as consumed —
-		 * the top-level set replaces the whole value. */
-		for (i = 0; i < c->n_ops; i++) {
-			const cdb_pair_t *q = c->ops[i].pair;
-			if (q->key.name.len != flen ||
-			    memcmp(q->key.name.s, fname, flen) != 0)
-				continue;
-			if (q->subkey.len > 0)
-				c->ops[i].consumed = 1;
-		}
 	} else if (sk_count > 0) {
 		if (!c->first && cdbn_sink_putc(s, ',') < 0) return -1;
 		c->first = 0;
@@ -812,47 +870,22 @@ static char *apply_pairs_one_pass(const char *json, int json_len,
 	/* Append any unconsumed ops as new fields. */
 	for (i = 0; i < n_ops; i++) {
 		const cdb_pair_t *q = ops[i].pair;
-		if (ops[i].consumed) continue;
+		if (ops[i].consumed || q->unset) continue;
 		ops[i].consumed = 1;
-		if (q->unset) continue;
 		if (!first && cdbn_sink_putc(&s, ',') < 0) goto out;
 		first = 0;
 		if (cdbn_sink_emit_string(&s, q->key.name.s, q->key.name.len) < 0)
 			goto out;
 		if (cdbn_sink_putc(&s, ':') < 0) goto out;
 		if (q->subkey.len > 0) {
-			if (cdbn_sink_putc(&s, '{') < 0) goto out;
-			if (cdbn_sink_emit_string(&s, q->subkey.s, q->subkey.len) < 0)
+			/* all subkeys of the field, into an empty object: usrloc
+			 * sends one per contact of a new AoR */
+			static const char empty[] = "{}";
+
+			ops[i].consumed = 0;
+			if (sink_merge_subkeys(&s, empty, empty + 2, ops, n_ops,
+					q->key.name.s, q->key.name.len) < 0)
 				goto out;
-			if (cdbn_sink_putc(&s, ':') < 0) goto out;
-			if (sink_emit_op_value(&s, &ops[i]) < 0) goto out;
-			if (cdbn_sink_putc(&s, '}') < 0) goto out;
-			/* Mark any other subkey-bearing ops on the same field
-			 * as consumed too — they would all have been gathered
-			 * above. We reuse this slot's emission only. */
-			{
-				int j;
-				for (j = i + 1; j < n_ops; j++) {
-					const cdb_pair_t *r = ops[j].pair;
-					if (ops[j].consumed) continue;
-					if (r->key.name.len != q->key.name.len ||
-					    memcmp(r->key.name.s,
-						q->key.name.s,
-						q->key.name.len) != 0)
-						continue;
-					if (r->subkey.len <= 0) continue;
-					/* Unconsumed subkey on the same field —
-					 * needs to be merged into the object we
-					 * just opened, but we already closed it.
-					 * Fall back: re-walk via the inner code path
-					 * by emitting comma + subkey + value into
-					 * the parent (illegal JSON).  Avoid that by
-					 * deferring this path — return NULL.  In
-					 * practice usrloc never produces multiple
-					 * subkey ops on a non-existent field. */
-					ops[j].consumed = 1;
-				}
-			}
 		} else {
 			if (sink_emit_op_value(&s, &ops[i]) < 0) goto out;
 		}

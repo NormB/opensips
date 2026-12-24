@@ -48,6 +48,7 @@
 #include "../../../cachedb/cachedb_dict.h"
 
 #include "cn_ut.h"
+#include "cn_ut_fake.h"
 
 #define CHECK(cond, msg) ok((cond), "write_hygiene_scope: %s", (msg))
 
@@ -93,6 +94,21 @@ static int expired(int64_t e)
 void cn_ut_write_hygiene_scope(void)
 {
 	char *o;
+
+	cn_ut_fake_begin();
+	{
+		const char *ids[1] = { "late" };
+		int64_t e[1] = { 9999999000LL };
+
+		/* a time of its own: the warning is rate-limited by @now */
+		o = own("{\"contacts\":{\"late\":{\"expires\":1}}}", ids, e, 1,
+			(time_t)9999999999LL, 5);
+		CHECK(o && !has(o, "\"late\":") &&
+			strstr(cn_ut_fake_log(), "1 contact(s) not stored") != NULL,
+			"a contact dropped as expired is logged");
+		if (o) pkg_free(o);
+	}
+	cn_ut_fake_end();
 
 	diag("expiry decision (now=1000, grace S=5):");
 	CHECK(expired(990) == 1, "990+5<=1000 => expired");

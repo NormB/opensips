@@ -36,10 +36,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../dprint.h"
 #include "../../mem/mem.h"
 #include "../../lib/osips_malloc.h"
 #include "../../cachedb/cachedb_dict.h"
 #include "cachedb_nats_json_internal.h"
+#include "../nats/nats_rl.h"
 
 /* ------------------------------------------------------------------ */
 /*   Reject-at-write NUL hygiene                                       */
@@ -870,6 +872,14 @@ static int build_drop_ids(const cdb_dict_t *pairs, time_t now, int grace,
 			id_lens[n] = p->subkey.len;
 			n++;
 		}
+	}
+	if (n) {
+		static time_t rl;
+
+		if (nats_rl_pass(&rl, now, 30))
+			LM_WARN("%d contact(s) not stored: they expired more than %d s "
+				"ago by this host's clock (repeats suppressed for 30s)\n",
+				n, grace);
 	}
 	return n;
 }
