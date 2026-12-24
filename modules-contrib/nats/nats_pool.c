@@ -781,20 +781,23 @@ static void nats_pool_unsafe_log(const char *buf, size_t len)
 
 /* What a libnats thread has to report, logged by a worker (see the callback
  * doctrine above: LM_* is not for these threads). */
+enum pool_notice_kind { NOTICE_ERROR, NOTICE_CLOSED, NOTICE_GIVEN_UP };
 struct pool_notice {
 	int  pid;
-	int  closed;
-	char text[256];
+	enum pool_notice_kind kind;
+	char text[512];
 };
 
 static void pool_notice_rpc(int sender, void *param)
 {
 	struct pool_notice *n = (struct pool_notice *)param;
 
-	if (n->closed)
+	if (n->kind == NOTICE_CLOSED)
 		LM_ERR("NATS pool: the connection of process %d is closed for good "
 			"(%s): it does without NATS until OpenSIPS is restarted\n",
 			n->pid, n->text);
+	else if (n->kind == NOTICE_GIVEN_UP)
+		LM_WARN("NATS pool: process %d: %s\n", n->pid, n->text);
 	else
 		LM_WARN("NATS pool: process %d: %s (repeats suppressed for %ds)\n",
 			n->pid, n->text, NATS_POOL_NOTICE_SECS);
@@ -809,13 +812,13 @@ int (*nats_ut_notice_dispatch)(ipc_rpc_f *rpc, void *param) = ipc_dispatch_rpc;
 #define NOTICE_DISPATCH(cb, n) ipc_dispatch_rpc((cb), (n))
 #endif
 
-static void pool_notice(int closed, const char *text)
+static void pool_notice(enum pool_notice_kind kind, const char *text)
 {
 	struct pool_notice *n = shm_malloc(sizeof *n);
 
 	if (n) {
 		n->pid = (int)getpid();
-		n->closed = closed;
+		n->kind = kind;
 		snprintf(n->text, sizeof n->text, "%s", text);
 		if (NOTICE_DISPATCH(pool_notice_rpc, n) == 0)
 			return;
@@ -892,7 +895,7 @@ static void pool_error_cb(natsConnection *nc, natsSubscription *sub,
 	else
 		snprintf(text, sizeof text, "NATS error: %s", detail);
 	if (pool_notice_due(text, time(NULL)))
-		pool_notice(0, text);
+		pool_notice(NOTICE_ERROR, text);
 }
 
 /** Closed callback, on a nats.c thread: libnats will not reconnect again. */
@@ -908,7 +911,7 @@ static void pool_closed_cb(natsConnection *nc, void *closure)
 	detail[0] = '\0';
 	nats_dl.natsConnection_ReadLastError(nc, detail, sizeof detail);
 	pool_hide_kv_key(detail);
-	pool_notice(1, detail[0] ? detail : "no reason given");
+	pool_notice(NOTICE_CLOSED, detail[0] ? detail : "no reason given");
 }
 
 /**
@@ -1018,60 +1021,312 @@ static void pool_js_ack_log_error(const jsPubAckErr *pae)
 		nats_pool_unsafe_log(buf, (size_t)len);
 }
 
-/*
- * A failed ack: resend the message when the error is transient and the
- * message has retries left (nats_js_retry.h).  The resend is the same
- * natsMsg, so it keeps its Nats-Msg-Id header: if the first copy was
- * stored after all, the server acks the resend as a duplicate instead
- * of storing it twice.  Returns the outcome; on NATS_PUB_ACK_RETRIED
- * libnats owns the message again and *msg is NULL.
- */
-static int pool_js_ack_retry(jsCtx *js, natsMsg **msg, const jsPubAckErr *pae)
+#ifdef UNIT_TESTS
+int64_t nats_ut_clock_skip_ms;     /* the unit tests move the clock */
+#define CLOCK_SKIP nats_ut_clock_skip_ms
+#else
+#define CLOCK_SKIP 0
+#endif
+
+static int64_t pool_now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000 + CLOCK_SKIP;
+}
+
+/* the header that libnats writes from jsPubOptions.MsgId; NULL without one */
+static const char *pool_msg_id(natsMsg *msg)
+{
+	const char *id = NULL;
+
+	if (nats_dl.natsMsgHeader_Get(msg, "Nats-Msg-Id", &id) != NATS_OK ||
+			!id || !*id)
+		return NULL;
+	return id;
+}
+
+/* The last outcome of a message: count it, name a lost one in the log and
+ * free the message.  Every lost one is counted; the log takes
+ * POOL_GIVEN_UP_LINES in POOL_GIVEN_UP_MS, and the next line tells how many
+ * had none.  @here: in the main thread of the process, where LM_* can be
+ * used. */
+#define POOL_GIVEN_UP_LINES 20
+#define POOL_GIVEN_UP_MS    10000
+static struct {
+	pthread_mutex_t mu;
+	int64_t from;
+	int lines;
+	unsigned long unnamed;
+} _given_up = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void pool_ack_final(natsMsg *msg, int outcome, const char *why,
+	int here)
+{
+	char text[512], more[64] = "";
+	const char *id, *subject;
+	int64_t now = pool_now_ms();
+	int due = 0;
+
+	if (outcome != NATS_PUB_ACK_OK && outcome != NATS_PUB_ACK_DUPLICATE &&
+			msg) {
+		pthread_mutex_lock(&_given_up.mu);
+		if (now - _given_up.from >= POOL_GIVEN_UP_MS) {
+			_given_up.from = now;
+			_given_up.lines = 0;
+		}
+		if (_given_up.lines < POOL_GIVEN_UP_LINES) {
+			_given_up.lines++;
+			due = 1;
+			if (_given_up.unnamed)
+				snprintf(more, sizeof more, "; %lu more since the last "
+					"such line", _given_up.unnamed);
+			_given_up.unnamed = 0;
+		} else {
+			_given_up.unnamed++;
+		}
+		pthread_mutex_unlock(&_given_up.mu);
+	}
+	if (due) {
+		id = pool_msg_id(msg);
+		subject = nats_dl.natsMsg_GetSubject(msg);
+		snprintf(text, sizeof text, "JetStream message lost: id '%.200s', "
+			"subject '%.120s' (%.80s)%s", id ? id : "",
+			subject ? subject : "", why ? why : "unknown", more);
+		if (here)
+			LM_WARN("NATS pool: %s\n", text);
+		else
+			pool_notice(NOTICE_GIVEN_UP, text);
+	}
+	/* before the natsMsg is freed: the next message may have the pointer */
+	if (msg)
+		nats_js_retry_forget(msg);
+	if (_pub_ack_cb)
+		_pub_ack_cb(outcome);
+	if (msg)
+		nats_dl.natsMsg_Destroy(msg);
+}
+
+/* Send @msg again.  It is the same natsMsg, so it keeps its Nats-Msg-Id
+ * header: if the first copy was stored after all, the server acks the resend
+ * as a duplicate instead of storing it twice. */
+static void pool_resend(jsCtx *js, natsMsg *msg)
 {
 	jsPubOptions po;
 	natsStatus s;
-	int done;
-
-	if (!nats_js_ack_retryable(pae->Err, (int)pae->ErrCode) ||
-	    nats_pool_js_publish_retries <= 0)
-		return NATS_PUB_ACK_FAILED;
-
-	done = nats_js_retry_track(*msg);
-	if (!nats_js_ack_should_retry(pae->Err, (int)pae->ErrCode, done,
-	    nats_pool_js_publish_retries))
-		return NATS_PUB_ACK_FAILED;
 
 	/* no MsgId here: the header set by the first publish stays */
 	nats_dl.jsPubOptions_Init(&po);
 	po.MaxWait = nats_pool_js_ack_timeout_ms;
-	s = nats_dl.js_PublishMsgAsync(js, msg, &po);
-	if (s == NATS_OK)
-		return NATS_PUB_ACK_RETRIED;
-	return nats_js_resend_failed_outcome(s);
+	s = nats_dl.js_PublishMsgAsync(js, &msg, &po);
+	if (s != NATS_OK) {
+		pool_ack_final(msg, nats_js_resend_failed_outcome(s),
+			nats_dl.natsStatus_GetText(s), 0);
+		return;
+	}
+	/* libnats has the message again */
+	if (_pub_ack_cb)
+		_pub_ack_cb(NATS_PUB_ACK_RETRIED);
+}
+
+/*
+ * The messages that wait before they are sent again, and the thread that sends
+ * them: neither the libnats thread of the acks nor a SIP process can wait.
+ * The thread starts with the first message, in a forked process only, and
+ * calls no LM_*.  pool_resend_stop() ends it.
+ */
+static struct {
+	pthread_mutex_t mu;
+	pthread_cond_t wake;           /* a new message, or stop */
+	pthread_cond_t idle;           /* none left, or the thread has ended */
+	pthread_t thread;
+	int running, stop, ended;
+	int n;                         /* in q[] */
+	int busy;                      /* one more, being sent */
+	struct { natsMsg *msg; jsCtx *js; int64_t due; }
+		q[NATS_JS_PUBLISH_ASYNC_MAX_PENDING];
+} _resend = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+/* wait on @c until @at_ms of pool_now_ms() */
+static int pool_wait_until(pthread_cond_t *c, int64_t at_ms)
+{
+	struct timespec t;
+
+	at_ms -= CLOCK_SKIP;
+	t.tv_sec = at_ms / 1000;
+	t.tv_nsec = (at_ms % 1000) * 1000000;
+	return pthread_cond_timedwait(c, &_resend.mu, &t);
+}
+
+static void *pool_resend_main(void *arg)
+{
+	natsMsg *msg;
+	jsCtx *js;
+	int i, next;
+
+	(void)arg;
+	pthread_mutex_lock(&_resend.mu);
+	while (!_resend.stop) {
+		if (!_resend.n) {
+			pthread_cond_wait(&_resend.wake, &_resend.mu);
+			continue;
+		}
+		for (next = 0, i = 1; i < _resend.n; i++)
+			if (_resend.q[i].due < _resend.q[next].due)
+				next = i;
+		if (_resend.q[next].due > pool_now_ms()) {
+			pool_wait_until(&_resend.wake, _resend.q[next].due);
+			continue;
+		}
+		msg = _resend.q[next].msg;
+		js = _resend.q[next].js;
+		_resend.q[next] = _resend.q[--_resend.n];
+		_resend.busy = 1;
+		pthread_mutex_unlock(&_resend.mu);
+		pool_resend(js, msg);
+		pthread_mutex_lock(&_resend.mu);
+		_resend.busy = 0;
+		if (!_resend.n)
+			pthread_cond_broadcast(&_resend.idle);
+	}
+	_resend.ended = 1;
+	pthread_cond_broadcast(&_resend.idle);
+	pthread_mutex_unlock(&_resend.mu);
+	return NULL;
+}
+
+/* with _resend.mu held */
+static int pool_resend_start(void)
+{
+	pthread_condattr_t a;
+	sigset_t all, old;
+	int rc;
+
+	if (_resend.running)
+		return 0;
+	pthread_condattr_init(&a);
+	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+	pthread_cond_init(&_resend.wake, &a);
+	pthread_cond_init(&_resend.idle, &a);
+	pthread_condattr_destroy(&a);
+	/* the signals are for the threads that OpenSIPS knows */
+	_resend.ended = 0;
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	rc = pthread_create(&_resend.thread, NULL, pool_resend_main, NULL);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if (rc != 0)
+		return -1;
+	_resend.running = 1;
+	return 0;
+}
+
+/* Let @msg wait @wait_ms.  -1: it cannot, there are too many or the process
+ * ends. */
+static int pool_resend_later(jsCtx *js, natsMsg *msg, int wait_ms)
+{
+	int rc = -1;
+
+	pthread_mutex_lock(&_resend.mu);
+	if (!_resend.stop && _resend.n < NATS_JS_PUBLISH_ASYNC_MAX_PENDING &&
+			pool_resend_start() == 0) {
+		_resend.q[_resend.n].msg = msg;
+		_resend.q[_resend.n].js = js;
+		_resend.q[_resend.n].due = pool_now_ms() + wait_ms;
+		_resend.n++;
+		pthread_cond_signal(&_resend.wake);
+		rc = 0;
+	}
+	pthread_mutex_unlock(&_resend.mu);
+	return rc;
+}
+
+/* Wait until no message waits any more, or until @end_ms.  Returns how many
+ * do. */
+static int pool_resend_wait(int64_t end_ms)
+{
+	int n;
+
+	pthread_mutex_lock(&_resend.mu);
+	while (_resend.running && _resend.n + _resend.busy > 0 &&
+			pool_now_ms() < end_ms)
+		pool_wait_until(&_resend.idle, end_ms);
+	n = _resend.n + _resend.busy;
+	pthread_mutex_unlock(&_resend.mu);
+	return n;
+}
+
+/* The process ends: no resend any more; what still waits is lost. */
+static void pool_resend_stop(void)
+{
+	int64_t end = pool_now_ms() + 500;
+	int i, running, ended;
+
+	pthread_mutex_lock(&_resend.mu);
+	_resend.stop = 1;
+	running = _resend.running;
+	if (running)
+		pthread_cond_signal(&_resend.wake);
+	/* It is one publish away at most.  Should that hang in libnats, the
+	 * thread is left to the end of the process, with its list. */
+	while (running && !_resend.ended && pool_now_ms() < end)
+		pool_wait_until(&_resend.idle, end);
+	ended = _resend.ended;
+	pthread_mutex_unlock(&_resend.mu);
+	if (!running)
+		return;
+	if (!ended) {
+		LM_WARN("NATS pool: shutdown: a resend hangs; %d JetStream "
+			"message(s) may be lost\n", _resend.n + 1);
+		return;
+	}
+	pthread_join(_resend.thread, NULL);
+	_resend.running = 0;
+	for (i = 0; i < _resend.n; i++)
+		pool_ack_final(_resend.q[i].msg, NATS_PUB_ACK_FAILED,
+			"OpenSIPS stops", 1);
+	_resend.n = 0;
+}
+
+/*
+ * A failed ack: send the message again if the error is transient
+ * (nats_js_retry.h).  Without an ack in time that is done at once, as the
+ * message has waited already.  Refused at once, it waits first; before the
+ * fork, and without an id, it does not.  libnats, or the list above, then has
+ * the message; else it is lost.
+ */
+static void pool_js_ack_failed(jsCtx *js, natsMsg *msg, const jsPubAckErr *pae)
+{
+	int jerr = (int)pae->ErrCode, wait;
+
+	if (msg && nats_pool_js_publish_retries > 0 &&
+			nats_js_ack_refused(pae->Err, jerr) && process_no != 0 &&
+			pool_msg_id(msg)) {
+		wait = nats_js_retry_refused(msg, pool_now_ms());
+		if (wait >= 0 && pool_resend_later(js, msg, wait) == 0)
+			return;
+	} else if (msg && nats_js_ack_retryable(pae->Err, jerr) &&
+			nats_js_ack_should_retry(pae->Err, jerr,
+				nats_js_retry_track(msg),
+				nats_pool_js_publish_retries)) {
+		pool_js_ack_log_error(pae);
+		pool_resend(js, msg);
+		return;
+	} else if (!msg) {
+		pool_js_ack_log_error(pae);
+	}
+	pool_ack_final(msg, NATS_PUB_ACK_FAILED, pae->ErrText, 0);
 }
 
 static void pool_js_pub_ack_handler(jsCtx *js, natsMsg *msg, jsPubAck *pa,
                                  jsPubAckErr *pae, void *closure)
 {
-	int outcome;
-
-	if (pae == NULL || pae->ErrText == NULL) {
-		outcome = (pa && pa->Duplicate) ? NATS_PUB_ACK_DUPLICATE :
-			NATS_PUB_ACK_OK;
-	} else {
-		pool_js_ack_log_error(pae);
-		outcome = msg ? pool_js_ack_retry(js, &msg, pae) :
-			NATS_PUB_ACK_FAILED;
-	}
-	/* the last outcome of this message: drop its retry count before the
-	 * natsMsg is freed (the pointer may be reused by the next message) */
-	if (outcome != NATS_PUB_ACK_RETRIED && msg)
-		nats_js_retry_forget(msg);
-	if (_pub_ack_cb)
-		_pub_ack_cb(outcome);
-	/* NULL after a resend: libnats owns it again */
-	if (msg)
-		nats_dl.natsMsg_Destroy(msg);
+	if (pae && pae->ErrText)
+		pool_js_ack_failed(js, msg, pae);
+	else
+		pool_ack_final(msg, (pa && pa->Duplicate) ?
+			NATS_PUB_ACK_DUPLICATE : NATS_PUB_ACK_OK, NULL, 0);
 }
 
 /* ----------------------------------------------------------------
@@ -1662,26 +1917,27 @@ static int pool_expand_servers(void)
 
 /* Wait until JetStream has acked what was published and the server has read
  * the rest, @budget_ms in all.  Without a connection there is nothing to wait
- * for: only what is still open is reported. */
+ * for: only what is still open is reported.  No resends after it. */
 static void pool_flush(int budget_ms)
 {
-	struct timespec t0, t1;
 	jsPubOptions po;
 	natsStatus s = NATS_OK;
-	int up = atomic_load(&_connected), left = budget_ms;
+	int up = atomic_load(&_connected), left = budget_ms, waiting = 0;
+	int64_t end = pool_now_ms() + budget_ms;
 
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	if (_js) {
+	if (_js) do {
 		nats_dl.jsPubOptions_Init(&po);
-		po.MaxWait = up ? budget_ms : 1;
+		po.MaxWait = up && left > 0 ? left : 1;
 		s = nats_dl.js_PublishAsyncComplete(_js, &po);
-	}
-	if (s == NATS_OK && up) {
-		clock_gettime(CLOCK_MONOTONIC, &t1);
-		left -= (int)((t1.tv_sec - t0.tv_sec) * 1000 +
-			(t1.tv_nsec - t0.tv_nsec) / 1000000);
+		/* a message refused meanwhile is sent, and acked, once more */
+		waiting = pool_resend_wait(0);
+		if (up && waiting)
+			pool_resend_wait(end);
+		left = (int)(end - pool_now_ms());
+	} while (s == NATS_OK && up && waiting && left > 0);
+	if (s == NATS_OK && up)
 		s = nats_dl.natsConnection_FlushTimeout(_nc, left > 0 ? left : 1);
-	}
+	pool_resend_stop();
 	if (s != NATS_OK)
 		LM_WARN("NATS pool: shutdown: not everything published was "
 			"confirmed by the server within %d ms (%s): messages may be "
@@ -1703,13 +1959,17 @@ void nats_pool_at_exit(void)
 	int budget = pool_drain_budget();
 
 	/* a process forked by this one has the handles, not the threads */
-	if (!_nc || _nc_pid != getpid() || atomic_load(&_closed))
+	if (!_nc || _nc_pid != getpid())
 		return;
 	/* exit() from inside the SIGTERM handler, which blocks that signal:
 	 * the code it interrupted may hold a libnats lock */
 	if (pthread_sigmask(SIG_SETMASK, NULL, &blocked) != 0 ||
 			sigismember(&blocked, SIGTERM))
 		return;
+	if (atomic_load(&_closed)) {
+		pool_resend_stop();
+		return;
+	}
 	pool_flush(budget < POOL_EXIT_FLUSH_MAX_MS ? budget :
 		POOL_EXIT_FLUSH_MAX_MS);
 }
@@ -2542,6 +2802,10 @@ void nats_pool_test_reset(void)
 	atomic_store(&_closed, 0);
 	memset(_notices, 0, sizeof(_notices));
 	nats_ut_notice_dispatch = ipc_dispatch_rpc;
+	_resend.stop = 0;
+	_given_up.from = 0;
+	_given_up.unnamed = 0;
+	nats_ut_clock_skip_ms = 0;
 
 	/* what the modules and their modparams set */
 	_tls_api = NULL;

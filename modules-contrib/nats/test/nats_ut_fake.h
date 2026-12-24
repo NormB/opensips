@@ -95,6 +95,7 @@ struct nats_ut_fake {
 	natsMsg *last_resent;
 	long long last_maxwait;
 	const char *last_msgid;
+	const char *msg_id;            /* the Nats-Msg-Id header; NULL: none */
 };
 
 extern struct nats_ut_fake nf;

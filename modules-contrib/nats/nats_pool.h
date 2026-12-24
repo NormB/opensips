@@ -573,10 +573,11 @@ int nats_pool_reconnect_buf_size_setter(unsigned int type, void *val);
 /*
  * JetStream async publish acknowledgements (see nats_js_retry.h).  Each
  * async publish waits nats_pool_js_ack_timeout_ms for its ack
- * (jsPubOptions.MaxWait); the ack handler resends a message whose ack
- * failed with a retryable error at most nats_pool_js_publish_retries
- * times.  Set pre-fork by event_nats (js_ack_timeout_ms,
- * js_publish_retries); read by the ack handler on the libnats thread.
+ * (jsPubOptions.MaxWait); the ack handler resends a message without an ack
+ * at most nats_pool_js_publish_retries times, and one that was refused at
+ * once for NATS_JS_REFUSED_LIMIT_MS (0 retries: neither).  Set pre-fork by
+ * event_nats (js_ack_timeout_ms, js_publish_retries); read by the ack
+ * handler on the libnats thread.
  */
 #ifndef NATS_POOL_NO_PROTOTYPES
 extern int nats_pool_js_ack_timeout_ms;
@@ -591,7 +592,8 @@ extern int nats_pool_js_publish_retries;
  * The cnats library invokes the AckHandler from a library-internal
  * I/O thread.  Modules that want to observe per-ack outcomes
  * (e.g. to bump nats_stats counters) register a callback here.
- * The callback runs on the cnats thread and MUST NOT call any
+ * The callback runs on the cnats thread, or on the pool's thread for
+ * resends, and MUST NOT call any
  * OpenSIPS APIs (LM_*, pkg_malloc, etc.); it may only do atomic
  * memory operations and async-signal-safe I/O.
  *

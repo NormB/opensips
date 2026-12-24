@@ -386,16 +386,16 @@ static int mod_init(void)
 		return -1;
 	}
 	if (nats_jetstream &&
-	    (long)(nats_pool_js_publish_retries + 1) * nats_pool_js_ack_timeout_ms
-	    > NATS_JS_DEFAULT_DUPLICATE_WINDOW_MS)
+	    NATS_JS_RESEND_SPAN_MS(nats_pool_js_publish_retries,
+	    nats_pool_js_ack_timeout_ms) > NATS_JS_DEFAULT_DUPLICATE_WINDOW_MS)
 		LM_WARN("js_publish_retries=%d with js_ack_timeout_ms=%d can resend "
 			"a message up to %ld ms after its first publish: the "
 			"duplicate window of the target streams must be at least "
 			"that long (the stream default is %d ms), or a resend can "
 			"be stored twice\n", nats_pool_js_publish_retries,
 			nats_pool_js_ack_timeout_ms,
-			(long)(nats_pool_js_publish_retries + 1) *
-			nats_pool_js_ack_timeout_ms,
+			NATS_JS_RESEND_SPAN_MS(nats_pool_js_publish_retries,
+			nats_pool_js_ack_timeout_ms),
 			NATS_JS_DEFAULT_DUPLICATE_WINDOW_MS);
 	for (i = 0; i < core_subject_cnt; i++)
 		if (nats_validate_publish_subject(core_subjects[i].s,

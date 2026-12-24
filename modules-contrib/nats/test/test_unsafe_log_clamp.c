@@ -40,7 +40,8 @@
 #define PREFIX "NATS JetStream async publish error: "
 #define LINE_MAX_LEN 255   /* the 256-byte buffer, less the NUL */
 
-/* one failed ack with @text; the bytes written, in @raw */
+/* one failed ack with @text, without a message (that would add a warning);
+ * the bytes written, in @raw */
 static size_t ack_error(const char *text, char *raw, size_t size)
 {
 	jsPubAckErr pae;
@@ -50,8 +51,7 @@ static size_t ack_error(const char *text, char *raw, size_t size)
 	pae.ErrCode = JSStreamNotFoundErr;   /* not retried */
 	pae.ErrText = text;
 	nats_ut_log_clear();
-	nf.ack_handler((jsCtx *)nats_ut_fake_obj(), (natsMsg *)&nf.msgs[0],
-		NULL, &pae, NULL);
+	nf.ack_handler((jsCtx *)nats_ut_fake_obj(), NULL, NULL, &pae, NULL);
 	return nats_ut_log_raw(raw, size);
 }
 

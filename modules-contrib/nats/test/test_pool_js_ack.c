@@ -24,7 +24,8 @@
  * JetStream server answered, is resent -- the same natsMsg, so with the
  * same Nats-Msg-Id header, and with the ack wait again -- at most
  * js_publish_retries times, then reported as failed; a resend that
- * libnats refuses is reported by its cause.
+ * libnats refuses is reported by its cause.  In a forked process a message
+ * with an id that is refused at once waits before each resend, for 15 s.
  *
  * The real pool (nats_pool.c, nats_js_retry.c) against the fake libnats
  * of nats_ut_fake.c; the handler is the one nats_pool_get_js() installs
@@ -36,7 +37,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "../../../globals.h"   /* process_no */
+#include "../nats_js_opts.h"
 #include "../nats_pool.h"
 #include "../nats_js_retry.h"
 
@@ -89,6 +93,191 @@ static void reset(void)
 	nf.last_msgid = "unset";
 	last_outcome = -1;
 	nf.resend_status = NATS_OK;
+}
+
+/* ── refused at once: the resend waits ──────────────────────────── */
+
+extern int64_t nats_ut_clock_skip_ms;
+
+static int lines(const char *text)
+{
+	const char *p = nats_ut_log();
+	int n = 0;
+
+	for (; (p = strstr(p, text)); p += strlen(text))
+		n++;
+	return n;
+}
+
+/* the thread of the pool resends: wait up to 5 s for the @n-th */
+static int resent(int n)
+{
+	int i;
+
+	for (i = 0; i < 5000 && outcomes[NATS_PUB_ACK_RETRIED] < n; i++)
+		usleep(1000);
+	return nf.n_resend == n && outcomes[NATS_PUB_ACK_RETRIED] == n;
+}
+
+static int start(void)
+{
+	nats_pool_set_pub_ack_cb(ack_cb);
+	if (nats_pool_register("nats://127.0.0.1:4222", "test", 2000, 3) != 0 ||
+			!nats_pool_get() || !nats_pool_get_js() || !nf.ack_handler)
+		return 0;
+	reset();
+	nf.msg_id = "call-7:started";
+	return 1;
+}
+
+static int s_refused_waits(void)
+{
+	int64_t skip;
+
+	if (!start())
+		return 0;
+	ack_err(0, NATS_NO_RESPONDERS, 0);
+	/* not in the callback, and nothing is reported yet */
+	if (nf.n_resend != 0 || last_outcome != -1 || nf.destroyed[0])
+		return 0;
+	usleep(50000);
+	if (nf.n_resend != 0 || !resent(1) || nf.last_msgid != NULL)
+		return 0;
+	/* more often than js_publish_retries, until 15 s are over */
+	for (skip = 2; skip <= 5; skip++) {
+		nats_ut_clock_skip_ms += 3000;
+		ack_err(0, NATS_ERR, JSClusterNotAvailErr);
+		if (!resent((int)skip))
+			return 0;
+	}
+	ack_ok(0, true);
+	return last_outcome == NATS_PUB_ACK_DUPLICATE && nf.destroyed[0] == 1
+		&& nats_js_retry_tracked() == 0 && lines("message lost") == 0;
+}
+
+static int s_refused_given_up(void)
+{
+	if (!start())
+		return 0;
+	ack_err(1, NATS_NO_RESPONDERS, 0);
+	if (!resent(1))
+		return 0;
+	nats_ut_clock_skip_ms += 15000;
+	ack_err(1, NATS_NO_RESPONDERS, 0);
+	return nf.n_resend == 1 && outcomes[NATS_PUB_ACK_FAILED] == 1
+		&& nf.destroyed[1] == 1 && nats_js_retry_tracked() == 0
+		&& lines("id 'call-7:started', subject 'voice.events' "
+			"(fake error)") == 1;
+}
+
+static int s_lost_ones_counted(void)
+{
+	int i;
+
+	if (!start())
+		return 0;
+	for (i = 0; i < 25; i++)
+		ack_err(0, NATS_ERR, JSStreamMessageExceedsMaximumErr);
+	if (outcomes[NATS_PUB_ACK_FAILED] != 25 || lines("message lost") != 20 ||
+			lines("more since") != 0)
+		return 0;
+	nats_ut_clock_skip_ms += 10000;
+	ack_err(0, NATS_ERR, JSStreamMessageExceedsMaximumErr);
+	return lines("message lost") == 21 &&
+		lines("; 5 more since the last such line") == 1;
+}
+
+static int s_list_full(void)
+{
+	static char many[NATS_JS_PUBLISH_ASYNC_MAX_PENDING + 1];
+	jsPubAckErr pae;
+	int i, before;
+
+	if (!start())
+		return 0;
+	memset(&pae, 0, sizeof pae);
+	pae.Err = NATS_NO_RESPONDERS;
+	pae.ErrText = "fake error";
+	for (i = 0; i < NATS_JS_PUBLISH_ASYNC_MAX_PENDING; i++) {
+		nats_ut_clock_skip_ms -= 10;   /* nothing gets due meanwhile */
+		nf.ack_handler((jsCtx *)nats_ut_fake_obj(), (natsMsg *)&many[i],
+			NULL, &pae, NULL);
+	}
+	before = outcomes[NATS_PUB_ACK_FAILED];
+	nf.ack_handler((jsCtx *)nats_ut_fake_obj(), (natsMsg *)&many[i], NULL,
+		&pae, NULL);
+	i = outcomes[NATS_PUB_ACK_FAILED];
+	/* the stop gives up the others */
+	nats_pool_drain_timeout_ms = 1;
+	nats_pool_destroy();
+	return before == 0 && i == 1 && nats_js_retry_tracked() == 0 &&
+		outcomes[NATS_PUB_ACK_FAILED] == NATS_JS_PUBLISH_ASYNC_MAX_PENDING + 1;
+}
+
+static int s_stop_waits_for_resend(void)
+{
+	if (!start())
+		return 0;
+	ack_err(0, NATS_NO_RESPONDERS, 0);
+	nats_pool_at_exit();
+	/* sent, and the acks waited for once more */
+	return nf.n_resend == 1 && nf.n_flush == 1 && nf.seq_async_complete == 2
+		&& lines("message lost") == 0;
+}
+
+static int s_stop_gives_up(void)
+{
+	if (!start())
+		return 0;
+	nats_pool_drain_timeout_ms = 20;
+	ack_err(0, NATS_NO_RESPONDERS, 0);
+	nats_pool_at_exit();
+	if (nf.n_resend != 0 || nf.destroyed[0] != 1 ||
+			lines("id 'call-7:started'") != 1)
+		return 0;
+	/* one refused after that does not start the thread again */
+	ack_err(1, NATS_NO_RESPONDERS, 0);
+	usleep(150000);
+	return nf.n_resend == 0 && nf.destroyed[1] == 1;
+}
+
+static int s_without_id_as_before(void)
+{
+	if (!start())
+		return 0;
+	nf.msg_id = NULL;
+	ack_err(0, NATS_NO_RESPONDERS, 0);
+	return nf.n_resend == 1 && last_outcome == NATS_PUB_ACK_RETRIED;
+}
+
+static int s_before_the_fork(void)
+{
+	if (!start())
+		return 0;
+	ack_err(0, NATS_NO_RESPONDERS, 0);
+	return nf.n_resend == 1 && last_outcome == NATS_PUB_ACK_RETRIED;
+}
+
+static void refused(void)
+{
+	int proc = process_no;
+
+	process_no = 1;
+	nats_ut_run("refused at once: resent after a wait, for up to 15 s",
+		s_refused_waits);
+	nats_ut_run("...then lost: counted, and named in the log",
+		s_refused_given_up);
+	nats_ut_run("many lost: 20 lines, the next one tells how many had none",
+		s_lost_ones_counted);
+	nats_ut_run("4096 messages wait at most", s_list_full);
+	nats_ut_run("a stop waits for a resend", s_stop_waits_for_resend);
+	nats_ut_run("...within drain_timeout_ms, the rest is lost and named",
+		s_stop_gives_up);
+	nats_ut_run("a message without an id is resent at once, 3 times",
+		s_without_id_as_before);
+	process_no = 0;
+	nats_ut_run("before the fork there is no wait either", s_before_the_fork);
+	process_no = proc;
 }
 
 void nats_ut_pool_js_ack(void)
@@ -207,4 +396,5 @@ void nats_ut_pool_js_ack(void)
 		"without a callback the message is still destroyed");
 
 	nats_ut_end();
+	refused();
 }

@@ -202,6 +202,16 @@ static void f_MsgDestroy(natsMsg *m)
 	if (p >= nf.msgs && p < nf.msgs + NATS_UT_NMSG)
 		nf.destroyed[p - nf.msgs]++;
 }
+static const char *f_MsgSubject(const natsMsg *m)
+{ (void)m; return "voice.events"; }
+static natsStatus f_HeaderGet(natsMsg *m, const char *key, const char **v)
+{
+	(void)m;
+	if (!nf.msg_id || strcmp(key, "Nats-Msg-Id") != 0)
+		return NATS_NOT_FOUND;
+	*v = nf.msg_id;
+	return NATS_OK;
+}
 /* on success libnats takes the message (clears the caller's pointer);
  * on failure the caller keeps it */
 static natsStatus f_PubMsgAsync(jsCtx *js, natsMsg **m, jsPubOptions *o)
@@ -296,6 +306,8 @@ static void fill_table(void)
 	nats_dl.jsCtx_Destroy = f_jsDestroy;
 	nats_dl.js_PublishAsyncComplete = f_PubAsyncComplete;
 	nats_dl.natsMsg_Destroy = f_MsgDestroy;
+	nats_dl.natsMsg_GetSubject = f_MsgSubject;
+	nats_dl.natsMsgHeader_Get = f_HeaderGet;
 	nats_dl.js_PublishMsgAsync = f_PubMsgAsync;
 	nats_dl.js_KeyValue = f_KeyValue;
 	nats_dl.js_CreateKeyValue = f_CreateKeyValue;

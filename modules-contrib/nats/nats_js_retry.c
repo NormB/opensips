@@ -36,7 +36,9 @@
 
 typedef struct {
 	const void *msg;      /* NULL: free slot */
-	int         retries;  /* resends done */
+	int         retries;  /* resends done after a missing ack */
+	int         refused;  /* immediate refusals */
+	int64_t     since;    /* time of the first one */
 } retry_slot;
 
 static retry_slot      _slots[NATS_JS_RETRY_SLOTS];
@@ -67,29 +69,58 @@ static long find(const void *msg)
 	return -1;
 }
 
-int nats_js_retry_track(const void *msg)
+/* the slot of @msg, taken if it has none yet; NULL: the table is full */
+static retry_slot *take(const void *msg)
 {
-	long i;
-	int done;
+	long i = msg ? find(msg) : -1;
 
-	if (!msg)
-		return -1;
-	pthread_mutex_lock(&_mu);
-	i = find(msg);
-	if (i < 0) {
-		pthread_mutex_unlock(&_mu);
-		return -1;
-	}
+	if (i < 0)
+		return NULL;
 	/* find() returned a free slot: the table is not full (a full one
 	 * makes find() return -1 for a message it does not hold) */
 	if (_slots[i].msg == NULL) {
 		_slots[i].msg = msg;
 		_slots[i].retries = 0;
+		_slots[i].refused = 0;
 		_used++;
 	}
-	done = _slots[i].retries++;
+	return &_slots[i];
+}
+
+int nats_js_retry_track(const void *msg)
+{
+	retry_slot *s;
+	int done = -1;
+
+	pthread_mutex_lock(&_mu);
+	if ((s = take(msg)))
+		done = s->retries++;
 	pthread_mutex_unlock(&_mu);
 	return done;
+}
+
+int nats_js_retry_refused(const void *msg, int64_t now_ms)
+{
+	retry_slot *s;
+	int wait = -1;
+	int64_t left;
+
+	pthread_mutex_lock(&_mu);
+	if ((s = take(msg))) {
+		if (!s->refused)
+			s->since = now_ms;
+		left = s->since + NATS_JS_REFUSED_LIMIT_MS - now_ms;
+		if (left > 0) {
+			wait = s->refused < 4 ?
+				NATS_JS_REFUSED_WAIT_MIN_MS << s->refused :
+				NATS_JS_REFUSED_WAIT_MAX_MS;
+			if (wait > left)
+				wait = (int)left;
+			s->refused++;
+		}
+	}
+	pthread_mutex_unlock(&_mu);
+	return wait;
 }
 
 void nats_js_retry_forget(const void *msg)

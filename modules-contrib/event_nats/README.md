@@ -37,9 +37,10 @@ id comes from the event parameters named by [msg_id](#msg_id-string),
 from the third parameter of
 [nats_publish()](#nats_publishsubject-payload-msg_id), or is generated.
 A message whose acknowledgement does not arrive within
-[js_ack_timeout_ms](#js_ack_timeout_ms-integer), or that no JetStream
-server answers, is resent with the same id up to
-[js_publish_retries](#js_publish_retries-integer) times.  The script
+[js_ack_timeout_ms](#js_ack_timeout_ms-integer) is resent with the same id
+up to [js_publish_retries](#js_publish_retries-integer) times; one that no
+JetStream server takes, as while a stream elects a leader, is resent for 15
+seconds.  The script
 sees only whether the message was queued; the outcome of each
 acknowledgement is counted in the module statistics.
 
@@ -315,17 +316,23 @@ tcp_workers = 4       # 4 TCP SIP workers (rank >= 1) — NATS initialized
 while no subscriber is listening is lost.
 - **JetStream publishes are asynchronous.**  A return value of 1 means
 the message was queued; a stream covering the subject must already
-exist.  A message without an acknowledgement after
-[js_publish_retries](#js_publish_retries-integer) resends is counted in
-*js_ack_failed*; it may still have been stored (only its acknowledgements
-were lost).
+exist.  A message without an acknowledgement after its last resend (see
+[js_publish_retries](#js_publish_retries-integer)) is counted in
+*js_ack_failed*, and a warning names its `Nats-Msg-Id` and subject; it may
+still have been stored (only its acknowledgements were lost).
 - **A resend is stored once only inside the stream's duplicate
 window.**  A message is resent up to
 ([js_publish_retries](#js_publish_retries-integer) + 1) ×
-[js_ack_timeout_ms](#js_ack_timeout_ms-integer) after its first publish
-(20 seconds with the defaults); the duplicate window of every target
-stream (2 minutes by default) must be at least that long.  A resent
-message is stored after the messages published meanwhile.
+[js_ack_timeout_ms](#js_ack_timeout_ms-integer) + 15 seconds after its
+first publish (35 seconds with the defaults); the duplicate window of every
+target stream (2 minutes by default) must be at least that long.
+- **The order in the stream is not the order of the publishes.**  A resent
+message is stored after the messages published meanwhile, so the first event
+of a call can stand behind a later one of the same call.  This holds for every
+resend.  After a refusal it is up to a second behind the new leader, after a
+missing acknowledgement [js_ack_timeout_ms](#js_ack_timeout_ms-integer) or
+more.  A consumer that needs the order takes it from the events themselves,
+such as a time or a number in the payload.
 - **Messages published while disconnected wait in the reconnect
 buffer.**  [reconnect_buf_size](#reconnect_buf_size-integer) bytes (8 MB
 by default) per process; once it is full, a publish returns `-1` and
@@ -924,21 +931,38 @@ modparam("event_nats", "js_ack_timeout_ms", 2000)
 
 
 How many times a JetStream message is resent when its acknowledgement
-does not arrive within [js_ack_timeout_ms](#js_ack_timeout_ms-integer),
-or when no JetStream server answers or JetStream reports that it is
-temporarily unavailable.  Any other error (no stream for the subject,
-message too large, ...) is not retried.  The resend carries the same
-`Nats-Msg-Id`, so the server acknowledges it as a duplicate if the
-first copy was stored after all.  Each resend is counted in
-*js_retried*; a message still without an acknowledgement after the last
-resend is counted in *js_ack_failed*.  `0` disables the resends.
-Values from `0` to `10`; any other value refuses startup.
+does not arrive within [js_ack_timeout_ms](#js_ack_timeout_ms-integer).
+The resend carries the same `Nats-Msg-Id`, so the server acknowledges it as
+a duplicate if the first copy was stored after all.
+
+
+A message that is refused at once, because no JetStream server answers (no
+responders) or JetStream is temporarily unavailable, is resent too, but this
+parameter does not count these resends.  That happens while a stream has no
+leader, for several seconds after the loss of a node.  The resends follow
+after 100 ms, 200 ms, 400 ms, 800 ms and then every second, until 15 seconds
+after the first refusal.  They do not hold up a SIP process.  A process keeps
+at most 4096 such messages; one more is lost at once.
+
+
+Any other error (no stream for the subject, message too large, ...) is not
+retried.  Each resend is counted in *js_retried*.  A lost message is counted
+in *js_ack_failed*, and a warning gives its `Nats-Msg-Id` and its subject: at
+most 20 lines in 10 seconds, and the next line tells how many messages had
+none.  `0` disables all resends.  Values from `0` to `10`; any other value
+refuses startup.
+
+
+When OpenSIPS stops, a process waits for the messages that are still to be
+resent, within [drain_timeout_ms](#drain_timeout_ms-integer); the rest is
+lost, with the same warning.
 
 
 Every resend must reach the server within the duplicate window of the
 target stream (2 minutes by default): ([js_publish_retries](#js_publish_retries-integer)
-+ 1) × [js_ack_timeout_ms](#js_ack_timeout_ms-integer) must not exceed it.
-OpenSIPS warns at startup when that product exceeds 2 minutes.
++ 1) × [js_ack_timeout_ms](#js_ack_timeout_ms-integer) + 15 seconds must not
+exceed it.  That is 35 seconds with the defaults.
+OpenSIPS warns at startup when it exceeds 2 minutes.
 
 
 *Default value is "3".*

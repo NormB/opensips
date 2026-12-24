@@ -92,6 +92,40 @@ static void test_resend_outcome(void)
 		"FAILED and OK keep the values the old int callback used");
 }
 
+static void test_refused(void)
+{
+	static int m;
+	int64_t t = 1000, sent = 0;
+	int wait, n = 0, rising = 1, last = 0;
+
+	ASSERT(nats_js_ack_refused(NATS_NO_RESPONDERS, 0) &&
+		nats_js_ack_refused(NATS_ERR, JSClusterNotAvailErr) &&
+		!nats_js_ack_refused(NATS_TIMEOUT, 0) &&
+		!nats_js_ack_refused(NATS_ERR, JSStreamNotFoundErr),
+		"no responders and temporarily unavailable are refusals at once");
+	while ((wait = nats_js_retry_refused(&m, t)) >= 0 && n < 100) {
+		if (n == 0)
+			ok(wait == 100, "the first resend waits 100 ms (%d)", wait);
+		if (wait > 1000 || (wait < last && t + wait != 1000 + 15000))
+			rising = 0;
+		last = wait;
+		t += wait;
+		sent = t - 1000;
+		n++;
+	}
+	ASSERT(rising, "the waits grow up to 1 s");
+	ok(sent == 15000, "the last resend is 15 s after the first refusal (%d "
+		"resends, %lld ms)", n, (long long)sent);
+	ASSERT(nats_js_retry_track(&m) == 0,
+		"refusals do not count as resends after a missing ack");
+	nats_js_retry_forget(&m);
+	ASSERT(nats_js_retry_refused(&m, t) == 100, "forgotten: starts anew");
+	nats_js_retry_forget(&m);
+	ASSERT(NATS_JS_RESEND_SPAN_MS(3, 5000) == 35000 &&
+		NATS_JS_RESEND_SPAN_MS(0, 5000) == 5000,
+		"a message is resent for 35 s at most with the defaults");
+}
+
 static void test_table(void)
 {
 	static int msgs[NATS_JS_RETRY_SLOTS + 4];
@@ -148,6 +182,7 @@ void nats_ut_js_retry_policy(void)
 	test_retryable();
 	test_should_retry();
 	test_resend_outcome();
+	test_refused();
 	test_table();
 
 }

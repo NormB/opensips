@@ -31,6 +31,12 @@
  * when the first copy was stored after all (inside the stream's
  * duplicate window).
  *
+ * An ack that is an immediate refusal (nats_js_ack_refused()), as while a
+ * stream elects a leader, says nothing about the message: it is sent again
+ * after a wait, for NATS_JS_REFUSED_LIMIT_MS, and does not count for
+ * nats_pool_js_publish_retries.  A message without a Nats-Msg-Id is not
+ * treated so, as nothing would catch its double.
+ *
  * The decisions are pure and header-inline so they are unit-testable
  * (test/test_js_retry_policy.c); the table of the messages being retried
  * is in nats_js_retry.c.
@@ -39,6 +45,7 @@
 #ifndef NATS_JS_RETRY_H
 #define NATS_JS_RETRY_H
 
+#include <stdint.h>
 #include <nats/nats.h>
 
 /* Defaults of the event_nats js_ack_timeout_ms / js_publish_retries
@@ -49,6 +56,15 @@
 #define NATS_JS_PUBLISH_RETRIES_MAX      10
 #define NATS_JS_ACK_TIMEOUT_MS_MIN       100
 #define NATS_JS_ACK_TIMEOUT_MS_MAX       60000
+/* A refused message is sent again after 100 ms, 200 ms, ... up to 1 s, until
+ * 15 s after the first refusal: an election takes up to 8 s. */
+#define NATS_JS_REFUSED_WAIT_MIN_MS      100
+#define NATS_JS_REFUSED_WAIT_MAX_MS      1000
+#define NATS_JS_REFUSED_LIMIT_MS         15000
+/* The last resend leaves at most this long after the first publish. */
+#define NATS_JS_RESEND_SPAN_MS(retries, ack_timeout_ms) \
+	(((long)(retries) + 1) * (ack_timeout_ms) + \
+		((retries) > 0 ? NATS_JS_REFUSED_LIMIT_MS : 0))
 /* the stream default (nats-server), for the startup warning */
 #define NATS_JS_DEFAULT_DUPLICATE_WINDOW_MS  120000
 
@@ -76,6 +92,12 @@ static inline int nats_js_ack_retryable(natsStatus err, int jerr)
 	if (err == NATS_ERR && jerr == JSClusterNotAvailErr)
 		return 1;
 	return 0;
+}
+
+/* A retryable error that came at once, and not by waiting for the ack. */
+static inline int nats_js_ack_refused(natsStatus err, int jerr)
+{
+	return err != NATS_TIMEOUT && nats_js_ack_retryable(err, jerr);
 }
 
 /* @retries_done is what nats_js_retry_track() returned for the message:
@@ -115,6 +137,10 @@ static inline nats_pub_ack_outcome nats_js_resend_failed_outcome(natsStatus s)
 /* Count one more retry of @msg.  Returns the retries done before this one
  * (0 the first time), or -1 when the table is full. */
 int nats_js_retry_track(const void *msg);
+/* @msg was refused at @now_ms (any clock that only grows).  Returns how long
+ * to wait before it is sent again, or -1: NATS_JS_REFUSED_LIMIT_MS are over,
+ * or the table is full. */
+int nats_js_retry_refused(const void *msg, int64_t now_ms);
 /* Drop @msg from the table (its last outcome arrived); no-op if absent. */
 void nats_js_retry_forget(const void *msg);
 /* Number of messages in the table. */

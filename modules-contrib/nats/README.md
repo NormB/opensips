@@ -334,6 +334,7 @@ a degraded start) sets it and bumps the epoch.
 | Broker down at startup | OpenSIPS starts; each process connects in the background (`NATS pool: not connected at startup ...`). Operations fail fast until then. *cachedb_nats* starts degraded too, unless [require_usrloc_safe_bucket](../cachedb_nats/README.md#require_usrloc_safe_bucket-integer) is set to 1. |
 | Connection lost mid-operation | The operation ends at its own timeout; the next one fails fast. A dead broker is detected in about 20 s (10 s pings, 2 outstanding). |
 | JetStream publish (*event_nats*) without an ack | The ack wait ([js_ack_timeout_ms](../event_nats/README.md#js_ack_timeout_ms-integer)) expires and the pool's ack handler resends the message with its `Nats-Msg-Id`, at most [js_publish_retries](../event_nats/README.md#js_publish_retries-integer) times (`nats_js_retry.h`); the server drops a resend whose first copy was stored. `test/test_pool_js_ack.c` covers it. |
+| JetStream publish (*event_nats*) while the stream has no leader | The server refuses it at once. A thread of the pool resends it with its `Nats-Msg-Id` after 100 ms, 200 ms, ... up to every second, for 15 s; it starts with the first such message. A message without an id, and one published before the fork, is resent at once instead, as after a missing ack. |
 | Broker down when an operation starts | Operations return an error immediately instead of blocking a SIP worker (table below). |
 | Broker comes back | KV handles are refreshed, consumer subscriptions are rebuilt (durables resume where they stopped), the KV watcher resumes after the last change it delivered (so changes made during the outage still raise E_NATS_KV_CHANGE), and the async RPC inbox is re-created. No restart needed. |
 | Stream, consumer or bucket deleted on the server | Ephemeral consumers are re-created automatically. A durable consumer on a deleted stream stays failed until an operator unbinds it and binds it again after re-creating the stream. |
@@ -355,6 +356,7 @@ with per-call details at debug level. The log lines to look for:
 | Log line | Meaning |
 | -------- | ------- |
 | `NATS pool: not connected at startup (broker unreachable, or credentials or TLS refused); continuing degraded with background connect retries` | Started without a connection: the broker is down, or it refused the credentials or the TLS handshake (libnats does not say which). |
+| `JetStream message lost: id '<id>', subject '<subject>' (<reason>)` | The message was refused for good, or its last resend had no ack. The same is counted in *js_ack_failed*. At most 20 lines in 10 s per process; `<n> more since the last such line` tells how many were left out. |
 | `NATS pool: disconnected` | Operations fail fast from here. |
 | `NATS pool: reconnected to <url>` | Recovered; handles and subscriptions are rebuilt on next use. |
 | `nats_request: NATS disconnected; failing fast instead of blocking <n> ms` | A route called synchronous [nats_request()](../nats_consumer/README.md#nats_requestsubject-payload-timeout_ms) during an outage. |
@@ -396,7 +398,7 @@ connection itself uses the real URL. The credential parameters
 | `nats_str.h` | `str` → bounded NUL-terminated buffer for the libnats C-string edge (keys, subjects); rejects embedded NUL |
 | `nats_validate.c/.h` | Subject and KV-key validator used by every publish and KV path |
 | `nats_js_opts.h` | Shared JetStream publish options (async queue limits) |
-| `nats_js_retry.h` + `nats_js_retry.c` | JetStream async publish retry policy (which ack errors are resent, how often) and the table counting the resends of each message |
+| `nats_js_retry.h` + `nats_js_retry.c` | JetStream async publish retry policy (which ack errors are resent, how often, after what wait) and the table counting the resends of each message |
 | `nats_srv.c/.h` | DNS SRV server discovery: RFC 2782 order, target URLs, server-list expansion (pure, unit-tested by `test/test_srv_order.c`) |
 | `nats_srv_core.c` | The SRV lookup through the OpenSIPS core resolver (`get_record()`) |
 | `nats_auth.h` | Credential parameters of the shared connection: merge, validation, which method; the URL user-info and insecure-URL rules |
