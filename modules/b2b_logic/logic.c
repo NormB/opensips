@@ -1543,6 +1543,15 @@ int b2b_logic_notify_reply(int src, struct sip_msg* msg, str* key, str* body, st
 		entity->last_rcv_code = msg->first_line.u.reply.statuscode;
 	}
 
+	/* a reply to a request of ours that was open when the entity hung up:
+	 * its BYE is still to be passed to the peer, or the peer still has to
+	 * answer it, and that ends the session */
+	if ((entity->flags & ENTITY_FL_BYE_RECEIVED) && entity->peer)
+	{
+		LM_DBG("entity [%.*s] has hung up\n", key->len, key->s);
+		goto done;
+	}
+
 	/* if a disconnected entity -> do nothing */
 	if(entity->disconnected)
 	{
@@ -1937,6 +1946,7 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 		}
 
 		entity->disconnected = 1;
+		entity->flags |= ENTITY_FL_BYE_RECEIVED;
 		if(cbf && (tuple->cb.mask&B2B_BYE_CB))
 		{
 			memset(&cb_params, 0, sizeof(b2bl_cb_params_t));

@@ -37,6 +37,7 @@
  * has already been terminated from b2b_entities; see B2B_NOTIFY_FL_TERM_BYE */
 #define ENTITY_FL_TERM_BYE       (1<<0)
 #define ENTITY_FL_REPLY_RECEIVED (1<<1)
+#define ENTITY_FL_BYE_RECEIVED   (1<<2) /* it hung up, we did not */
 
 typedef struct b2bl_entity_id
 {
