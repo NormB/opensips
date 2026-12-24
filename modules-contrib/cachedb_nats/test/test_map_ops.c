@@ -350,18 +350,17 @@ static natsStatus fake_DirectGet(natsMsg **out, jsCtx *js, const char *stream,
 	*out = (natsMsg *)m;
 	return NATS_OK;
 }
-/* the leader's view: a replica that is behind for N answers (-1: all), one
- * that is offline, and its own count of the keys under a filter */
+/* the leader's view: replica 2 is behind for N answers (-1: all), offline, or
+ * was last heard so long ago */
 static int rep_behind, rep_offline, info_fail, n_info, n_info_live;
+static int64_t rep_active = 1;
 static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
 	const char *stream, jsOptions *o, jsErrCode *e)
 {
 	static jsClusterInfo cluster;
 	static jsPeerInfo peer[2], *peers[2] = { &peer[0], &peer[1] };
-	static jsStreamStateSubjects subjects;
 	jsStreamInfo *info;
-	int i, j;
-	(void)js; (void)e;
+	(void)js; (void)o; (void)e;
 	n_info++;
 	if (strcmp(stream, "KV_b2b"))
 		return NATS_NOT_FOUND;
@@ -369,8 +368,10 @@ static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
 		return NATS_TIMEOUT;
 	memset(peer, 0, sizeof peer);
 	peer[0].Current = true;
+	peer[0].Active = 1;
 	peer[1].Current = !rep_behind && !rep_offline;
 	peer[1].Lag = rep_behind ? 7 : 0;
+	peer[1].Active = rep_behind ? rep_active : 1;
 	peer[1].Offline = rep_offline;
 	if (rep_behind > 0)
 		rep_behind--;
@@ -378,25 +379,45 @@ static natsStatus fake_StreamInfo(jsStreamInfo **si, jsCtx *js,
 	cluster.ReplicasLen = 2;
 	info = calloc(1, sizeof *info);
 	info->Cluster = &cluster;
-	if (o->Stream.Info.SubjectsFilter) {
-		subjects.Count = 0;
-		for (i = 0; i < nkv; i++) {
-			for (j = 0; j < nslog && (slog[j].gone ||
-					strcmp(slog[j].key, kvs[i].key)); j++);
-			if (j < nslog && subj_match(o->Stream.Info.SubjectsFilter +
-					strlen("$KV.b2b."), kvs[i].key))
-				subjects.Count++;
-		}
-		info->State.Subjects = &subjects;
-	}
 	n_info_live++;
 	*si = info;
 	return NATS_OK;
 }
+/* its count of the keys under a filter, without their names; after N counts
+ * the replica that answers has caught up */
+static int n_total, total_heals, total_none;
+static char total_data[128];
+static natsStatus fake_RequestString(natsMsg **reply, natsConnection *nc,
+	const char *subj, const char *str, int64_t timeout)
+{
+	char filter[128];
+	int i, j, count = 0;
+	(void)nc; (void)timeout;
+	n_total++;
+	if (strcmp(subj, "$JS.API.STREAM.INFO.KV_b2b") || !strstr(str, "offset") ||
+			sscanf(str, "{\"subjects_filter\":\"$KV.b2b.%127[^\"]", filter) != 1)
+		return NATS_NO_RESPONDERS;
+	for (i = 0; i < nkv; i++) {
+		for (j = 0; j < nslog && (slog[j].gone ||
+				strcmp(slog[j].key, kvs[i].key)); j++);
+		if (j < nslog && subj_match(filter, kvs[i].key))
+			count++;
+	}
+	if (total_heals && !--total_heals)
+		dg_hide_from = 0;
+	snprintf(total_data, sizeof total_data, total_none ? "{\"type\":\"x\"}" :
+		"{\"type\":\"x\",\"total\":%d,\"offset\":1}", count);
+	*reply = calloc(1, sizeof(struct fmsg));
+	n_msg_live++;
+	return NATS_OK;
+}
+static natsConnection *fake_conn(void) { return (natsConnection *)&n_total; }
+static const char *fake_TotalData(const natsMsg *m)
+{ (void)m; return total_data; }
+static int fake_TotalLen(const natsMsg *m)
+{ (void)m; return strlen(total_data); }
 static void fake_StreamInfo_Destroy(jsStreamInfo *si)
 { if (si) { n_info_live--; free(si); } }
-static natsStatus fake_OptsInit(jsOptions *o)
-{ memset(o, 0, sizeof *o); return NATS_OK; }
 static natsStatus fake_DGOptsInit(jsDirectGetMsgOptions *o)
 { memset(o, 0, sizeof *o); return NATS_OK; }
 static const char *fake_MsgSubject(const natsMsg *msg)
@@ -569,7 +590,10 @@ void cn_ut_map_ops(void)
 	nats_dl.js_DirectGetMsg = fake_DirectGet;
 	nats_dl.js_GetStreamInfo = fake_StreamInfo;
 	nats_dl.jsStreamInfo_Destroy = fake_StreamInfo_Destroy;
-	nats_dl.jsOptions_Init = fake_OptsInit;
+	nats_dl.natsConnection_RequestString = fake_RequestString;
+	nats_api.pool_get = fake_conn;
+	nats_dl.natsMsg_GetData = fake_TotalData;
+	nats_dl.natsMsg_GetDataLength = fake_TotalLen;
 	nats_dl.jsDirectGetMsgOptions_Init = fake_DGOptsInit;
 	nats_dl.natsMsg_GetSubject = fake_MsgSubject;
 	nats_dl.natsMsg_GetSequence = fake_MsgSeq;
@@ -796,52 +820,67 @@ void cn_ut_map_ops(void)
 	ASSERT(pkg_live == base, "listing: pkg balance back to its start");
 	ASSERT(live_keys() == 2, "listing: only the two foreign keys remain");
 
-	diag("every map: never from a replica that is behind:");
+	diag("every map: not without what the leader has:");
 	{
 		const char *p1[] = { "s:a=1", "s:b=2" };
+#define GET_ALL() (cdb_free_rows(&res), n_info = n_total = 0, \
+			nats_cache_map_get(con, NULL, &res))
+#define ALL_READ(n) (rc == 0 && res.count == 2 && n_total == (n))
 		set("R1", 2, NULL, 2, p1);
 		set("R2", 2, NULL, 2, p1);
 		fake_Delete(NULL, "_map.R2.b");      /* its marker counts as a key */
+		cdb_res_init(&res);
 		rep_behind = 2;
-		n_info = 0;
-		rc = nats_cache_map_get(con, NULL, &res);
-		ASSERT(rc == 0 && res.count == 2 && n_info == 4,
-			"one that is behind for two answers is waited for");
-		cdb_free_rows(&res);
+		rc = GET_ALL();
+		ASSERT(ALL_READ(1) && n_info == 3,
+			"a replica that is behind for two answers is waited for");
 		rep_offline = 1;
-		n_info = 0;
-		rc = nats_cache_map_get(con, NULL, &res);
-		ASSERT(rc == 0 && res.count == 2 && n_info == 2,
-			"one that is offline is not waited for");
-		cdb_free_rows(&res);
+		rc = GET_ALL();
+		ASSERT(ALL_READ(1) && n_info == 2, "one that is offline is not");
 		rep_offline = 0;
+		rep_behind = -1;
+		rep_active = 6000000000LL;
+		rc = GET_ALL();
+		ASSERT(ALL_READ(1) && n_info == 2,
+			"nor one that is behind and was not heard for 6 s");
+		rep_behind = 1;
+		rc = GET_ALL();
+		ASSERT(ALL_READ(2),
+			"one that came back while the maps were read: read again");
 		cn_ut_map_current_wait(0);
 		rep_behind = -1;
-		rc = nats_cache_map_get(con, NULL, &res);
-		ASSERT(rc == -1 && res.count == 0 && list_empty(&res.rows),
-			"one that stays behind fails the map_get");
-		k.s = "R1"; k.len = 2;
-		rc = nats_cache_map_get(con, &k, &res);
-		ASSERT(rc == 0 && res.count == 1, "but not that of one map");
-		cdb_free_rows(&res);
+		rep_active = 0;
+		rc = GET_ALL();
+		ASSERT(ALL_READ(1), "one never heard is not waited for in the end");
+		rep_active = 1;
+		rc = GET_ALL();
+		ASSERT(ALL_READ(1), "nor one that stays behind, if all keys are there");
 		rep_behind = 0;
 		info_fail = 1;
-		rc = nats_cache_map_get(con, NULL, &res);
-		ASSERT(rc == -1, "a leader that does not answer fails it");
+		rc = GET_ALL();
+		ASSERT(ALL_READ(1), "nor a leader that does not tell of its replicas");
 		info_fail = 0;
 		dg_hide_from = kv_rev;        /* the last message is missing */
-		rc = nats_cache_map_get(con, NULL, &res);
-		ASSERT(rc == -1 && res.count == 0 && list_empty(&res.rows),
-			"fewer keys than the leader has fail it");
+		total_heals = 1;
+		rc = GET_ALL();
+		ASSERT(ALL_READ(2), "fewer keys than the leader has: read again");
+		dg_hide_from = kv_rev;
+		rc = GET_ALL();
+		ASSERT(rc == -1 && n_total == 3 && res.count == 0 &&
+			list_empty(&res.rows), "three times fewer fail the map_get");
 		dg_hide_from = 0;
 		get_none_after = 1;
-		rc = nats_cache_map_get(con, NULL, &res);
+		rc = GET_ALL();
 		ASSERT(rc == -1 && res.count == 0,
-			"a value 'not found' that the leader has fails it");
+			"a value 'not found' that the leader has counts as missing");
 		get_none_after = -1;
+		total_none = 1;
+		rc = GET_ALL();
+		ASSERT(rc == -1 && n_total == 3, "no count from the leader fails it");
+		total_none = 0;
 		cn_ut_map_current_wait(30);
-		rc = nats_cache_map_get(con, NULL, &res);
-		ASSERT(rc == 0 && res.count == 2, "and the next one brings every map");
+		rc = GET_ALL();
+		ASSERT(ALL_READ(1), "and the next one brings every map");
 		cdb_free_rows(&res);
 		ASSERT(n_info_live == 0, "every answer of the leader is destroyed");
 		del("R1", NULL); del("R2", NULL);

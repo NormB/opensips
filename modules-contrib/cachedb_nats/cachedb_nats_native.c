@@ -1650,58 +1650,104 @@ static int map_current_wait = 30;     /* s, for a replica that is behind */
 #ifdef UNIT_TESTS
 void cn_ut_map_current_wait(int s) { map_current_wait = s; }
 #endif
+#define MAP_READS 3     /* so often are all maps read at most */
+#define MAP_HEARD 5     /* s; a replica not heard for longer answers nobody */
 
-/* map_stream_current() — whether every replica of the bucket's stream has all
- * that its leader has.  Any of them answers a direct get, and one that is
- * behind, as after its server's return, says "not found" for what it lacks.
- * An offline one answers nothing.
- *
- * count, if not NULL, is set to the leader's number of keys under filter,
- * those of delete markers included.
- * Returns 1, 0 if one is behind, or -1 without an answer. */
-static int map_stream_current(nats_cachedb_con *ncon, const char *filter,
-		int *count)
+/* the replicas of a bucket's stream, as its leader sees them */
+struct map_replicas {
+	int behind;     /* heard, but without all that the leader has */
+	int unheard;    /* never heard by this leader, which may be a new one */
+	int away;       /* offline or not heard for MAP_HEARD; the unheard too */
+};
+
+/* map_replicas_get() — asks the leader.  Any replica answers a direct get, and
+ * one that is behind, as after its server's return, says "not found" for what
+ * it lacks.  "Offline" alone does not tell which one is away: the server says
+ * so only minutes after a kill, or never.  Returns 0, or -1 without answer. */
+static int map_replicas_get(nats_cachedb_con *ncon, struct map_replicas *r)
 {
-	char stream[160], subject[320];
+	char stream[160];
 	jsStreamInfo *si = NULL;
 	jsCtx *js = nats_pool_get_js();
 	jsPeerInfo *peer;
-	jsOptions o;
-	int i, rc = 1;
+	int i;
 
-	if (!js || snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name) >=
-			(int)sizeof stream || snprintf(subject, sizeof subject, "$KV.%s.%s",
-			ncon->bucket_name, filter) >= (int)sizeof subject)
-		return -1;
-	nats_dl.jsOptions_Init(&o);
-	if (count)
-		o.Stream.Info.SubjectsFilter = subject;
-	if (nats_dl.js_GetStreamInfo(&si, js, stream, &o, NULL) != NATS_OK || !si)
+	memset(r, 0, sizeof *r);
+	snprintf(stream, sizeof stream, "KV_%s", ncon->bucket_name);
+	if (!js || nats_dl.js_GetStreamInfo(&si, js, stream, NULL, NULL) !=
+			NATS_OK || !si)
 		return -1;
 	for (i = 0; si->Cluster && i < si->Cluster->ReplicasLen; i++) {
 		peer = si->Cluster->Replicas[i];
-		if (!peer->Offline && (!peer->Current || peer->Lag))
-			rc = 0;
+		if (peer->Offline || peer->Active > MAP_HEARD * 1000000000LL)
+			r->away++;
+		else if (peer->Current && !peer->Lag)
+			continue;
+		else if (!peer->Active)
+			r->unheard++;
+		else
+			r->behind++;
 	}
-	if (count)
-		*count = si->State.Subjects ? si->State.Subjects->Count : 0;
+	r->away += r->unheard;
 	nats_dl.jsStreamInfo_Destroy(si);
-	return rc;
+	return 0;
 }
 
-/**
- * nats_cache_map_get() — the maps at key (key NULL: every map).
- *
- * One row per map, holding a single CDB_DICT pair named after the map key.
- * The keys come sorted from map_list(), so the fields of each map are
- * consecutive.
- *
- * Returns: 0 on success (even if nothing matches), -1 on error.
- */
-int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
+/* map_replicas_wait() — until no replica that answers is behind, at most
+ * map_current_wait: whether something is missing is seen after the reading. */
+static void map_replicas_wait(nats_cachedb_con *ncon, struct map_replicas *r)
 {
-	nats_cachedb_con *ncon;
-	char filter[NATS_MAP_KEY_BUF];
+	time_t start = time(NULL);
+	int rc, waited;
+
+	for (;;) {
+		rc = map_replicas_get(ncon, r);
+		waited = time(NULL) - start;
+		/* a new leader hears those that live within a second or two */
+		if (rc == 0 && !r->behind && (!r->unheard || waited >= MAP_HEARD))
+			return;
+		if (waited >= map_current_wait)
+			break;
+		usleep(250000);
+	}
+	if (rc < 0 || r->behind)
+		LM_ERR("map_get: %s of KV_%s for %d s, reading all the same\n",
+			rc < 0 ? "no answer from the leader" : "a replica is behind the "
+			"leader", ncon->bucket_name, map_current_wait);
+}
+
+/* map_stored() — how many keys the leader has under filter, those of delete
+ * markers included, or -1.  An offset past the end keeps their names out of
+ * the answer, which js_GetStreamInfo() cannot. */
+static int map_stored(nats_cachedb_con *ncon, const char *filter)
+{
+	char subject[192], req[NATS_MAP_KEY_BUF + 256], buf[256], *p;
+	natsConnection *nc = nats_pool_get();
+	natsMsg *msg = NULL;
+	int len;
+
+	snprintf(subject, sizeof subject, "$JS.API.STREAM.INFO.KV_%s",
+		ncon->bucket_name);
+	snprintf(req, sizeof req, "{\"subjects_filter\":\"$KV.%s.%s\","
+		"\"offset\":2000000000}", ncon->bucket_name, filter);
+	if (!nc || nats_dl.natsConnection_RequestString(&msg, nc, subject, req,
+			5000) != NATS_OK || !msg)
+		return -1;
+	/* {"type":"...","total":N, comes first */
+	len = nats_dl.natsMsg_GetDataLength(msg);
+	if (len > (int)sizeof buf - 1)
+		len = sizeof buf - 1;
+	memcpy(buf, nats_dl.natsMsg_GetData(msg), len);
+	buf[len] = '\0';
+	nats_dl.natsMsg_Destroy(msg);
+	p = strstr(buf, "\"total\":");
+	return p ? atoi(p + strlen("\"total\":")) : -1;
+}
+
+/* map_read() — the maps under filter, added to res.  Returns the number of
+ * keys found, those of delete markers included, or -1 with res empty. */
+static int map_read(nats_cachedb_con *ncon, const char *filter, cdb_res_t *res)
+{
 	char mkey[NATS_MAP_KEY_BUF], field[NATS_MAP_KEY_BUF];
 	struct map_keys keys;
 	cdb_pair_t *map = NULL, *pair;
@@ -1711,39 +1757,8 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 	const char *cur_enc = NULL;
 	natsStatus s;
 	int cur_enc_len = 0, ns_len = sizeof(NATS_MAP_NS) - 1;
-	int i, mlen, flen, gone = 0, stored;
-	time_t end;
+	int i, mlen, flen, gone = 0;
 
-	if (!con || !res) {
-		LM_ERR("null parameter\n");
-		return -1;
-	}
-	/* Init the result set BEFORE any failure return: callers may
-	 * cdb_free_rows(res) on failure (see the matching fix + rationale
-	 * in nats_cache_query, sip_e2e case 040_broker_bounce). */
-	cdb_res_init(res);
-	ncon = (nats_cachedb_con *)con->data;
-	if (!ncon) {
-		LM_ERR("null NATS connection\n");
-		return -1;
-	}
-	if (nats_con_refresh_kv(ncon) < 0 || !ncon->kv) {
-		LM_DBG("NATS unavailable — operation deferred (fast-fail)\n");
-		return -1;
-	}
-	if (map_subject(filter, sizeof(filter), NATS_MAP_NS, key, NULL, 0, 1) < 0) {
-		LM_ERR("map_get: invalid or too long map key\n");
-		return -1;
-	}
-	end = time(NULL) + map_current_wait;
-	while (!key && map_stream_current(ncon, filter, NULL) != 1) {
-		if (time(NULL) >= end) {
-			LM_ERR("map_get: a replica of KV_%s is behind, or its leader does "
-				"not answer, for %d s\n", ncon->bucket_name, map_current_wait);
-			return -1;
-		}
-		usleep(250000);
-	}
 	if (map_list(ncon, filter, &keys) < 0)
 		return -1;
 
@@ -1824,17 +1839,10 @@ int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
 		}
 		nats_dl.kvEntry_Destroy(entry);
 	}
-	/* a server may have come back while the maps were read */
-	if (!key && (map_stream_current(ncon, filter, &stored) != 1 ||
-			keys.seen - gone < stored)) {
-		LM_ERR("map_get: a replica of KV_%s was behind while the maps were "
-			"read\n", ncon->bucket_name);
-		goto error;
-	}
-	map_keys_free(&keys);
+	map_keys_free(&keys);   /* seen stays */
 
 	LM_DBG("map_get: %d map(s)\n", res->count);
-	return 0;
+	return keys.seen - gone;
 
 oom:
 	LM_ERR("no more pkg memory\n");
@@ -1842,6 +1850,80 @@ error:
 	map_keys_free(&keys);
 	cdb_free_rows(res);
 	cdb_res_init(res);
+	return -1;
+}
+
+/**
+ * nats_cache_map_get() — the maps at key (key NULL: every map).
+ *
+ * One row per map, holding a single CDB_DICT pair named after the map key.
+ * The keys come sorted from map_list(), so the fields of each map are
+ * consecutive.
+ *
+ * Returns: 0 on success (even if nothing matches), -1 on error.
+ */
+int nats_cache_map_get(cachedb_con *con, const str *key, cdb_res_t *res)
+{
+	nats_cachedb_con *ncon;
+	char filter[NATS_MAP_KEY_BUF];
+	struct map_replicas before, after;
+	int i, n, stored, back;
+
+	if (!con || !res) {
+		LM_ERR("null parameter\n");
+		return -1;
+	}
+	/* Init the result set BEFORE any failure return: callers may
+	 * cdb_free_rows(res) on failure (see the matching fix + rationale
+	 * in nats_cache_query, sip_e2e case 040_broker_bounce). */
+	cdb_res_init(res);
+	ncon = (nats_cachedb_con *)con->data;
+	if (!ncon) {
+		LM_ERR("null NATS connection\n");
+		return -1;
+	}
+	if (nats_con_refresh_kv(ncon) < 0 || !ncon->kv) {
+		LM_DBG("NATS unavailable — operation deferred (fast-fail)\n");
+		return -1;
+	}
+	if (map_subject(filter, sizeof(filter), NATS_MAP_NS, key, NULL, 0, 1) < 0) {
+		LM_ERR("map_get: invalid or too long map key\n");
+		return -1;
+	}
+	if (key)
+		return map_read(ncon, filter, res) < 0 ? -1 : 0;
+
+	for (i = 1; ; i++) {
+		map_replicas_wait(ncon, &before);
+		n = map_read(ncon, filter, res);
+		if (n < 0)
+			return -1;
+		stored = map_stored(ncon, filter);
+		/* A replica that came back may have answered before it had all.
+		 * A lag now is no fault: the others had all before the reading. */
+		back = before.away && (map_replicas_get(ncon, &after) < 0 ||
+			after.away < before.away);
+		/* more than the leader has is no harm: markers that expired since,
+		 * or replicas that differ */
+		if (stored >= 0 && n >= stored && !back) {
+			if (n > stored)
+				LM_INFO("map_get: KV_%s: %d keys read, the leader has %d\n",
+					ncon->bucket_name, n, stored);
+			return 0;
+		}
+		LM_WARN("map_get: reading %d of KV_%s: %d of %d keys%s\n", i,
+			ncon->bucket_name, n, stored, back ?
+			", and a replica came back meanwhile" : "");
+		cdb_free_rows(res);
+		cdb_res_init(res);
+		if (i == MAP_READS)
+			break;
+		sleep(1);
+	}
+	LM_ERR("map_get: KV_%s could not be read whole, %d times. If no NATS server "
+		"is away or just back, its replicas differ: 'nats stream edit KV_%s "
+		"--replicas 1', then the same with 3, builds them again\n",
+		ncon->bucket_name, MAP_READS, ncon->bucket_name);
 	return -1;
 }
 

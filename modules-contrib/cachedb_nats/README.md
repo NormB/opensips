@@ -296,10 +296,15 @@ it.
 the map key, holding the fields.  Without a key it returns every map in
 the bucket (what b2b does at startup).  `b2b_entities` and `b2b_logic` do
 not start when it fails, so OpenSIPS does not start without a connection to
-NATS, or when the reading breaks off.  It waits up to 30 s until every
-replica of the bucket's stream that is online has all that the leader has,
-and fails if one is behind after that or while the maps are read: a replica
-that is behind, as after its server's return, would leave maps out.
+NATS, or when the reading breaks off.  It first waits up
+to 30 s until every replica of the bucket's stream that its leader hears has
+all that the leader has: one that is behind, as after its server's return,
+would leave maps out.  One not heard for 5 s is not waited for.  It reads
+again, three times at most, when it found fewer keys than the leader has or
+a replica came back meanwhile, and then fails.  If that lasts with every
+server up, the replicas differ for good, as nats-server 2.15.4 can leave them
+after a kill: set the stream to one replica and back to three, which builds
+the others again from the leader's.
 - *map_remove(key)* deletes a map; *map_remove(key, group)* also drops
 its group membership; *map_remove(NULL, group)* deletes every map of the
 group.  Removing what does not exist succeeds.
