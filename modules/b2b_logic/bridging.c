@@ -2245,6 +2245,8 @@ int b2bl_bridge_msg(struct sip_msg* msg, str* key, int entity_no,
 	if(tuple == NULL)
 	{
 		LM_ERR("No entity found\n");
+		/* the context names a session that is gone */
+		ctx->init = 0;
 		goto error;
 	}
 
