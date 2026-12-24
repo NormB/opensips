@@ -50,7 +50,9 @@ ucontact_info_t *pack_ci(struct sip_msg* _m, contact_t* _c, unsigned int _e,
 	struct usr_avp *avp_attr;
 	int_str val;
 
+	/* of a single contact: usrloc sets them when it inserts it */
 	ci.contact_id = 0;
+	memset(&ci.cdb_key, 0, sizeof ci.cdb_key);
 
 	if (_m) {
 		memset(&ci, 0, sizeof ci);
