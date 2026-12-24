@@ -197,7 +197,7 @@ static int s_reconnect_unlimited(void)
 	/* max_reconnect bounds the startup attempts only: libnats drops a
 	 * server for good after its own limit */
 	return reg() == 0 && nats_pool_get() != NULL
-		&& nf.last_max_reconnect == -1;
+		&& nf.last_max_reconnect == -1 && nf.ignore_auth_abort == 1;
 }
 
 static int s_disconnect_reconnect(void)

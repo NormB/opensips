@@ -1401,6 +1401,15 @@ natsConnection *nats_pool_get(void)
 	 * (INFO connect_urls) keeps working through any partition length.
 	 */
 	nats_dl.natsOptions_SetMaxReconnect(opts, -1);
+	/* A server that refuses the login twice, as one whose password is not
+	 * changed yet, would else end the connection for good, whatever the
+	 * other servers answer. */
+	s = nats_dl.natsOptions_SetIgnoreAuthErrorAbort(opts, true);
+	if (s != NATS_OK) {
+		LM_ERR("NATS pool: natsOptions_SetIgnoreAuthErrorAbort failed: %s\n",
+			nats_dl.natsStatus_GetText(s));
+		goto error;
+	}
 	nats_dl.natsOptions_SetReconnectWait(opts, pool_cfg->reconnect_wait);
 	/* Spread runtime reconnects: without jitter, all N worker processes
 	 * reconnect in lockstep after a broker restart (a thundering herd that

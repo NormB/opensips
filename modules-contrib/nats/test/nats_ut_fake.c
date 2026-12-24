@@ -75,6 +75,8 @@ static natsStatus f_ReconnectedCB(natsOptions *o, natsConnectionHandler cb,
 { (void)o; (void)cl; nf.reconnected_cb = cb; return NATS_OK; }
 static natsStatus f_MaxPingsOut(natsOptions *o, int v)
 { (void)o; nf.last_max_pings_out = v; return NATS_OK; }
+static natsStatus f_IgnoreAuthAbort(natsOptions *o, bool v)
+{ (void)o; nf.ignore_auth_abort = v; return NATS_OK; }
 static natsStatus f_MaxReconnect(natsOptions *o, int v)
 { (void)o; nf.last_max_reconnect = v; return NATS_OK; }
 static natsStatus f_NoRandomize(natsOptions *o, bool v)
@@ -220,6 +222,7 @@ static void fill_table(void)
 	nats_dl.natsOptions_SetDisconnectedCB = f_DisconnectedCB;
 	nats_dl.natsOptions_SetReconnectedCB = f_ReconnectedCB;
 	nats_dl.natsOptions_SetMaxPingsOut = f_MaxPingsOut;
+	nats_dl.natsOptions_SetIgnoreAuthErrorAbort = f_IgnoreAuthAbort;
 	nats_dl.natsOptions_SetMaxReconnect = f_MaxReconnect;
 	nats_dl.natsOptions_SetNoRandomize = f_NoRandomize;
 	nats_dl.natsOptions_SetPingInterval = f_PingInterval;
