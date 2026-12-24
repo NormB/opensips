@@ -724,11 +724,18 @@ int b2b_update_b2bl_param(enum b2b_entity_type type, str* key,
 		return -1;
 	}
 	shm_str_sync(&dlg->logic_key, logic_key);
+	dlg->ref++;
 	if (unlock)
 		B2BE_LOCK_RELEASE(table, hash_index);
 
 	if (b2be_cluster && replicate)
 		replicate_entity_update(dlg, type, hash_index, logic_key, -1, NULL);
+
+	if (unlock)
+		B2BE_LOCK_GET(table, hash_index);
+	b2b_dlg_unref(dlg, table);
+	if (unlock)
+		B2BE_LOCK_RELEASE(table, hash_index);
 
 	return 0;
 }

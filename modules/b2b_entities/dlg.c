@@ -68,14 +68,25 @@ static str storage_cap = str_init("b2b-storage-bin");
 
 static void b2b_free_record(b2b_dlg_t *dlg, b2b_table htable);
 
-/* called with the entity hash lock held */
-static void b2b_dlg_unref(b2b_dlg_t *dlg, b2b_table htable,
-		unsigned int hash_index)
+/* Whoever releases the entity hash lock and uses the dialog afterwards takes a
+ * reference (dlg->ref++) before. When it has the lock again it looks at
+ * dlg->deleted, and gives the reference back with b2b_dlg_unref().
+ * Called with the entity hash lock held */
+void b2b_dlg_unref(b2b_dlg_t *dlg, b2b_table htable)
 {
 	if (--dlg->ref || !dlg->deleted)
 		return;
 
-	b2b_delete_record(dlg, htable, hash_index);
+	b2b_free_record(dlg, htable);
+}
+
+/* the same, for a caller that does not hold the entity hash lock */
+static void b2b_dlg_unref_lock(b2b_dlg_t *dlg, b2b_table htable,
+		unsigned int hash_index)
+{
+	B2BE_LOCK_GET(htable, hash_index);
+	b2b_dlg_unref(dlg, htable);
+	B2BE_LOCK_RELEASE(htable, hash_index);
 }
 
 /* called with the entity hash lock held, and returns with it held.
@@ -96,7 +107,7 @@ static int b2b_newtran(struct sip_msg *msg, b2b_dlg_t *dlg, b2b_table htable,
 	B2BE_LOCK_GET(htable, hash_index);
 	dlg->newtran--;
 	*deleted = dlg->deleted;
-	b2b_dlg_unref(dlg, htable, hash_index);
+	b2b_dlg_unref(dlg, htable);
 	return ret;
 }
 
@@ -118,7 +129,7 @@ static int b2b_dlg_wait_newtran(b2b_dlg_t *dlg, b2b_table htable,
 		B2BE_LOCK_GET(htable, hash_index);
 	} while (dlg->newtran);
 	deleted = dlg->deleted;
-	b2b_dlg_unref(dlg, htable, hash_index);
+	b2b_dlg_unref(dlg, htable);
 	return deleted;
 }
 
@@ -865,7 +876,7 @@ int b2b_run_cb(b2b_dlg_t *dlg, unsigned int hash_index, int entity_type,
 {
 	struct b2b_callback *cb;
 	str st;
-	b2b_dlg_t *aux_dlg;
+	int deleted;
 	b2b_table table = entity_type == B2B_SERVER ? server_htable:client_htable;
 	str cb_key = {NULL, 0}, cb_logic_key = {NULL, 0};
 	void *cb_param;
@@ -936,6 +947,7 @@ int b2b_run_cb(b2b_dlg_t *dlg, unsigned int hash_index, int entity_type,
 	}
 	cb_param = dlg->param;
 
+	dlg->ref++;
 	B2BE_LOCK_RELEASE(table, hash_index);
 
 	cb->cbf(entity_type, &cb_key, &cb_logic_key, cb_param, event_type,
@@ -946,15 +958,9 @@ int b2b_run_cb(b2b_dlg_t *dlg, unsigned int hash_index, int entity_type,
 		pkg_free(cb_logic_key.s);
 
 	B2BE_LOCK_GET(table, hash_index);
-
-	/* search the dialog */
-	for(aux_dlg = table[hash_index].first; aux_dlg; aux_dlg = aux_dlg->next)
-	{
-		if(aux_dlg == dlg)
-			break;
-	}
-	if(!aux_dlg)
-	{
+	deleted = dlg->deleted;
+	b2b_dlg_unref(dlg, table);
+	if (deleted) {
 		LM_DBG("Record not found anymore\n");
 		return 1;
 	}
@@ -1065,7 +1071,7 @@ int b2b_register_cb(b2b_cb_t cb, int cb_type, str *mod_name)
 int b2b_prescript_f(struct sip_msg *msg, void *uparam)
 {
 	str b2b_key;
-	b2b_dlg_t* dlg = 0, *aux_dlg;
+	b2b_dlg_t* dlg = 0;
 	unsigned int hash_index, local_index;
 	b2b_notify_t b2b_cback;
 	str logic_key= {NULL,0};
@@ -1091,7 +1097,6 @@ int b2b_prescript_f(struct sip_msg *msg, void *uparam)
 	int ua_ev_type = -1;
 	dlg_leg_t *leg = NULL;
 	int leg_idx = -1;
-	int dlg_ref = 0;
 	int dlg_deleted;
 
 	storage.buffer.s = NULL;
@@ -1490,16 +1495,20 @@ logic_notify:
 
 	if(ref_script_route_is_valid(req_route_ref))
 	{
+		dlg->ref++;
 		B2BE_LOCK_RELEASE(table, hash_index);
 		run_top_route(sroutes->request[req_route_ref->idx], msg);
 		ret = b2b_apply_lumps(msg);
-		if (ret < 0)
+		if (ret < 0) {
+			b2b_dlg_unref_lock(dlg, table, hash_index);
 			goto scb_drop_msg;
+		}
 		if (ret > 0)
 		{
 			if (parse_from_header(msg) < 0)
 			{
 				LM_ERR("cannot parse From header\n");
+				b2b_dlg_unref_lock(dlg, table, hash_index);
 				goto scb_drop_msg;
 			}
 			callid = msg->callid->body;
@@ -1513,13 +1522,9 @@ logic_notify:
 		B2BE_LOCK_GET(table, hash_index);
 
 		/* check if the dialog has not be deleted while not holding the lock */
-		for(aux_dlg = table[hash_index].first; aux_dlg; aux_dlg = aux_dlg->next)
-		{
-			if(aux_dlg == dlg)
-				break;
-		}
-		if(!aux_dlg)
-		{
+		dlg_deleted = dlg->deleted;
+		b2b_dlg_unref(dlg, table);
+		if (dlg_deleted) {
 			LM_DBG("Record not found anymore\n");
 			B2BE_LOCK_RELEASE(table, hash_index);
 			goto scb_drop_msg;
@@ -1818,10 +1823,7 @@ run_cb:
 	dlg_state = dlg->state;
 
 	ua_flags = dlg->ua_flags;
-	if (!(ua_flags & UA_FL_IS_UA_ENTITY) && b2b_cback) {
-		dlg->ref++;
-		dlg_ref = 1;
-	}
+	dlg->ref++;
 
 	B2BE_LOCK_RELEASE(table, hash_index);
 
@@ -1842,6 +1844,8 @@ run_cb:
 		if (ua_ev_type != -1 && raise_ua_sess_event(&b2b_key, etype, ua_ev_type,
 			ua_flags, msg, NULL) < 0) {
 			LM_ERR("Failed to raise E_UA_SESSION event\n");
+			current_dlg = 0;
+			b2b_dlg_unref_lock(dlg, table, hash_index);
 			goto scb_drop_msg;
 		}
 	} else {
@@ -1857,34 +1861,15 @@ run_cb:
 	}
 
 	B2BE_LOCK_GET(table, hash_index);
-	if (dlg_ref && dlg->deleted) {
+	if (dlg->deleted) {
 		current_dlg = 0;
-		b2b_dlg_unref(dlg, table, hash_index);
+		b2b_dlg_unref(dlg, table);
 		B2BE_LOCK_RELEASE(table, hash_index);
 		goto scb_drop_msg;
 	}
 	/* the 200 OK may have been sent before b2b_logic saw the CANCEL */
-	if (dlg_ref && method_value == METHOD_CANCEL)
+	if (b2b_cback && method_value == METHOD_CANCEL)
 		dlg_state = dlg->state;
-
-	if(dlg_state>B2B_CONFIRMED)
-	{
-		/* search the dialog */
-		for(aux_dlg = table[hash_index].first; aux_dlg; aux_dlg = aux_dlg->next)
-		{
-			if(aux_dlg == dlg)
-				break;
-		}
-		if(!aux_dlg)
-		{
-			LM_DBG("Record not found anymore\n");
-			current_dlg = 0;
-			if (dlg_ref)
-				b2b_dlg_unref(dlg, table, hash_index);
-			B2BE_LOCK_RELEASE(table, hash_index);
-			goto scb_drop_msg;
-		}
-	}
 
 	if (B2BE_SERIALIZE_STORAGE()) {
 		if (dlg_state == B2B_ESTABLISHED) {
@@ -1893,8 +1878,7 @@ run_cb:
 			if (b2b_run_cb(dlg, hash_index, etype, B2BCB_TRIGGER_EVENT, b2b_ev,
 				&storage, serialize_backend) != 0) {
 				current_dlg = 0;
-				if (dlg_ref)
-					b2b_dlg_unref(dlg, table, hash_index);
+				b2b_dlg_unref(dlg, table);
 				goto done;
 			}
 		} else if (dlg_state == B2B_TERMINATED) {
@@ -1903,8 +1887,7 @@ run_cb:
 			if (b2b_run_cb(dlg, hash_index, etype, B2BCB_TRIGGER_EVENT, b2b_ev,
 				&storage, serialize_backend) != 0) {
 				current_dlg = 0;
-				if (dlg_ref)
-					b2b_dlg_unref(dlg, table, hash_index);
+				b2b_dlg_unref(dlg, table);
 				goto done;
 			}
 		}
@@ -1916,8 +1899,6 @@ run_cb:
 		if(b2be_db_update(dlg, etype) < 0)
 			LM_ERR("Failed to update in database\n");
 	}
-	if (dlg_ref)
-		b2b_dlg_unref(dlg, table, hash_index);
 
 	B2BE_LOCK_RELEASE(table, hash_index);
 
@@ -1928,6 +1909,7 @@ run_cb:
 		else if (b2b_ev == B2B_EVENT_DELETE)
 			replicate_entity_delete(dlg, etype, hash_index, &storage);
 	}
+	b2b_dlg_unref_lock(dlg, table, hash_index);
 
 	if ((ua_flags&UA_FL_IS_UA_ENTITY) && dlg_state == B2B_TERMINATED) {
 		if (ua_send_reply(etype, &b2b_key, METHOD_BYE, 200, &str_init("OK"),
@@ -2232,6 +2214,7 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 	char indexed_to_tag_buf[B2B_MAX_KEY_SIZE + 1 + INT2STR_MAX_LEN];
 	dlg_leg_t *leg = NULL;
 	int contact_hdr_params_len;
+	int pinned = 0;
 
 	if(et == B2B_SERVER)
 	{
@@ -2454,6 +2437,7 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			if (len <= 0 || len >= (int)sizeof(indexed_to_tag_buf)) {
 				LM_ERR("Failed to build indexed to-tag for [%.*s]\n",
 					b2b_key->len, b2b_key->s);
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
 			}
 			indexed_to_tag.s = indexed_to_tag_buf;
@@ -2475,6 +2459,10 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 		leg->last_reply_code = code;
 	UPDATE_DBFLAG(dlg);
 
+	/* until the reply is sent */
+	dlg->ref++;
+	pinned = 1;
+
 	if (B2BE_SERIALIZE_STORAGE()) {
 		if (prev_state < B2B_CONFIRMED && dlg->state == B2B_CONFIRMED &&
 			/* no DB update happens in this case so calling the serialization
@@ -2482,13 +2470,17 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			b2be_cluster) {
 			b2b_ev = B2B_EVENT_CREATE;
 			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
-				&storage, serialize_backend) != 0)
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
+			}
 		} else if (prev_state == B2B_MODIFIED && dlg->state == B2B_CONFIRMED) {
 			b2b_ev = B2B_EVENT_UPDATE;
 			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
-				&storage, serialize_backend) != 0)
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
+			}
 		}
 	}
 
@@ -2543,8 +2535,11 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 		LM_ERR("failed to send reply with tm\n");
 		goto error;
 	}
+	B2BE_LOCK_GET(table, hash_index);
 	if (et == B2B_SERVER && b2b_store_callee_tag(dlg, to_tag) < 0)
 		LM_ERR("Failed to store callee tag\n");
+	b2b_dlg_unref(dlg, table);
+	B2BE_LOCK_RELEASE(table, hash_index);
 	if(code >= 200)
 	{
 		if (sip_method != METHOD_INVITE) {
@@ -2561,6 +2556,8 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 	return 0;
 
 error:
+	if (pinned)
+		b2b_dlg_unref_lock(dlg, table, hash_index);
 	if(code >= 200)
 	{
 		if (sip_method != METHOD_INVITE) {
@@ -2589,11 +2586,6 @@ int b2b_send_reply(b2b_rpl_data_t* rpl_data)
 
 void b2b_delete_record(b2b_dlg_t* dlg, b2b_table htable, unsigned int hash_index)
 {
-	if (dlg->ref) {
-		dlg->deleted = 1;
-		return;
-	}
-
 	if(dlg->prev == NULL)
 	{
 		htable[hash_index].first = dlg->next;
@@ -2605,6 +2597,14 @@ void b2b_delete_record(b2b_dlg_t* dlg, b2b_table htable, unsigned int hash_index
 
 	if(dlg->next)
 		dlg->next->prev = dlg->prev;
+
+	/* nobody may find or store it any more, but it is still in use: the last
+	 * one that gives its reference back frees it */
+	if (dlg->ref) {
+		dlg->next = dlg->prev = NULL;
+		dlg->deleted = 1;
+		return;
+	}
 
 	b2b_free_record(dlg, htable);
 }
@@ -2689,10 +2689,6 @@ void b2b_entity_delete(enum b2b_entity_type et, str* b2b_key,
 	if(dlg== NULL)
 	{
 		LM_ERR("No dialog found\n");
-		B2BE_LOCK_RELEASE(table, hash_index);
-		return;
-	}
-	if (dlg->deleted) {
 		B2BE_LOCK_RELEASE(table, hash_index);
 		return;
 	}
@@ -2909,13 +2905,13 @@ static int b2b_send_indlg_req(b2b_dlg_t* dlg, enum b2b_entity_type et,
 	if (dlg->deleted) {
 		if (current_dlg == dlg)
 			current_dlg = NULL;
-		b2b_dlg_unref(dlg, table, hash_index);
+		b2b_dlg_unref(dlg, table);
 		free_tm_dlg(td);
 		if (result < 0 && b2b_key_shm)
 			shm_free(b2b_key_shm);
 		return B2BE_DLG_DELETED;
 	}
-	b2b_dlg_unref(dlg, table, hash_index);
+	b2b_dlg_unref(dlg, table);
 
 	if(result < 0)
 	{
@@ -3241,6 +3237,8 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 			LM_ERR("Failed to update in database\n");
 	}
 
+	if (b2be_cluster)
+		dlg->ref++;
 	B2BE_LOCK_RELEASE(table, hash_index);
 
 	if (b2be_cluster) {
@@ -3249,6 +3247,7 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 				&storage)	;
 		else if (b2b_ev == B2B_EVENT_DELETE)
 			replicate_entity_delete(dlg, et, hash_index, &storage);
+		b2b_dlg_unref_lock(dlg, table, hash_index);
 	}
 
 	if (b2b_ev != -1 && storage.buffer.s)
@@ -3504,11 +3503,11 @@ static int b2b_send_req(b2b_dlg_t* dlg, enum b2b_entity_type etype,
 	if (dlg->deleted) {
 		if (current_dlg == dlg)
 			current_dlg = NULL;
-		b2b_dlg_unref(dlg, table, hash_index);
+		b2b_dlg_unref(dlg, table);
 		free_tm_dlg(td);
 		return B2BE_DLG_DELETED;
 	}
-	b2b_dlg_unref(dlg, table, hash_index);
+	b2b_dlg_unref(dlg, table);
 	free_tm_dlg(td);
 	return result;
 }
@@ -3657,8 +3656,8 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	unsigned int hash_index, local_index;
 	b2b_notify_t b2b_cback;
 	void *b2b_param;
-	b2b_dlg_t *dlg, *previous_dlg;
-	b2b_dlg_t *aux_dlg,*new_dlg;
+	b2b_dlg_t *dlg, *previous_dlg, *new_dlg;
+	b2b_dlg_t *pinned = NULL;
 	str logic_key= {NULL, 0};
 	int statuscode = 0;
 	dlg_leg_t* leg;
@@ -3678,16 +3677,17 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	int old_route_type;
 	bin_packet_t storage;
 	int b2b_ev = -1;
-	int lock_taken = 0;
 	struct b2b_context *ctx;
 	int b2b_cb_flags = 0;
 	unsigned int reqmask;
 	unsigned int ua_flags = 0;
 	int ua_ev_type = -1;
 	int ua_auto_ack = 0;
+	int gone;
 	int ret;
 
 	to_hdr_parsed.param_lst = from_hdr_parsed.param_lst = NULL;
+	storage.buffer.s = NULL;
 
 	if(ps == NULL || ps->rpl == NULL)
 	{
@@ -3964,6 +3964,11 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	}
 
 	ua_flags = dlg->ua_flags;
+
+	/* the lock is released for the script route and for the callback of the
+	 * logic: another process may delete the entity meanwhile */
+	dlg->ref++;
+	pinned = dlg;
 
 	LM_DBG("Received reply [%d] for dialog [%p], method [%.*s]\n",
 		statuscode, dlg, t->method.len, t->method.s);
@@ -4302,10 +4307,20 @@ dummy_reply:
 				dlg->next->prev = new_dlg;
 
 			dlg->next= dlg->prev = NULL;
-			b2b_delete_legs(&dlg->legs);
-			if (dlg->logic_key.s)
-				shm_free(dlg->logic_key.s);
-			shm_free(dlg);
+			new_dlg->ref = 1;
+			pinned = new_dlg;
+			if (--dlg->ref) {
+				/* in use by another process too, which frees it: what the
+				 * new dialog has taken over is not its own any more */
+				dlg->uac_tran = dlg->uas_tran = NULL;
+				dlg->free_param = NULL;
+				dlg->deleted = 1;
+			} else {
+				b2b_delete_legs(&dlg->legs);
+				if (dlg->logic_key.s)
+					shm_free(dlg->logic_key.s);
+				shm_free(dlg);
+			}
 			dlg = new_dlg;
 			UPDATE_DBFLAG(dlg);
 		}
@@ -4460,6 +4475,7 @@ dummy_reply:
 						LM_ERR("Failed to send BYE request\n");
 					}
 
+					b2b_dlg_unref(dlg, htable);
 					B2BE_LOCK_RELEASE(htable, hash_index);
 					goto done;
 				}
@@ -4590,61 +4606,29 @@ done1:
 
 b2b_route:
 
-	if (B2BE_SERIALIZE_STORAGE()) {
-		B2BE_LOCK_GET(htable, hash_index);
-		lock_taken = 1;
-		if (dlg_state == B2B_CONFIRMED && prev_state == B2B_MODIFIED) {
-
-			if (dlg->state != B2B_TERMINATED) {
-				b2b_ev = B2B_EVENT_UPDATE;
-				if (b2b_run_cb(dlg, hash_index, etype, B2BCB_TRIGGER_EVENT,
-					b2b_ev, &storage, serialize_backend) != 0) {
-					lock_release(&htable[hash_index].lock);
-					goto done;
-				}
-			} else {
-				b2b_ev = -1;
-			}
-		} else if (b2b_ev == B2B_EVENT_CREATE) {
-
-			if (dlg->state != B2B_TERMINATED) {
-				if (b2b_run_cb(dlg, hash_index, etype, B2BCB_TRIGGER_EVENT,
-					b2b_ev, &storage, serialize_backend) != 0) {
-					lock_release(&htable[hash_index].lock);
-					goto done;
-				}
-
-				if (b2be_db_mode == WRITE_THROUGH)
-					b2be_db_insert(dlg, etype);
-			} else {
-				b2b_ev = -1;
-			}
-		}
-	}
-
+	B2BE_LOCK_GET(htable, hash_index);
 	current_dlg = 0;
-	if(b2be_db_mode == WRITE_THROUGH && dlg_state>B2B_CONFIRMED)
-	{
-		/* the lock is already aquired above, since B2BE_SERIALIZE_STORAGE()
-		 * is true for the WRITE_THROUGH b2be_db_mode */
+	if (dlg->deleted) {
+		LM_DBG("Record not found anymore\n");
+		b2b_ev = -1;
+	} else if (B2BE_SERIALIZE_STORAGE()) {
+		if (dlg_state == B2B_CONFIRMED && prev_state == B2B_MODIFIED)
+			b2b_ev = B2B_EVENT_UPDATE;
+		if (dlg->state == B2B_TERMINATED)
+			b2b_ev = -1;
 
-		for(aux_dlg = htable[hash_index].first; aux_dlg; aux_dlg = aux_dlg->next)
-		{
-			if(aux_dlg == dlg)
-				break;
-		}
-		if(!aux_dlg)
-		{
-			B2BE_LOCK_RELEASE(htable, hash_index);
-			goto done;
-		}
+		if (b2b_ev != -1 && b2b_run_cb(dlg, hash_index, etype,
+				B2BCB_TRIGGER_EVENT, b2b_ev, &storage, serialize_backend) != 0)
+			b2b_ev = -1;
+		else if (b2b_ev == B2B_EVENT_CREATE && b2be_db_mode == WRITE_THROUGH)
+			b2be_db_insert(dlg, etype);
 
-		if (b2be_db_update(dlg, etype) < 0)
+		if (b2be_db_mode == WRITE_THROUGH && dlg_state > B2B_CONFIRMED &&
+				!dlg->deleted && b2be_db_update(dlg, etype) < 0)
 			LM_ERR("Failed to update in database\n");
-		B2BE_LOCK_RELEASE(htable, hash_index);
-	} else if (lock_taken) {
-		B2BE_LOCK_RELEASE(htable, hash_index);
 	}
+	gone = dlg->deleted;
+	B2BE_LOCK_RELEASE(htable, hash_index);
 
 	if (b2be_cluster) {
 		if (b2b_ev == B2B_EVENT_UPDATE)
@@ -4653,6 +4637,7 @@ b2b_route:
 		if (b2b_ev == B2B_EVENT_CREATE)
 			replicate_entity_create(dlg, etype, hash_index, &storage);
 	}
+	b2b_dlg_unref_lock(dlg, htable, hash_index);
 
 	if (to_hdr_parsed.param_lst) {
 		/* message was built on the fly from T
@@ -4666,10 +4651,10 @@ b2b_route:
 		free_to_params(&from_hdr_parsed);
 	}
 
-	if (b2b_ev != -1 && storage.buffer.s)
+	if (storage.buffer.s)
 		bin_free_packet(&storage);
 
-	if (ua_flags&UA_FL_IS_UA_ENTITY) {
+	if (!gone && ua_flags&UA_FL_IS_UA_ENTITY) {
 		if (ua_auto_ack && !(ua_flags&UA_FL_DISABLE_AUTO_ACK)) {
 			if (ua_send_request(etype, b2b_key, &str_init("ACK"),
 				NULL, NULL, NULL, 0) < 0) {
@@ -4688,8 +4673,14 @@ b2b_route:
 	goto done;
 
 error:
+	if (pinned) {
+		b2b_dlg_unref(pinned, htable);
+		pinned = NULL;
+	}
 	B2BE_LOCK_RELEASE(htable, hash_index);
 error1:
+	if (pinned)
+		b2b_dlg_unref_lock(pinned, htable, hash_index);
 	if(logic_key.s)
 		pkg_free(logic_key.s);
 	if (msg == &dummy_msg) {
