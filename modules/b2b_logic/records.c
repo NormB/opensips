@@ -729,8 +729,10 @@ void b2bl_delete(b2bl_tuple_t* tuple, unsigned int hash_index,
 	}
 
 	context_destroy(CONTEXT_B2B_LOGIC, context_of(tuple));
-	if(db_del)
+	if(db_del) {
+		if (getenv("B2BL_SLOW")) sleep(8); /* TEST ONLY: a slow store */
 		b2bl_db_delete(tuple);
+	}
 
 	for (index = 0; index < MAX_B2BL_ENT; index++)
 	{
