@@ -358,10 +358,18 @@ The index answers the CacheDB `query()` and `update()` calls that
 OpenSIPS modules make with non-key filters, using equality matching
 only.  There is no script function for it: `cache_store`,
 `cache_fetch` and `cache_raw_query` do not consult the index.
-Without *cachedb_nats_fts*, those calls accept only single
-primary-key equality filters (the form usrloc uses to load a
-record), which go straight to `kvStore_Get`; any other filter is
-rejected with an error.
+A single primary-key equality filter (the form usrloc uses to load a
+record) goes straight to `kvStore_Get`.  What the index cannot answer,
+and every other query without *cachedb_nats_fts*, is a pass over the
+bucket.  The index covers the [kv_bucket](#kv_bucket-string) bucket;
+queries to another bucket are passes too.
+
+
+`update()` takes one equality filter.  A primary key without a document
+yet creates it.  Any other field is looked up in the index and must select
+one document: with none, with more than one, or without the index the call
+fails and nothing is written.  A field can be given one value per call, and
+cannot have a TTL of its own.
 
 
 **Index lifecycle:**
@@ -383,7 +391,7 @@ optional periodic rebuild.
 
 Results are capped by the *cachedb_nats_fts*
 [fts_max_results](../cachedb_nats_fts/README.md#fts_max_results-integer)
-parameter.
+parameter; a warning is logged when that leaves documents out.
 
 
 ### KV Watcher
@@ -918,8 +926,10 @@ settings; pre-create a bucket that needs other settings.
 `full-sharing-cachedb` mode is one of them: nathelper queries once per
 second per `natping_partitions`, so pinging reads the bucket that often
 (e.g. 100 000 registrations of about 1 KB each are about 100 MB/s per
-partition).  `update` still accepts only primary-key filters without
-*cachedb_nats_fts*.
+partition).
+- **usrloc rows belong into [kv_bucket](#kv_bucket-string).**  Expired rows
+are removed from that bucket only.  A warning is logged when rows are
+written to another one.
 - **A recreated bucket is not replayed.**  If the bucket is deleted
 and recreated while the KV watcher is disconnected, the watcher starts
 at the new bucket's end: changes made to the new bucket before the

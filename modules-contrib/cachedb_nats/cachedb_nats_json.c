@@ -282,8 +282,9 @@ static int query_fetch_rows(nats_cachedb_con *ncon, char **match_keys,
 	return 0;
 }
 
-/* rows the search index cannot select -- non-equality or integer
- * filters (usrloc's NAT-pinging "aorhash in [min, max)"), or no
+/* rows the search index cannot select -- no filter, non-equality or integer
+ * filters (usrloc's NAT-pinging "aorhash in [min, max)"), another bucket than
+ * kv_bucket, or no
  * cachedb_nats_fts loaded: one value-carrying pass over the documents
  * under fts_json_prefix, each matched against the filters */
 struct query_scan_ctx {
@@ -307,7 +308,7 @@ static int query_scan_entry(kvEntry *e, void *arg)
 	data_len = nats_dl.kvEntry_ValueLen(e);
 	if (cdbn_value_classify(data, data_len) != NATS_VAL_OBJECT)
 		return 0;   /* delete marker, or poison: the reaper alarms it */
-	if (!cdbn_doc_matches(data, data_len, c->filter))
+	if (c->filter && !cdbn_doc_matches(data, data_len, c->filter))
 		return 0;
 	return query_add_row(key, data, data_len, c->res);
 }
@@ -319,7 +320,7 @@ static int query_scan(nats_cachedb_con *ncon, const cdb_filter_t *filter,
 	struct query_scan_ctx c;
 	int rc;
 
-	if (!noticed) {
+	if (filter && !noticed) {
 		noticed = 1;
 		LM_NOTICE("query: filters the search index cannot answer (e.g. "
 			"field '%.*s') are served by one pass over the bucket per "
@@ -342,13 +343,15 @@ static int query_scan(nats_cachedb_con *ncon, const cdb_filter_t *filter,
 	return 0;
 }
 
-/* the search index answers AND lists of string equalities only */
+/* the search index answers AND lists of string equalities only, and does not
+ * hold values that are too long for it */
 static int query_index_can_answer(const cdb_filter_t *filter)
 {
 	const cdb_filter_t *f;
 
 	for (f = filter; f; f = f->next)
-		if (f->op != CDB_OP_EQ || !f->val.is_str)
+		if (f->op != CDB_OP_EQ || !f->val.is_str ||
+				f->key.name.len + 1 + f->val.s.len >= CDBN_FTS_ENTRY_MAX)
 			return 0;
 	return 1;
 }
@@ -368,7 +371,8 @@ static int query_index_can_answer(const cdb_filter_t *filter)
  * The search index (cachedb_nats_fts) answers AND lists of string
  * equalities, capped by its fts_max_results; any other filter (ranges,
  * integer values) -- or every non-PK filter when the index is not loaded
- * -- is served by one pass over the bucket (query_scan), uncapped.
+ * -- is served by one pass over the bucket (query_scan), uncapped.  So is a
+ * query without a filter: it returns every document.
  *
  * Returns 0 on success (even if zero rows match), -1 on error.
  */
@@ -409,11 +413,6 @@ int nats_cache_query(cachedb_con *con, const cdb_filter_t *filter,
 		return -1;
 	}
 
-	if (!filter) {
-		LM_DBG("no filter provided, returning empty result\n");
-		return 0;
-	}
-
 	/* PK fast path: if the filter is a single is_pk=1 entry (which is
 	 * what usrloc's cdb_load_urecord at modules/usrloc/udomain.c:937
 	 * always builds — and what most other PK callers build), skip the
@@ -427,7 +426,7 @@ int nats_cache_query(cachedb_con *con, const cdb_filter_t *filter,
 	    filter->val.is_str && filter->op == CDB_OP_EQ)
 		return query_pk_fast_path(ncon, filter, res);
 
-	if (!cdbn_fts_on || !query_index_can_answer(filter))
+	if (!filter || !nats_con_indexed(ncon) || !query_index_can_answer(filter))
 		return query_scan(ncon, filter, res);
 
 	if (cdbn_fts.query_match_keys(filter, &match_keys, &match_count) < 0)
@@ -913,9 +912,9 @@ char *cn_ut_apply_pairs_one_pass(const char *json, int json_len,
 }
 #endif
 
-/* Resolve the document key for an update: non-PK filters try the
- * search index first (the stored key is already KV-safe); PK filters
- * and index misses build "<fts_json_prefix>" + encoded filter value.
+/* Resolve the document key for an update: a non-PK filter must select
+ * one document of the search index (the stored key is already KV-safe); a PK
+ * filter builds "<fts_json_prefix>" + encoded filter value.
  * Returns a pkg_malloc'd key, or NULL on error (logged). */
 static char *update_resolve_target_key(const cdb_filter_t *row_filter,
 	int *out_key_len)
@@ -923,28 +922,32 @@ static char *update_resolve_target_key(const cdb_filter_t *row_filter,
 	char *target_key = NULL;
 	int target_key_len = 0;
 
-	/* Try the index first when the filter is non-PK (via the optional
-	 * cachedb_nats_fts binds); on hit, the stored key was assigned at
-	 * insert time and is already KV-safe. */
-	if (!row_filter->key.is_pk && cdbn_fts_on) {
+	/* The stored key was assigned at insert time and is already KV-safe.
+	 * Without a match there is no key to insert the document at. */
+	if (!row_filter->key.is_pk) {
 		char kbuf[512];
+		size_t klen;
 		int r = cdbn_fts.resolve_key(&row_filter->key.name,
 			&row_filter->val.s, kbuf, (int)sizeof(kbuf));
-		if (r > 0) {
-			size_t klen = strlen(kbuf);
-			target_key = pkg_malloc(klen + 1);
-			if (!target_key) {
-				LM_ERR("update: pkg_malloc for indexed "
-					"target_key copy failed\n");
-				return NULL;
-			}
-			memcpy(target_key, kbuf, klen + 1);
-			target_key_len = (int)klen;
-		}
-	}
 
-	/* PK path or non-PK index miss: build encoded prefix+filter-value. */
-	if (!target_key) {
+		if (r != 1) {
+			LM_ERR("update: %s the filter on field '%.*s', nothing is "
+				"written\n", r == 2 ? "more than one document matches" :
+				r == 0 ? "no document matches" :
+				"no usable key for the document of",
+				row_filter->key.name.len, row_filter->key.name.s);
+			return NULL;
+		}
+		klen = strlen(kbuf);
+		target_key = pkg_malloc(klen + 1);
+		if (!target_key) {
+			LM_ERR("update: pkg_malloc for indexed "
+				"target_key copy failed\n");
+			return NULL;
+		}
+		memcpy(target_key, kbuf, klen + 1);
+		target_key_len = (int)klen;
+	} else {
 		int enc_len = 0;
 		char *enc = cdbn_kv_encode_key(row_filter->val.s.s,
 			row_filter->val.s.len, &enc_len);
@@ -1005,6 +1008,15 @@ static char *update_resolve_target_key(const cdb_filter_t *row_filter,
 	return target_key;
 }
 
+/* a document the index still lists is gone: forget it, as a query does */
+static int update_indexed_gone(const char *target_key)
+{
+	cdbn_fts.remove(target_key, (int)strlen(target_key));
+	LM_ERR("update: the document of the filter was deleted meanwhile, "
+		"nothing is written\n");
+	return -1;
+}
+
 /* One CAS-loop fetch step: Get the document, or atomically create a
  * {"<filter-field>":"<filter-val>"} seed on NATS_NOT_FOUND (first
  * cdbf.update behaves as upsert -- required by usrloc full-sharing).
@@ -1038,6 +1050,8 @@ static int update_fetch_or_seed(nats_cachedb_con *ncon,
 		char *seed = NULL;
 		int seed_len = 0;
 
+		if (!row_filter->key.is_pk)
+			return update_indexed_gone(target_key);
 		if (!row_filter->val.is_str) {
 			LM_ERR("cannot insert: filter for key '%s' has no "
 				"string identity to seed the document\n", target_key);
@@ -1079,6 +1093,10 @@ static int update_fetch_or_seed(nats_cachedb_con *ncon,
 		char *seed = NULL;
 		int seed_len = 0;
 
+		if (!row_filter->key.is_pk) {
+			nats_dl.kvEntry_Destroy(entry);
+			return update_indexed_gone(target_key);
+		}
 		if (!row_filter->val.is_str) {
 			LM_ERR("cannot re-create over marker: filter for key '%s' has "
 				"no string identity to seed the document\n", target_key);
@@ -1208,6 +1226,18 @@ static int update_apply_and_cas(nats_cachedb_con *ncon,
 		new_json = finalized;
 	}
 
+	if (f_n_contacts > 0 && strcmp(ncon->bucket_name, kv_bucket)) {
+		static int warned;
+
+		if (!warned) {
+			warned = 1;
+			LM_WARN("usrloc rows are written to bucket '%s': expired ones "
+				"are removed from kv_bucket ('%s') only and stay there; "
+				"name that bucket in kv_bucket (logged once)\n",
+				ncon->bucket_name, kv_bucket);
+		}
+	}
+
 	/* Reject an oversize merged value BEFORE the
 	 * CAS write — fail this contact's save cleanly with the existing row (and
 	 * its bindings) untouched, rather than hit the NATS payload cap mid-write
@@ -1234,7 +1264,7 @@ static int update_apply_and_cas(nats_cachedb_con *ncon,
 			NATS_CDB_STATS_INC(create_doc);
 		/* Targeted index update: remove the key from only the entries it
 		 * was in (from the OLD json_buf), then add it from the NEW JSON. */
-		if (cdbn_fts_on) {
+		if (nats_con_indexed(ncon)) {
 			cdbn_fts.remove_fields(target_key, target_key_len,
 				json_buf, old_len);
 			cdbn_fts.add(target_key, target_key_len,
@@ -1253,9 +1283,9 @@ static int update_apply_and_cas(nats_cachedb_con *ncon,
 /**
  * nats_cache_update() — cachedb update callback: modify matched documents.
  *
- * Identifies the target document either by primary key (is_pk flag on the
- * filter) or by index lookup (same mechanism as nats_cache_query, but only
- * the first match is used). When neither path finds an existing doc, a seed
+ * Takes one equality filter.  Identifies the target document either by
+ * primary key (is_pk flag on the filter) or by index lookup, which must find
+ * exactly one. When a primary key has no document yet, a seed
  * JSON is synthesized IN MEMORY as the merge base (rev==0, nothing written
  *) so that a first cdbf.update behaves as upsert — required by
  * usrloc full-sharing-cachedb mode whose cdb_flush_urecord assumes upsert
@@ -1270,6 +1300,7 @@ static int update_apply_and_cas(nats_cachedb_con *ncon,
  * Handles the full cdb_pair_t type surface (CDB_STR, CDB_INT32, CDB_INT64,
  * CDB_NULL, CDB_DICT), the subkey field (treats outer key as a JSON object
  * containing the subkey), and the unset flag (removes the addressed key).
+ * A pair with a ttl is refused: only whole keys can expire.
  * Retries up to nats_cas_retries times on CAS conflict.
  *
  * Returns 0 on success, -1 on error or CAS exhaustion.
@@ -1278,6 +1309,7 @@ int nats_cache_update(cachedb_con *con, const cdb_filter_t *row_filter,
 	const cdb_dict_t *pairs)
 {
 	nats_cachedb_con *ncon;
+	const struct list_head *pos;
 	char *target_key = NULL;
 	int target_key_len = 0;
 	char *json_buf = NULL;
@@ -1320,20 +1352,31 @@ int nats_cache_update(cachedb_con *con, const cdb_filter_t *row_filter,
 		LM_ERR("filter must have string value\n");
 		return -1;
 	}
-	if (!row_filter->key.is_pk &&
-	    row_filter->op != CDB_OP_EQ) {
-		LM_ERR("unsupported filter for update\n");
+	if (row_filter->next || row_filter->op != CDB_OP_EQ) {
+		LM_ERR("unsupported filter for update: one equality only (field "
+			"'%.*s')\n", row_filter->key.name.len, row_filter->key.name.s);
 		return -1;
+	}
+	list_for_each(pos, pairs) {
+		const cdb_pair_t *p = list_entry(pos, const cdb_pair_t, list);
+
+		if (p->ttl) {
+			LM_ERR("update: field '%.*s' has a TTL (%d s), which a single "
+				"field cannot have here\n", p->key.name.len,
+				p->key.name.s, p->ttl);
+			return -1;
+		}
 	}
 
 	/* When the search index is absent (cachedb_nats_fts not
-	 * loaded) we reject non-PK
+	 * loaded, or another bucket) we reject non-PK
 	 * updates outright -- there's no way to resolve the document
 	 * without scanning the whole bucket. */
-	if (!row_filter->key.is_pk && !cdbn_fts_on) {
+	if (!row_filter->key.is_pk && !nats_con_indexed(ncon)) {
 		LM_ERR("update: non-PK filter rejected -- the search index "
-			"module (cachedb_nats_fts) is not loaded (filter "
+			"module (cachedb_nats_fts) is not loaded%s (filter "
 			"field '%.*s'); only is_pk=1 filters are accepted\n",
+			cdbn_fts_on ? " for this bucket" : "",
 			row_filter->key.name.len, row_filter->key.name.s);
 		return -1;
 	}
@@ -1373,6 +1416,15 @@ int nats_cache_update(cachedb_con *con, const cdb_filter_t *row_filter,
 		if (rc > 0) {
 			NATS_CDB_STATS_INC(cas_retry);
 			continue;
+		}
+		if (!row_filter->key.is_pk &&
+				!cdbn_doc_matches(json_buf, json_len, row_filter)) {
+			LM_ERR("update: the document changed and does not match the "
+				"filter on field '%.*s' any more, nothing is written\n",
+				row_filter->key.name.len, row_filter->key.name.s);
+			pkg_free(json_buf);
+			pkg_free(target_key);
+			return -1;
 		}
 
 		rc = update_apply_and_cas(ncon, target_key, target_key_len,

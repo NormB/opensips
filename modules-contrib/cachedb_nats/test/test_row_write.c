@@ -105,6 +105,7 @@ void cn_ut_row_write(void)
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)cn_ut_fake_kv();
+	ncon.bucket_name = kv_bucket;
 	con.data = &ncon;
 	memset(&f, 0, sizeof f);
 	f.key.name.s = "aor";
@@ -137,6 +138,20 @@ void cn_ut_row_write(void)
 		"row_write: ... keeping the stored fields");
 	ok(strstr(cf.seq, "update_string") == NULL && strstr(cf.seq, "put_string") == NULL,
 		"row_write: the registration never writes without the CAS");
+
+	ok(!strstr(cn_ut_fake_log(), "usrloc rows are written"),
+		"row_write: rows in kv_bucket: no warning");
+	ncon.bucket_name = "other";
+	cf.get.val = "{\"aor\":\"alice\",\"contacts\":{\"c1\":{\"expires\":0}}}";
+	cf.get.val_len = (int)strlen(cf.get.val);
+	rc = nats_cache_update(&con, &f, &pairs);
+	ok(rc == 0 && strstr(cn_ut_fake_log(),
+		"usrloc rows are written to bucket 'other'") != NULL,
+		"row_write: usrloc rows in another bucket: written, with a warning");
+	cn_ut_fake_log_clear();
+	rc = nats_cache_update(&con, &f, &pairs);
+	ok(rc == 0 && !strstr(cn_ut_fake_log(), "usrloc rows are written"),
+		"row_write: ... logged once");
 	cdb_free_entries(&pairs, NULL);
 	cn_ut_fake_end();
 

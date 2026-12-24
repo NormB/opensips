@@ -47,6 +47,7 @@ static void fake_con(void)
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)cn_ut_fake_kv();
+	ncon.bucket_name = kv_bucket;
 	con.data = &ncon;
 }
 
@@ -61,6 +62,7 @@ static int fetch(const char *val, int len, char **json, int *out_len)
 	memset(&f, 0, sizeof f);
 	f.key.name.s = "aor";
 	f.key.name.len = 3;
+	f.key.is_pk = 1;
 	f.val.is_str = 1;
 	f.val.s.s = "alice";
 	f.val.s.len = 5;

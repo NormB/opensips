@@ -59,6 +59,7 @@ static int run(int status, const char *val, uint64_t rev, int is_str,
 	memset(&f, 0, sizeof f);
 	f.key.name.s = "aor";
 	f.key.name.len = 3;
+	f.key.is_pk = 1;
 	f.val.is_str = is_str;
 	f.val.s.s = "alice";
 	f.val.s.len = 5;

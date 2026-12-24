@@ -39,6 +39,9 @@
 
 #include "../../cachedb/cachedb.h"
 
+/* an index entry is "field:value" with a NUL; longer ones are not indexed */
+#define CDBN_FTS_ENTRY_MAX   1024
+
 /* identical to nats.h's typedef; C11 permits the redefinition */
 typedef struct __kvStore kvStore;
 
@@ -181,7 +184,7 @@ typedef struct cdbn_fts_api {
 	/**
 	 * Resolve an AND-chain of equality filters against the index
 	 * (impl: fts_query_match_keys).  Only CDB_OP_EQ string filters are
-	 * supported; non-string filters are skipped.
+	 * supported, of less than CDBN_FTS_ENTRY_MAX bytes.
 	 *
 	 * @param filter    cdb_filter_t chain (AND logic); borrowed.
 	 * @param out_keys  Out: libc-malloc'd array of interned SHM key
@@ -192,9 +195,9 @@ typedef struct cdbn_fts_api {
 	 *                  free()s the array).  May be NULL when
 	 *                  *out_count == 0.
 	 * @param out_count Out: number of surviving keys, capped at the
-	 *                  fts_max_results modparam.
+	 *                  fts_max_results modparam (with a warning).
 	 * @return 0 on success (an empty intersection is success with
-	 *         *out_count == 0), -1 on unsupported operator or OOM
+	 *         *out_count == 0), -1 on an unsupported filter or OOM
 	 *         (nothing left for the caller to release).
 	 *
 	 * Locking: one shard lock per filter, dropped before the merge
@@ -220,15 +223,16 @@ typedef struct cdbn_fts_api {
 
 	/**
 	 * Single-key resolve for update() (impl: fts_resolve_key): copy
-	 * the first indexed doc key matching field=val into @out.
+	 * the indexed doc key matching field=val into @out.
 	 *
 	 * @param field   Filter field name; borrowed.
 	 * @param val     Filter value; borrowed.
 	 * @param out     Caller-owned buffer (pkg-independent stack buffer
 	 *                at the in-tree call site); NUL-terminated on hit.
 	 * @param out_len Capacity of @out in bytes.
-	 * @return 1 = hit (@out filled), 0 = miss (or index not
-	 *         initialised), -1 = key longer than @out_len.
+	 * @return 1 = one hit (@out filled), 2 = more than one, 0 = miss (or
+	 *         index not initialised), -1 = key longer than @out_len, or
+	 *         field and value longer than an entry can be.
 	 *
 	 * Allocation: none; writes only into @out.  Locking: the entry's
 	 * shard lock is held over lookup + copy.  Context: SIP workers on

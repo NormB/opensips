@@ -27,6 +27,8 @@
 #ifndef FTS_UT_H
 #define FTS_UT_H
 
+#include "../../../str.h"
+
 void fts_ut_index_count(void);
 void fts_ut_intern_unit(void);
 void fts_ut_intern_wiring(void);
@@ -49,5 +51,7 @@ struct cdb_filter;
 int fts_query_match_keys(const struct cdb_filter *filter, char ***out_keys,
 	int *out_count);
 void fts_release_keyset(char **keys, int count);
+int fts_resolve_key(const str *field, const str *val, char *out, int out_len);
+extern int fts_max_results;
 
 #endif /* FTS_UT_H */

@@ -47,6 +47,7 @@ static void fake_con(void)
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)cn_ut_fake_kv();
+	ncon.bucket_name = kv_bucket;
 	con.data = &ncon;
 }
 
@@ -55,6 +56,63 @@ static unsigned long misses(void)
 	nats_cdb_stats_t *s = nats_cdb_stats_slot();
 
 	return s ? atomic_load(&s->index_miss_kv) : 0;
+}
+
+/* update() of the document that a field selects through the index */
+static void update_by_field(cdb_filter_t *f)
+{
+	cdb_dict_t pairs;
+	cdb_filter_t f2;
+	int rc;
+
+	INIT_LIST_HEAD(&pairs);
+	cdb_dict_add_int32(&pairs, "x", 1, 5);
+	cf.resolve_key = "json_a";
+	cf.get.val = "{\"domain\":\"example.com\"}";
+	cf.get.val_len = (int)strlen(cf.get.val);
+	cf.get.rev = 3;
+
+	cf.seq[0] = '\0';
+	cf.resolve_rc = 1;
+	rc = nats_cache_update(&con, f, &pairs);
+	ok(rc == 0 && strstr(cf.seq, "get:json_a,") && strstr(cf.seq, "publish:3,"),
+		"index_stale_recovery: one match is updated (rc %d, %s)", rc, cf.seq);
+
+	cf.seq[0] = '\0';
+	cf.resolve_rc = 2;
+	ok(nats_cache_update(&con, f, &pairs) == -1 && !strstr(cf.seq, "publish") &&
+		strstr(cn_ut_fake_log(), "more than one document"),
+		"index_stale_recovery: two matches: refused, not the first one updated");
+	cf.resolve_rc = 0;
+	cf.get.status = NATS_NOT_FOUND;
+	ok(nats_cache_update(&con, f, &pairs) == -1 && !strstr(cf.seq, "create"),
+		"index_stale_recovery: no match: refused, no document 'json_example.com'");
+	cf.resolve_rc = 1;
+	ok(nats_cache_update(&con, f, &pairs) == -1 && !strstr(cf.seq, "create") &&
+		strstr(cf.seq, "remove:json_a,"),
+		"index_stale_recovery: deleted meanwhile: refused, not created anew");
+	cf.get.status = NATS_OK;
+	cf.get.val = "{\"domain\":\"other.com\"}";
+	cf.get.val_len = (int)strlen(cf.get.val);
+	ok(nats_cache_update(&con, f, &pairs) == -1 && !strstr(cf.seq, "publish"),
+		"index_stale_recovery: a document that does not match any more is left");
+
+	f2 = *f;
+	f->next = &f2;
+	cf.seq[0] = '\0';
+	ok(nats_cache_update(&con, f, &pairs) == -1 && cf.seq[0] == '\0',
+		"index_stale_recovery: a second filter is refused, not dropped");
+	f->next = NULL;
+	f->key.is_pk = 1;
+	f->op = CDB_OP_LT;
+	ok(nats_cache_update(&con, f, &pairs) == -1 && cf.seq[0] == '\0',
+		"index_stale_recovery: 'less than' on the primary key is refused");
+	f->op = CDB_OP_EQ;
+	list_entry(pairs.next, cdb_pair_t, list)->ttl = 30;
+	ok(nats_cache_update(&con, f, &pairs) == -1 && cf.seq[0] == '\0',
+		"index_stale_recovery: a TTL of a single field is refused");
+	f->key.is_pk = 0;
+	cdb_free_entries(&pairs, NULL);
 }
 
 void cn_ut_index_stale_recovery(void)
@@ -93,5 +151,31 @@ void cn_ut_index_stale_recovery(void)
 	ok(rc == 0 && res.count == 1 && strstr(cf.seq, "remove") == NULL && misses() == m0 + 1,
 		"index_stale_recovery: a live hit is returned, nothing evicted (rows %d)", res.count);
 	cdb_free_rows(&res);
+
+	update_by_field(&f);
+
+	/* the index holds the documents of kv_bucket only, and no long values */
+	cf.seq[0] = '\0';
+	cf.n_next = cf.i_next = 0;
+	ncon.bucket_name = "another";
+	rc = nats_cache_query(&con, &f, &res);
+	ok(!strstr(cf.seq, "query,") && strstr(cf.seq, "watch"),
+		"index_stale_recovery: another bucket is scanned, its rows are not in the index");
+	if (rc == 0)
+		cdb_free_rows(&res);
+	ncon.bucket_name = kv_bucket;
+	cf.seq[0] = '\0';
+	{
+		static char big[1100];
+
+		memset(big, 'v', sizeof big);
+		f.val.s.s = big;
+		f.val.s.len = sizeof big;
+	}
+	rc = nats_cache_query(&con, &f, &res);
+	ok(!strstr(cf.seq, "query,") && strstr(cf.seq, "watch"),
+		"index_stale_recovery: a value too long for the index: a scan");
+	if (rc == 0)
+		cdb_free_rows(&res);
 	cn_ut_fake_end();
 }

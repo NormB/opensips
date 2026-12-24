@@ -37,6 +37,7 @@
 #include "../fts_index.h"
 #include "../fts_intern.h"
 #include "../../../cachedb/cachedb_types.h"
+#include "../../nats/test/nats_ut_log.h"
 
 #include "fts_ut.h"
 
@@ -130,17 +131,51 @@ static void queries(void)
 	ok(fts_query_match_keys(&f1, &out, &n) < 0, "query: only = is supported");
 	ok(at_base(), "query: a refused query takes no reference");
 
-	/* a filter on a non-string value is skipped: it constrains nothing */
+	/* what the index cannot answer is refused: skipping the filter would
+	 * return more than was asked for */
 	filter(&f2, "g", "y", NULL);
 	f2.val.is_str = 0;
 	filter(&f1, "f", "x", &f2);
 	out = NULL;
 	n = -1;
-	ok(fts_query_match_keys(&f1, &out, &n) == 0 && n == 3,
-		"query: a non-string filter is skipped (f=x still matches three)");
+	ok(fts_query_match_keys(&f1, &out, &n) < 0, "query: a non-string filter is refused");
+	{
+		static char big[1100];
+
+		memset(big, 'v', sizeof big - 1);
+		filter(&f2, "g", big, NULL);
+		filter(&f1, "f", "x", &f2);
+		ok(fts_query_match_keys(&f1, &out, &n) < 0,
+			"query: a filter longer than an entry can be is refused");
+	}
+	ok(at_base(), "query: and both take no reference");
+
+	i = fts_max_results;
+	fts_max_results = 2;
+	filter(&f1, "f", "x", NULL);
+	out = NULL;
+	n = -1;
+	ut_log_start(L_WARN);
+	ok(fts_query_match_keys(&f1, &out, &n) == 0 && n == 2,
+		"query: no more than fts_max_results");
+	ok(strstr(ut_log(), "matches 3 documents and returns only 2") != NULL,
+		"query: ... which is logged");
+	ut_log_stop();
+	fts_max_results = i;
 	fts_release_keyset(out, n);
-	ok(at_base(), "query: and its result releases cleanly");
-	(void)i;
+	ok(at_base(), "query: ... and leaves no reference");
+
+	{
+		str f = str_init("f"), x = str_init("x"), w = str_init("w"),
+			none = str_init("none");
+		char key[64];
+
+		ok(fts_resolve_key(&f, &w, key, sizeof key) == 1 && !strcmp(key, keys[3]),
+			"query: resolve: the one document");
+		ok(fts_resolve_key(&f, &x, key, sizeof key) == 2,
+			"query: resolve: more than one is told from one");
+		ok(fts_resolve_key(&f, &none, key, sizeof key) == 0, "query: resolve: none");
+	}
 }
 
 void fts_ut_query(void)

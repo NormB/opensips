@@ -36,9 +36,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../../dprint.h"
 #include "../../cachedb/cachedb.h"
+#include "../nats/nats_rl.h"
 
 #include "fts_index.h"
 #include "fts_intern.h"
@@ -279,9 +281,10 @@ int fts_query_match_keys(const cdb_filter_t *filter,
 		int shard;
 
 		if (!it->val.is_str) {
-			LM_DBG("skipping non-string filter for field '%.*s'\n",
-				it->key.name.len, it->key.name.s);
-			continue;
+			LM_ERR("the search index has strings only (filter on field "
+				"'%.*s')\n", it->key.name.len, it->key.name.s);
+			fts_release_keyset(match_keys, match_count);
+			return -1;
 		}
 
 		if (it->op != CDB_OP_EQ) {
@@ -293,7 +296,12 @@ int fts_query_match_keys(const cdb_filter_t *filter,
 
 		shard = lookup_shard(it->key.name.s, it->key.name.len,
 			it->val.s.s, it->val.s.len);
-		if (shard < 0) continue;
+		if (shard < 0) {
+			LM_ERR("the filter on field '%.*s' is too long for the search "
+				"index\n", it->key.name.len, it->key.name.s);
+			fts_release_keyset(match_keys, match_count);
+			return -1;
+		}
 
 		idx_lock_shard(g_idx, shard);
 		e = qry_lookup(it->key.name.s, it->key.name.len,
@@ -379,7 +387,13 @@ int fts_query_match_keys(const cdb_filter_t *filter,
 	/* Cap the result set (fts_max_results modparam): release the
 	 * excess retained keys before handing the snapshot over. */
 	if (fts_max_results > 0 && match_count > fts_max_results) {
+		static time_t rl;
 		int k;
+
+		if (nats_rl_pass(&rl, time(NULL), 30))
+			LM_WARN("a query matches %d documents and returns only %d of "
+				"them (fts_max_results; repeats suppressed for 30s)\n",
+				match_count, fts_max_results);
 		for (k = fts_max_results; k < match_count; k++)
 			nats_intern_release(match_keys[k]);
 		match_count = fts_max_results;
@@ -392,19 +406,24 @@ int fts_query_match_keys(const cdb_filter_t *filter,
 
 
 
-/* single-key resolve for cachedb_nats's update(): first indexed doc key
- * matching field=val.  1 = hit (out filled), 0 = miss, -1 = overflow. */
+/* single-key resolve for cachedb_nats's update(): the indexed doc key matching
+ * field=val.  1 = one hit (out filled), 2 = more than one, 0 = miss, -1 = too
+ * long. */
 int fts_resolve_key(const str *field, const str *val, char *out, int out_len)
 {
 	nats_idx_entry *e;
 	int rc = 0;
 	int shard = lookup_shard(field->s, field->len, val->s, val->len);
 
-	if (shard < 0 || !g_idx)
+	if (shard < 0)
+		return -1;
+	if (!g_idx)
 		return 0;
 	idx_lock_shard(g_idx, shard);
 	e = qry_lookup(field->s, field->len, val->s, val->len);
-	if (e && e->num_keys > 0) {
+	if (e && e->num_keys > 1) {
+		rc = 2;
+	} else if (e && e->num_keys == 1) {
 		size_t klen = strlen(e->keys[0]);
 		if ((int)klen + 1 > out_len) {
 			rc = -1;

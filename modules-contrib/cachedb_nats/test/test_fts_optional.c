@@ -65,6 +65,7 @@ void cn_ut_fts_optional(void)
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)cn_ut_fake_kv();
+	ncon.bucket_name = kv_bucket;
 	con.data = &ncon;
 	memset(&f, 0, sizeof f);
 	f.key.name.s = "domain";
@@ -91,6 +92,23 @@ void cn_ut_fts_optional(void)
 	ok(rc == 0 && res.count == 0 && strstr(cf.seq, "watch") != NULL,
 		"fts_optional: non-PK query without the index -> bucket scan (rc %d, %s)", rc, cf.seq);
 	cdb_free_rows(&res);
+
+	cf.next[0].key = "json_alice";
+	cf.next[0].op = kvOp_Put;
+	cf.next[0].val = "{\"aor\":\"alice\"}";
+	cf.next[0].val_len = 15;
+	cf.next[1] = cf.next[0];
+	cf.next[1].key = "json_bob";
+	memset(&cf.next[2], 0, sizeof cf.next[2]);
+	cf.next[2].status = NATS_OK;
+	cf.n_next = 3;
+	cf.i_next = 0;
+	rc = nats_cache_query(&con, NULL, &res);
+	ok(rc == 0 && res.count == 2,
+		"fts_optional: a query without a filter returns every document (rc %d, rows %d)",
+		rc, rc == 0 ? res.count : -1);
+	if (rc == 0)
+		cdb_free_rows(&res);
 	cn_ut_fake_end();
 
 	diag("the watcher leaves the index alone:");

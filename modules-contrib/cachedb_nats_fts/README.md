@@ -36,7 +36,8 @@ than [json_max_depth](#json_max_depth-integer) or larger than
 
 The index serves the CacheDB `query()` and `update()` calls that
 OpenSIPS modules make with non-key equality filters.  Without this
-module, *cachedb_nats* accepts only single primary-key filters.
+module, *cachedb_nats* answers such a query with a pass over the bucket and
+updates by primary key only.
 That is the recommended setup for a bucket used only as a usrloc
 store: it saves the index memory and the per-write index update.
 
@@ -130,7 +131,8 @@ modparam("cachedb_nats_fts", "index_buckets", 16384)
 
 Maximum number of documents returned by one query.  It bounds the
 memory used by broad filters that match a large part of the index.
-A value of 0 or less removes the limit.
+A value of 0 or less removes the limit.  When a query matches more, the
+others are left out and a warning is logged.
 
 
 *Default value is "100".*
