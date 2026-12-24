@@ -113,6 +113,7 @@ int cn_ut_pk_read(const char *aor, const char *stored, int *n_contacts,
 	int *n_private);
 
 /* UNIT_TESTS seams in the module */
+void cn_ut_reap_reset(void);
 void cn_ut_watcher_run(void);
 void cn_ut_watcher_stop(void);
 int  cn_ut_kv_change_ev(void *ev, int *op, const char **key, int *val_len);

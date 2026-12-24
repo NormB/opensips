@@ -52,8 +52,10 @@
 #include "../nats/nats_dl.h"
 #include "../nats/nats_pool.h"     /* nats_pool_get_js */
 #include "../nats/nats_redact.h"   /* nats_redact_key */
+#include "../nats/nats_rl.h"
 #include "cachedb_nats.h"          /* cdbn_fts_on (resync gate) */
 #include "cachedb_nats_dbase.h"    /* kv_bucket / kv_replicas / ... */
+#include "cachedb_nats_url.h"      /* CDBN_BUCKET_MAX */
 #include "cachedb_nats_watch.h"    /* proc guard + resync body */
 #include "cachedb_nats_reg.h"      /* cdbn_reg_row_scan (reaper due-check) */
 #include "cachedb_nats_stats.h"    /* NATS_CDB_STATS_* (reaper counters) */
@@ -585,8 +587,45 @@ struct reap_pass_ctx {
 	int slack;
 	int prefix_len;
 	int reaped;
+	int refused;                      /* rows the server did not take */
 	struct reap_pass_gauges g;
 };
+
+/* passes in a row that could not list the bucket */
+static int reap_failures;
+static time_t reap_rl_list, reap_rl_write;
+#define REAP_WARN_SECS 300
+
+#ifdef UNIT_TESTS
+void cn_ut_reap_reset(void)
+{
+	reap_failures = 0;
+	reap_rl_list = reap_rl_write = 0;
+}
+#endif
+
+/* Does the bucket hold a key with our prefix?  1 yes, 0 no, -1 unknown.
+ * Unlike the listing it needs no consumer. */
+static int reap_has_rows(jsCtx *js, int prefix_len)
+{
+	char stream[CDBN_BUCKET_MAX + 8], filter[CDBN_BUCKET_MAX + 8];
+	int i, base, rc = 0;
+	jsStreamInfo *si = NULL;
+	jsErrCode je = 0;
+	jsOptions o;
+
+	snprintf(stream, sizeof stream, "KV_%s", kv_bucket);
+	base = snprintf(filter, sizeof filter, "$KV.%s.>", kv_bucket) - 1;
+	nats_dl.jsOptions_Init(&o);
+	o.Stream.Info.SubjectsFilter = filter;
+	if (nats_dl.js_GetStreamInfo(&si, js, stream, &o, &je) != NATS_OK)
+		return -1;
+	for (i = 0; !rc && si->State.Subjects && i < si->State.Subjects->Count; i++)
+		rc = !strncmp(si->State.Subjects->List[i].Subject + base,
+			fts_json_prefix, prefix_len);
+	nats_dl.jsStreamInfo_Destroy(si);
+	return rc;
+}
 
 /* One bucket entry of the watch pass: the DUE usrloc rows are either
  * CAS-rewritten to their survivors or CAS-deleted when nothing
@@ -643,9 +682,13 @@ static int reap_pass_entry(kvEntry *e, void *arg)
 		return 0;
 	}
 	if (n_surv == 0) {
-		if (reap_cas_delete(c->js, kv_bucket, key, rev) == 0) {
+		int rc = reap_cas_delete(c->js, kv_bucket, key, rev);
+
+		if (rc == 0) {
 			NATS_CDB_STATS_INC(rows_reaped);
 			c->reaped++;
+		} else if (rc < 0) {
+			c->refused++;
 		}
 	} else {
 		/*: WRITE-SURVIVORS through the one row-write helper so
@@ -653,8 +696,12 @@ static int reap_pass_entry(kvEntry *e, void *arg)
 		 * publish, conflict-classified).  The reaper defers index
 		 * convergence to the watcher (no index code). */
 		uint64_t newrev = 0;
-		if (nats_kv_write_row_cas(c->kv, kv_bucket, key, proj, plen, rev,
-				&newrev) == 0) {
+		int rc = nats_kv_write_row_cas(c->kv, kv_bucket, key, proj, plen,
+				rev, &newrev);
+
+		if (rc < 0)
+			c->refused++;
+		if (rc == 0) {
 			NATS_CDB_STATS_INC(rows_reaped);
 			/* bindings physically removed by this survivor-write */
 			if (n_before > n_surv)
@@ -717,15 +764,35 @@ void nats_cdb_reaper_tick(unsigned int ticks, void *param)
 	c.prefix_len = (fts_json_prefix && *fts_json_prefix)
 		? fts_json_prefix_len : 0;
 
+	/* A user who may not list the bucket (no right to create a consumer) is
+	 * no fault where there are no rows to expire. */
+	if (reap_failures && reap_has_rows(js, c.prefix_len) == 0) {
+		reap_publish_pass(0, &c.g, (unsigned long)c.now, 0);
+		return;
+	}
+
 	rc = nats_kv_enum_live_values(kv, NATS_KV_ENUM_NEXT_TIMEOUT_MS,
 		reap_pass_entry, &c);
-	if (rc < 0)
+	if (rc >= 0) {
+		reap_failures = 0;
+	} else {
 		/* watch create failed or the pass ended early (broker stall):
 		 * whatever was visited is already handled; the reaper is
 		 * idempotent, the next tick simply rescans.  The gauges keep
 		 * the last complete pass (see reap_publish_pass()). */
 		LM_DBG("reaper: enumeration ended early (%d); next tick rescans\n",
 			rc);
+		if (++reap_failures > 1 && nats_pool_is_connected() &&
+				nats_rl_pass(&reap_rl_list, c.now, REAP_WARN_SECS))
+			LM_WARN("reaper: bucket '%s' could not be listed %d times in a "
+				"row, so expired registrations stay in it; the NATS user "
+				"needs the right to create a consumer on the stream "
+				"KV_%s\n", kv_bucket, reap_failures, kv_bucket);
+	}
+	if (c.refused && nats_rl_pass(&reap_rl_write, c.now, REAP_WARN_SECS))
+		LM_WARN("reaper: %d expired registration row(s) could not be removed "
+			"from bucket '%s'; the next pass tries again\n", c.refused,
+			kv_bucket);
 
 	/* publish the pass gauges (single writer: this process) */
 	clock_gettime(CLOCK_MONOTONIC, &g_t1);

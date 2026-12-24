@@ -88,4 +88,48 @@ void cn_ut_reap_pass(void)
 	ok(strstr(cf.seq, "stop,destroy,") != NULL, "reap_pass: the transient watcher is torn down");
 	ok(strstr(cn_ut_fake_log(), "reclaimed 2 row(s)") != NULL, "reap_pass: two rows reclaimed");
 	cn_ut_fake_end();
+
+	diag("a bucket that cannot be listed:");
+	cn_ut_fake_begin();
+	cf.watch_status = NATS_NOT_PERMITTED;
+	cf.have_stream_last = 1;
+	cf.subject = "$KV.unit_tests.json_a";
+	nats_cdb_reaper_tick(0, NULL);
+	ok(strstr(cn_ut_fake_log(), "could not be listed") == NULL,
+		"reap_pass: one failure: no warning");
+	nats_cdb_reaper_tick(0, NULL);
+	ok(strstr(cn_ut_fake_log(), "could not be listed 2 times") != NULL,
+		"reap_pass: the second in a row: a warning");
+	cn_ut_fake_log_clear();
+	nats_cdb_reaper_tick(0, NULL);
+	ok(strstr(cn_ut_fake_log(), "could not be listed") == NULL,
+		"reap_pass: ... not at each pass");
+	cn_ut_fake_end();
+
+	cn_ut_fake_begin();
+	cf.watch_status = NATS_NOT_PERMITTED;
+	cf.have_stream_last = 1;
+	cf.subject = "$KV.unit_tests.other";
+	nats_cdb_reaper_tick(0, NULL);
+	cf.seq[0] = '\0';
+	nats_cdb_reaper_tick(0, NULL);
+	nats_cdb_reaper_tick(0, NULL);
+	ok(strstr(cf.seq, "watch") == NULL &&
+		strstr(cn_ut_fake_log(), "could not be listed") == NULL,
+		"reap_pass: no usrloc row in it: not asked again, no warning");
+	cf.subject = "$KV.unit_tests.json_a";
+	nats_cdb_reaper_tick(0, NULL);
+	ok(strstr(cf.seq, "watch") != NULL, "reap_pass: ... until there is one");
+	cn_ut_fake_end();
+
+	diag("a row that cannot be removed:");
+	cn_ut_fake_begin();
+	put(0, "json_a", row_a, 11);
+	put(1, NULL, NULL, 0);
+	cf.next[1].op = 0;
+	cf.publish_status = NATS_NOT_PERMITTED;
+	nats_cdb_reaper_tick(0, NULL);
+	ok(strstr(cn_ut_fake_log(), "1 expired registration row(s) could not be removed") != NULL,
+		"reap_pass: a warning");
+	cn_ut_fake_end();
 }

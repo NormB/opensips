@@ -390,6 +390,7 @@ void cn_ut_fake_begin(void)
 	real_dispatch = cn_ut_kv_change_dispatch;
 
 	memset(&cf, 0, sizeof cf);
+	cn_ut_reap_reset();
 	cf.connected = 1;
 	cf.watch_status = NATS_OK;
 	cf.get.status = NATS_NOT_FOUND;
