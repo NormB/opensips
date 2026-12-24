@@ -218,6 +218,8 @@ mi_response_t *mi_b2b_bridge(const mi_params_t *params,
 	b2bl_delete_entity(old_entity, tuple, hash_index, 1);
 
 	tuple->bridge_entities[0]= bridging_entity;
+	tuple->bridge_flags &= ~B2BL_BR_FLAG_PENDING_OFFER;
+	tuple->offer_retries = 0;
 
 	if (prov_entity) {
 		tuple->bridge_entities[1]= prov_entity;
@@ -1582,6 +1584,8 @@ int b2bl_bridge(struct sip_msg* msg, b2bl_tuple_t* tuple,
 		bridge_entities[0] = old_entity;
 	}
 
+	tuple->bridge_flags &= ~B2BL_BR_FLAG_PENDING_OFFER;
+	tuple->offer_retries = 0;
 	if (provmedia_uri)
 		tuple->bridge_flags |= B2BL_BR_FLAG_PROV_MEDIA;
 
@@ -2452,11 +2456,16 @@ error:
 /* RFC 3261 says we can retry anytime between 2.1s and 4s
  * so we are trying as soon as possible, provided that our timer
  * ticked and the 2.1s have elapsed */
-#define B2BL_BRIDGE_RETRY_TIMEOUT 2100000 /* ms */
-#define B2BL_BRIDGE_RETRY_MAX 4000000 /* ms */
+#define B2BL_BRIDGE_RETRY_TIMEOUT 2100000 /* us */
+#define B2BL_BRIDGE_RETRY_MAX 4000000 /* us */
+/* ... and between 0 and 2s when the other end owns the Call-ID; not at once,
+ * as its own request may still be open */
+#define B2BL_BRIDGE_RETRY_PEER_CALLID 300000 /* us */
+#define B2BL_OFFER_RETRIES 3
 
 struct b2bl_bridge_retry_t {
 	utime_t time;
+	utime_t wait;
 	unsigned int hash_index, local_index;
 	struct b2bl_bridge_retry_t *next;
 } **b2bl_bridge_retry_head, **b2bl_bridge_retry_last;
@@ -2501,7 +2510,7 @@ void b2bl_free_bridge_retry(void)
 	shm_free(b2bl_bridge_retry_last);
 }
 
-int b2bl_push_bridge_retry(b2bl_tuple_t *tuple)
+static int b2bl_push_retry(b2bl_tuple_t *tuple, utime_t wait)
 {
 	struct b2bl_bridge_retry_t *retry = shm_malloc(sizeof *retry);
 	if (!retry)
@@ -2510,8 +2519,8 @@ int b2bl_push_bridge_retry(b2bl_tuple_t *tuple)
 	retry->hash_index = tuple->hash_index;
 	retry->local_index = tuple->id;
 
-	/* always adding at the end, because we know they will be added in the
-	 * order they appear */
+	retry->wait = wait;
+
 	lock_get(b2bl_bridge_retry_lock);
 	retry->time = get_uticks();
 	retry->next = NULL;
@@ -2524,41 +2533,116 @@ int b2bl_push_bridge_retry(b2bl_tuple_t *tuple)
 	return 0;
 }
 
-void b2bl_timer_bridge_retry(unsigned int ticks, void* param)
+int b2bl_push_bridge_retry(b2bl_tuple_t *tuple)
+{
+	return b2bl_push_retry(tuple, B2BL_BRIDGE_RETRY_TIMEOUT);
+}
+
+/* The entity that stays in the call has refused the offer of the new entity
+ * with a 491: a request of its own crossed ours (RFC 3261 14.1). The new
+ * entity still waits for its ACK, so the bridge stays as it is and the same
+ * offer is sent again later, B2BL_OFFER_RETRIES times at most.
+ * Returns 0 when that is arranged, -1 when this reply is another case.
+ * Called with the tuple's lock held. */
+int b2bl_retry_offer(b2bl_tuple_t *tuple, b2bl_entity_id_t *entity)
+{
+	b2bl_entity_id_t *new_ent = tuple->bridge_entities[1];
+
+	if (tuple->state != B2B_BRIDGING_STATE || tuple->bridge_entities[2] ||
+			(tuple->bridge_flags & B2BL_BR_FLAG_RENEW_SDP) ||
+			tuple->offer_retries >= B2BL_OFFER_RETRIES ||
+			entity != tuple->bridge_entities[0] || entity->disconnected ||
+			entity->sdp_type != B2BL_SDP_NORMAL || !new_ent ||
+			new_ent->disconnected || new_ent->state != B2BL_ENT_CONFIRMED ||
+			!new_ent->in_sdp.s)
+		return -1;
+
+	if (b2bl_push_retry(tuple, entity->type == B2B_SERVER ?
+			B2BL_BRIDGE_RETRY_PEER_CALLID : B2BL_BRIDGE_RETRY_TIMEOUT) < 0)
+		return -1;
+
+	tuple->offer_retries++;
+	tuple->bridge_flags |= B2BL_BR_FLAG_PENDING_OFFER;
+	return 0;
+}
+
+/* The timer has no processing context, and without one the callbacks of a
+ * request do not find the session: rtp_relay would leave the SDP as it is.
+ * To be ended with pop_pushed_global_context(). */
+static int b2bl_push_tuple_context(b2bl_tuple_t *tuple)
+{
+	struct b2b_context *ctx;
+
+	if (!push_new_global_context())
+		return -1;
+	ctx = b2b_api.get_context();
+	if (!ctx || pkg_str_dup(&ctx->b2bl_key, tuple->key) != 0) {
+		pop_pushed_global_context();
+		return -1;
+	}
+	return 0;
+}
+
+/* sends the offer of the new entity to the entity that stays, once more */
+static int b2bl_send_offer_again(b2bl_tuple_t *tuple)
+{
+	b2bl_entity_id_t *entity = tuple->bridge_entities[0];
+	b2bl_entity_id_t *new_ent = tuple->bridge_entities[1];
+	b2b_req_data_t req_data;
+
+	if (tuple->to_del || tuple->state != B2B_BRIDGING_STATE || !entity ||
+			entity->disconnected || !new_ent || new_ent->disconnected ||
+			new_ent->state != B2BL_ENT_CONFIRMED || !new_ent->in_sdp.s)
+		return 0;
+
+	memset(&req_data, 0, sizeof(b2b_req_data_t));
+	PREP_REQ_DATA(entity);
+	req_data.method = &method_invite;
+	req_data.client_headers = &entity->hdrs;
+	req_data.contact_hdr_params =
+		b2b_get_msg_contact_hdrs(tuple, &new_ent->key);
+	req_data.body = &new_ent->in_sdp;
+	return run_b2be_api(&b2b_api, send_request, &req_data);
+}
+
+void b2bl_timer_bridge_retry(utime_t uticks, void* param)
 {
 	b2bl_tuple_t *tuple;
-	struct b2bl_bridge_retry_t *it, *last, *next;
-	/* we only evaluate the list under lock, and detach it */
+	struct b2bl_bridge_retry_t *it, *next, **prev, *due = NULL, **due_last = &due;
+	utime_t now;
+
+	/* we only evaluate the list under lock, and detach what is due */
 	lock_get(b2bl_bridge_retry_lock);
-	it = *b2bl_bridge_retry_head;
-	last = it;
-	if (it) {
-		LM_DBG("going through list %p->%p\n", it, *b2bl_bridge_retry_last);
-		for (last = it; last; last = last->next) {
-			LM_DBG("detaching %p(%u.%u) after %.2fs\n", it, it->hash_index, it->local_index,
-					((float)(get_uticks() - it->time))/1000000);
-			if (get_uticks() - last->time < B2BL_BRIDGE_RETRY_TIMEOUT) {
-				LM_DBG("stopping %p(%u.%u) after %.2fs\n", it, it->hash_index, it->local_index,
-						((float)(get_uticks() - it->time))/1000000);
-				break;
-			}
+	now = get_uticks();
+	*b2bl_bridge_retry_last = NULL;
+	for (prev = b2bl_bridge_retry_head; (it = *prev); ) {
+		if (now - it->time < it->wait) {
+			*b2bl_bridge_retry_last = it;
+			prev = &it->next;
+			continue;
 		}
-		if (it != last) {
-			LM_DBG("detaching from %p->%p\n", it, last);
-			/* detach the list */
-			*b2bl_bridge_retry_head = last;
-			if (!last)
-				*b2bl_bridge_retry_last = NULL;
-		}
+		*prev = it->next;
+		it->next = NULL;
+		*due_last = it;
+		due_last = &it->next;
 	}
 	lock_release(b2bl_bridge_retry_lock);
 
-	while (it != last) {
+	it = due;
+	while (it) {
 
 		B2BL_LOCK_GET(it->hash_index);
 		tuple = b2bl_search_tuple_safe(it->hash_index, it->local_index);
-		if (tuple) {
-			if (tuple->bridge_flags & B2BL_BR_FLAG_PENDING_SDP) {
+		if (tuple && b2bl_push_tuple_context(tuple) < 0) {
+			LM_ERR("no context to retry the bridge of %.*s\n",
+				tuple->key->len, tuple->key->s);
+		} else if (tuple) {
+			if (tuple->bridge_flags & B2BL_BR_FLAG_PENDING_OFFER) {
+				tuple->bridge_flags &= ~B2BL_BR_FLAG_PENDING_OFFER;
+				if (b2bl_send_offer_again(tuple) < 0)
+					LM_ERR("Failed to send the offer again for %.*s\n",
+						tuple->key->len, tuple->key->s);
+			} else if (tuple->bridge_flags & B2BL_BR_FLAG_PENDING_SDP) {
 				if (get_uticks() - it->time > B2BL_BRIDGE_RETRY_MAX)
 					LM_WARN("bridge retrying for %.*s after > %ds\n",
 							tuple->key->len, tuple->key->s,
@@ -2578,6 +2662,7 @@ void b2bl_timer_bridge_retry(unsigned int ticks, void* param)
 						tuple->key->len, tuple->key->s,
 						((float)(get_uticks() - it->time))/1000000);
 			}
+			pop_pushed_global_context();
 		}
 		B2BL_LOCK_RELEASE(it->hash_index);
 

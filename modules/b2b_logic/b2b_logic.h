@@ -91,6 +91,10 @@ enum b2b_tuple_state {
  * modparam value when the bridged call is confirmed (200 OK). */
 #define B2BL_BR_FLAG_EXPLICIT_LIFETIME             (1<<11)
 
+/* Internal flag: entity 0 refused the offer of the new entity with a 491, and
+ * is to get it again from the bridge retry timer */
+#define B2BL_BR_FLAG_PENDING_OFFER                 (1<<12)
+
 /* reply flags */
 #define B2BL_RPL_FLAG_PASS_CONTACT                 (1<<0)
 

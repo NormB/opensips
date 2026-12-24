@@ -1155,6 +1155,8 @@ int _b2b_handle_reply(struct sip_msg *msg, b2bl_tuple_t *tuple,
 		/* if a negative reply */
 		if(statuscode >= 300)
 		{
+			if (statuscode == 491 && b2bl_retry_offer(tuple, entity) == 0)
+				goto done;
 			if ((tuple->bridge_flags & B2BL_BR_FLAG_RENEW_SDP) && statuscode == 491) {
 				/* it is very likely that the new entity is trying to send itself a re-INVITE
 				 * to lock down the codecs, therefore we no longer need this step - thus, for now,

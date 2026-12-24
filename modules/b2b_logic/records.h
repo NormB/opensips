@@ -123,6 +123,7 @@ typedef struct b2bl_tuple
 	b2bl_entity_id_t* bridge_entities[MAX_BRIDGE_ENT];
 	b2bl_entity_id_t* bridge_initiator;
 	int bridge_flags;
+	unsigned int offer_retries; /* see b2bl_retry_offer() */
 	unsigned int init_flags;
 	int to_del;
 	str* extra_headers;
