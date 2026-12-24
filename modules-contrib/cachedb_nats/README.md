@@ -1773,6 +1773,33 @@ modparam("cachedb_nats", "max_value_size", 65536)
 ```
 
 
+#### map_marker_ttl (integer)
+
+
+Life, in seconds, of the marker that each removed field of a map leaves
+in the bucket.  Reading all maps, as the B2B modules do at their start, reads
+the markers too; without a TTL they stay until the bucket's own age limit, or
+for ever: a B2B call leaves about 77.  The stream must allow per-message TTLs
+(`allow_msg_ttl`, nats-server 2.11; `nats stream edit KV_<bucket>
+--allow-msg-ttl`) and rollups, as every KV bucket does.
+
+
+The setting of the stream is not asked for.  When the server refuses a
+marker because the stream does not allow a TTL, the process logs a warning,
+writes plain deletes for 10 minutes and then tries again.  A server older than
+2.11 does not refuse it: it ignores the TTL, and the marker stays.
+
+
+*Default value is "0" (no TTL).*
+
+
+```opensips title="Set map_marker_ttl parameter"
+...
+modparam("cachedb_nats", "map_marker_ttl", 10)
+...
+```
+
+
 #### json_max_depth (integer)
 
 

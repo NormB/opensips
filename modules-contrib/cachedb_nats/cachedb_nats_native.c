@@ -46,6 +46,7 @@
 #include <stdint.h>
 
 #include "../../dprint.h"
+#include "../../timer.h"
 #include "../../mem/mem.h"
 #include "../../pvar.h"
 #include "../../cachedb/cachedb.h"
@@ -1501,6 +1502,66 @@ done:
 	return rc;
 }
 
+/* the server's code for a message TTL that the stream does not allow
+ * (JSMessageTTLDisabledErr) */
+#define NATS_JS_TTL_DISABLED   10166
+/* plain deletes for so long after that answer, in seconds */
+#define NATS_MAP_TTL_RETRY     600
+
+/* map_delete_key() — delete one key of a map or group.
+ *
+ * The marker of a plain delete stays in a bucket without an age limit, and
+ * every listing of all maps reads it.  With map_marker_ttl the server removes
+ * the marker.  It is written as a purge, which drops the key's history: at
+ * the end of the marker of a delete the value before it would be the last one
+ * again.
+ *
+ * Whether the stream takes a TTL is not asked, as that would cost a request
+ * after each reconnect, but learned from its refusal.  Published here and not
+ * with kvStore_Purge(), which does not give the server's code. */
+static unsigned int map_ttl_refused_until;   /* get_ticks(), this process */
+
+static natsStatus map_delete_key(nats_cachedb_con *ncon, const char *key)
+{
+	char subj[NATS_MAP_KEY_BUF + 160];
+	natsMsg *m = NULL;
+	jsPubAck *pa = NULL;
+	jsErrCode je = 0;
+	jsPubOptions o;
+	natsStatus s;
+
+	if (nats_map_marker_ttl <= 0 || get_ticks() < map_ttl_refused_until)
+		return nats_dl.kvStore_Delete(ncon->kv, key);
+
+	if (nats_kv_key_to_subject(ncon->bucket_name, key, subj, sizeof subj) < 0)
+		return NATS_INVALID_SUBJECT;
+	s = nats_dl.natsMsg_Create(&m, subj, NULL, NULL, 0);
+	if (s != NATS_OK)
+		return s;
+	s = nats_dl.natsMsgHeader_Set(m, NATS_KV_OP_HDR, NATS_KV_OP_PURGE);
+	if (s == NATS_OK)
+		s = nats_dl.natsMsgHeader_Set(m, "Nats-Rollup", "sub");
+	if (s == NATS_OK) {
+		nats_dl.jsPubOptions_Init(&o);
+		o.MsgTTL = (int64_t)nats_map_marker_ttl * 1000;
+		s = nats_dl.js_PublishMsg(&pa, nats_pool_get_js(), m, &o, &je);
+		nats_dl.jsPubAck_Destroy(pa);
+	}
+	nats_dl.natsMsg_Destroy(m);
+	if (s == NATS_OK || je != NATS_JS_TTL_DISABLED)
+		return s;
+
+	LM_WARN("bucket '%s' takes no delete marker with a TTL (allow_msg_ttl of "
+		"its stream is off): for %d min the markers of removed maps stay\n",
+		ncon->bucket_name, NATS_MAP_TTL_RETRY / 60);
+	map_ttl_refused_until = get_ticks() + NATS_MAP_TTL_RETRY;
+	return nats_dl.kvStore_Delete(ncon->kv, key);
+}
+
+#ifdef UNIT_TESTS
+void cn_ut_map_ttl_retry(void) { map_ttl_refused_until = 0; }
+#endif
+
 /* map_delete_keys() — delete every key matching filter. */
 static int map_delete_keys(nats_cachedb_con *ncon, const char *filter)
 {
@@ -1511,7 +1572,7 @@ static int map_delete_keys(nats_cachedb_con *ncon, const char *filter)
 	if (map_list(ncon, filter, &keys) < 0)
 		return -1;
 	for (i = 0; i < keys.count; i++) {
-		s = nats_dl.kvStore_Delete(ncon->kv, keys.keys[i]);
+		s = map_delete_key(ncon, keys.keys[i]);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
 			LM_ERR("map: failed to delete '%s': %s\n", keys.keys[i],
 				NATS_ERR_TEXT(s));
@@ -1865,7 +1926,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 			LM_ERR("map_remove: group or key too long\n");
 			return -1;
 		}
-		s = nats_dl.kvStore_Delete(ncon->kv, subject);
+		s = map_delete_key(ncon, subject);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
 			LM_ERR("map_remove: delete '%s' failed: %s\n", subject,
 				NATS_ERR_TEXT(s));
@@ -1898,7 +1959,7 @@ int nats_cache_map_remove(cachedb_con *con, const str *key,
 		mkey.s = member;
 		if (map_delete(ncon, &mkey) < 0)
 			rc = -1;
-		s = nats_dl.kvStore_Delete(ncon->kv, k);
+		s = map_delete_key(ncon, k);
 		if (s != NATS_OK && s != NATS_NOT_FOUND) {
 			LM_ERR("map_remove: delete '%s' failed: %s\n", k,
 				NATS_ERR_TEXT(s));

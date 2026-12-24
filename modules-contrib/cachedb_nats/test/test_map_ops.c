@@ -173,10 +173,12 @@ static natsStatus fake_Get(kvEntry **out, kvStore *kv, const char *k)
 	*out = (kvEntry *)fe;
 	return NATS_OK;
 }
+static int n_delete, n_purge, ttl_taken;
 static natsStatus fake_Delete(kvStore *kv, const char *k)
 {
 	struct fkv *e;
 	(void)kv;
+	n_delete++;
 	if (!key_valid(k)) { bad_keys++; return NATS_INVALID_ARG; }
 	e = kv_find(k);
 	if (e) e->live = 0;
@@ -191,6 +193,43 @@ static void stream_tombstone(const char *k, int op)
 	if (e) e->live = 0;
 	stream_append(k, ++kv_rev, op);
 }
+/* the purge with a TTL, published by the module itself */
+static struct { char subj[256]; char op[8], rollup[8]; } purge;
+static natsStatus purge_result = NATS_OK;
+static jsErrCode purge_code;
+static natsStatus fake_MsgCreate(natsMsg **m, const char *subj,
+	const char *reply, const char *data, int len)
+{
+	(void)reply; (void)data; (void)len;
+	memset(&purge, 0, sizeof purge);
+	snprintf(purge.subj, sizeof purge.subj, "%s", subj);
+	*m = (natsMsg *)&purge;
+	return NATS_OK;
+}
+static natsStatus fake_HeaderSet(natsMsg *m, const char *k, const char *v)
+{
+	(void)m;
+	if (!strcmp(k, "KV-Operation"))
+		snprintf(purge.op, sizeof purge.op, "%s", v);
+	else if (!strcmp(k, "Nats-Rollup"))
+		snprintf(purge.rollup, sizeof purge.rollup, "%s", v);
+	return NATS_OK;
+}
+static natsStatus fake_PublishMsg(jsPubAck **pa, jsCtx *js, natsMsg *m,
+	jsPubOptions *o, jsErrCode *je)
+{
+	(void)pa; (void)js; (void)m;
+	n_purge++;
+	if (strncmp(purge.subj, "$KV.b2b.", 8) || strcmp(purge.op, "PURGE") ||
+			strcmp(purge.rollup, "sub"))
+		return NATS_INVALID_ARG;
+	*je = purge_code;
+	if (purge_result != NATS_OK) return purge_result;
+	ttl_taken += (int)o->MsgTTL;
+	stream_tombstone(purge.subj + 8, OP_PURGE);
+	return NATS_OK;
+}
+void cn_ut_map_ttl_retry(void);
 
 /* subject match: '*' one token, '>' one or more trailing tokens */
 static int subj_match(const char *filter, const char *key)
@@ -316,7 +355,7 @@ static natsStatus fake_HeaderGet(natsMsg *msg, const char *key, const char **v)
 }
 static void fake_MsgDestroy(natsMsg *msg)
 {
-	if (!msg) return;
+	if (!msg || msg == (natsMsg *)&purge) return;
 	n_msg_live--;
 	free(msg);
 }
@@ -707,6 +746,55 @@ void cn_ut_map_ops(void)
 		del("a.b", NULL);
 		del("a", NULL);
 		ASSERT(live_keys() == 2, "back to the two foreign keys");
+	}
+
+	diag("the marker of a removed field (map_marker_ttl):");
+	{
+		const char *pm[] = { "s:a=1", "s:b=2" };
+
+		n_delete = n_purge = 0;
+		set("M", 1, "GM", 2, pm);
+		ASSERT(del(NULL, "GM") == 0 && n_delete == 3 && n_purge == 0,
+			"no map_marker_ttl: plain deletes");
+
+		nats_dl.natsMsg_Create = fake_MsgCreate;
+		nats_dl.natsMsgHeader_Set = fake_HeaderSet;
+		nats_dl.js_PublishMsg = fake_PublishMsg;
+		nats_map_marker_ttl = 10;
+		set("M", 1, "GM", 2, pm);
+		ASSERT(del(NULL, "GM") == 0 && n_delete == 3 && n_purge == 3 &&
+			ttl_taken == 3 * 10000,
+			"each field and the membership purged, with a TTL in ms");
+		k.s = "M"; k.len = 1;
+		nats_cache_map_get(con, &k, &res);
+		ASSERT(res.count == 0, "... and the map is gone");
+		cdb_free_rows(&res);
+		set("M", 1, "GM", 2, pm);
+		ASSERT(del("M", "GM") == 0 && n_delete == 3 && n_purge == 6,
+			"a map with its group: the same");
+
+		set("M", 1, NULL, 2, pm);
+		purge_result = NATS_TIMEOUT;
+		ASSERT(del("M", NULL) == -1 && n_delete == 3 && n_purge == 8,
+			"no answer: a failure, not a refusal");
+		purge_result = NATS_ERR;
+		purge_code = 10077;
+		ASSERT(del("M", NULL) == -1 && n_delete == 3 && n_purge == 10,
+			"another error of the server: a failure, not a refusal");
+		purge_code = 10166;
+		ASSERT(del("M", NULL) == 0 && n_delete == 5 && n_purge == 11 &&
+			!kv_find("_map.M.a")->live && !kv_find("_map.M.b")->live,
+			"a TTL refused: plain deletes, and no try for each field");
+		purge_result = NATS_OK;
+		purge_code = 0;
+		set("M", 1, NULL, 2, pm);
+		ASSERT(del("M", NULL) == 0 && n_delete == 7 && n_purge == 11,
+			"... for a while");
+		cn_ut_map_ttl_retry();
+		set("M", 1, NULL, 2, pm);
+		ASSERT(del("M", NULL) == 0 && n_delete == 7 && n_purge == 13,
+			"... then with a TTL again");
+		nats_map_marker_ttl = 0;
 	}
 
 	diag("bad calls:");

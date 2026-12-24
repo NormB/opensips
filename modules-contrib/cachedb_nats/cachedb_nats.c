@@ -217,6 +217,9 @@ int   nats_expired_linger = 0;
  * (and <= the stream's max_msg_size).  <= 0 disables the guard. */
 int   nats_max_value_size = 1048576;
 
+/* life of the marker that a removed map field leaves, s; 0: for ever */
+int   nats_map_marker_ttl = 0;
+
 /* Optional FTS/search-index module binds: loading
  * cachedb_nats_fts IS the enable switch (replaces the former
  * enable_search_index modparam).  All hooks NULL / cdbn_fts_on == 0
@@ -361,6 +364,7 @@ static const param_export_t params[] = {
 	{"reap_interval",           INT_PARAM,         &nats_reap_interval},
 	{"expired_linger",          INT_PARAM,         &nats_expired_linger},
 	{"max_value_size",          INT_PARAM,         &nats_max_value_size},
+	{"map_marker_ttl",          INT_PARAM,         &nats_map_marker_ttl},
 	{"json_max_depth",          INT_PARAM|USE_FUNC_PARAM,
 		(void *)cdbn_json_set_max_depth},
 	{"json_max_bytes",          INT_PARAM|USE_FUNC_PARAM,

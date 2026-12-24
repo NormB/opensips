@@ -68,6 +68,10 @@ extern int   kv_history;
  * unless updated. */
 extern int   kv_ttl;
 
+/* map_marker_ttl modparam: life, in seconds, of the marker of a removed map
+ * field.  0 (default): for ever. */
+extern int   nats_map_marker_ttl;
+
 /* Maximum buffer size in bytes for null-terminating KV keys.
  * OpenSIPS str values are not null-terminated; the dbase layer
  * copies keys into a stack buffer of this size before passing
