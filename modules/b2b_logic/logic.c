@@ -2922,7 +2922,8 @@ str* create_top_hiding_entities(struct sip_msg* msg, b2bl_cback_f cbf,
 	if (b2bl_newtran(msg) < 0)
 		return NULL;
 
-	hash_index = core_hash(&to_uri, &from_uri, b2bl_hsize);
+	/* not from To and From: all calls of one caller would share a lock */
+	hash_index = core_hash(&msg->callid->body, &from_uri, b2bl_hsize);
 	tuple = b2bl_insert_new(msg, hash_index, params,
 				custom_hdrs, NULL, &b2bl_key, INSERTDB_FLAG, TUPLE_NO_REPL);
 	if(tuple== NULL)
@@ -3338,7 +3339,6 @@ str* b2b_process_scenario_init(struct sip_msg* msg, b2bl_cback_f cbf,
 		LM_ERR("Failed to get to or from from the message\n");
 		goto error;
 	}
-	hash_index = core_hash(&to_uri, &from_uri, b2bl_hsize);
 
 	method = msg->first_line.u.request.method;
 
@@ -3353,6 +3353,9 @@ str* b2b_process_scenario_init(struct sip_msg* msg, b2bl_cback_f cbf,
 
 	if (b2bl_newtran(msg) < 0)
 		goto error;
+
+	/* not from To and From: all calls of one caller would share a lock */
+	hash_index = core_hash(&msg->callid->body, &from_uri, b2bl_hsize);
 
 	/* create new scenario instance record */
 	tuple = b2bl_insert_new(msg, hash_index, init_params,

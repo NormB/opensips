@@ -100,12 +100,14 @@ str* _client_new(client_info_t* ci,b2b_notify_t b2b_cback,
 		return NULL;
 	}
 
-	hash_index = core_hash(&ci->from_uri, &ci->to_uri, client_hsize);
-
 	if(ci->from_tag)
 		from_tag = *ci->from_tag;
 	else
 		generate_tag(&from_tag, &ci->from_uri, ci->extra_headers);
+
+	/* not from From and To: all calls of one caller to one callee would
+	 * share a lock */
+	hash_index = core_hash(&from_tag, &ci->to_uri, client_hsize);
 
 	/* create a dummy b2b dialog structure to be inserted in the hash table*/
 	size = sizeof(b2b_dlg_t) + ci->to_uri.len + ci->from_uri.len
