@@ -32,17 +32,23 @@
  */
 
 #include <tap.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 
 #include "../../nats/nats_bind.h"
 #include "../../../sr_module.h"
+#include "../../../mi/mi.h"
+#include "../../../lib/cJSON.h"
 
 #include "cn_ut.h"
 #include "cn_ut_fake.h"
 
 int cn_ut_init_pool(void);
 int cn_ut_bucket_checks(void);
+int cn_ut_add_url_bucket(const char *name);
+void cn_ut_forget_settings(void);
+extern int kv_replicas, kv_history;
 extern int require_secure_url, require_usrloc_safe_bucket;
 
 static int n_reg;
@@ -52,7 +58,54 @@ static int f_register(const char *url, const char *mod, int rw, int mr)
 { (void)url; (void)mod; (void)rw; (void)mr; n_reg++; return 0; }
 static void f_bind_tls(const char *m) { (void)m; }
 static int f_auth(void) { return 0; }
-static int f_maxage(const char *bucket, int64_t *ns) { (void)bucket; *ns = maxage; return 0; }
+static int no_info, n_replicas, n_history;
+static char asked[128];                  /* the buckets asked for */
+static int f_info(const char *bucket, struct nats_bucket_info *i)
+{
+	snprintf(asked + strlen(asked), sizeof asked - strlen(asked), "%s,", bucket);
+	i->maxage_ns = maxage;
+	i->history = n_history;
+	i->replicas = n_replicas;
+	return no_info ? -1 : 0;
+}
+
+/* the module's own setter of an integer modparam */
+static int set_int_param(const char *name, long v)
+{
+	struct sr_module *m;
+	const param_export_t *p;
+
+	for (m = modules; m; m = m->next)
+		if (m->exports && !strcmp(m->exports->name, "cachedb_nats"))
+			for (p = m->exports->params; p && p->name; p++)
+				if (!strcmp(p->name, name) && (p->type & USE_FUNC_PARAM))
+					return ((param_func_t)p->param_pointer)(
+						INT_PARAM, (void *)v);
+	return -2;
+}
+
+/* the number @name of the MI command nats_kv_status, -1 without it */
+static int mi_status(const char *name)
+{
+	struct sr_module *m;
+	const mi_export_t *c = NULL;
+	mi_response_t *resp;
+	cJSON *item;
+	int v = -1;
+
+	for (m = modules; m; m = m->next)
+		if (m->exports && !strcmp(m->exports->name, "cachedb_nats"))
+			for (c = m->exports->mi_cmds; strcmp(c->name, "nats_kv_status"); )
+				c++;
+	resp = c ? c->recipes[0].cmd(NULL, NULL) : NULL;
+	if (!resp)
+		return -2;
+	item = cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "result"), name);
+	if (item)
+		v = item->valueint;
+	free_mi_response(resp);
+	return v;
+}
 
 static char **nats_url_param(void)
 {
@@ -103,7 +156,7 @@ void cn_ut_strict_security(void)
 	nats_api.pool_register_default = f_register;
 	nats_api.pool_bind_tls = f_bind_tls;
 	nats_api.pool_auth_configured = f_auth;
-	nats_api.pool_bucket_maxage_ns = f_maxage;
+	nats_api.pool_bucket_info = f_info;
 
 	ok(nats_url_param() != NULL, "strict_security: nats_url modparam found");
 	ok(pool(0, "nats://127.0.0.1:14222") == 0 && n_reg == 1 && strstr(cn_ut_fake_log(), "INSECURE"),
@@ -129,5 +182,50 @@ void cn_ut_strict_security(void)
 	ok(bucket(1, 3600000000000LL) == -1 && strstr(cn_ut_fake_log(), "refusing to start"),
 		"strict_security: MaxAge!=0 refused under require_usrloc_safe_bucket=1");
 	ok(bucket(1, 1) == -1, "strict_security: even 1 ns MaxAge refused under strict");
+	no_info = 1;
+	ok(bucket(0, 0) == 0 && bucket(1, 0) == -1,
+		"strict_security: a bucket that cannot be read is refused under strict only");
+	no_info = 0;
+
+	diag("MI nats_kv_status shows the bucket, not the script:");
+	n_replicas = 1;
+	n_history = 7;
+	maxage = 60000000000LL;
+	ok(mi_status("replicas") == 1 && mi_status("history") == 7 &&
+		mi_status("ttl") == 60, "kv_status: the values of the server");
+	no_info = 1;
+	ok(mi_status("replicas") == -1, "kv_status: none while it cannot be asked");
+	no_info = 0;
+
+	diag("a bucket that differs from the script:");
+	{
+		int saved_r = kv_replicas, saved_h = kv_history;
+
+		n_replicas = 1;
+		n_history = 64;
+		cn_ut_forget_settings();
+		ok(bucket(0, 0) == 0 && !strstr(cn_ut_fake_log(), "exists with"),
+			"bucket_checks: nothing set, nothing compared");
+		ok(set_int_param("kv_replicas", 0) == -1 &&
+			set_int_param("kv_history", 0) == -1 &&
+			set_int_param("kv_history", 65) == -1,
+			"bucket_checks: kv_replicas and kv_history out of range: refused");
+		ok(set_int_param("kv_replicas", 3) == 0 &&
+			set_int_param("kv_history", 64) == 0 && bucket(0, 0) == 0 &&
+			strstr(cn_ut_fake_log(), "exists with 1 replicas") &&
+			!strstr(cn_ut_fake_log(), "64 history"),
+			"bucket_checks: the setting that differs is reported");
+		asked[0] = '\0';
+		ok(cn_ut_add_url_bucket("claims") == 0 &&
+			cn_ut_add_url_bucket("claims") == 0 &&
+			cn_ut_add_url_bucket("unit_tests") == 0 &&
+			bucket(0, 3600000000000LL) == 0 &&
+			!strcmp(asked, "unit_tests,claims,") &&
+			!strstr(cn_ut_fake_log(), "'claims' has a non-zero"),
+			"bucket_checks: the bucket of a cachedb_url is checked, its age accepted");
+		cn_ut_forget_settings();
+		kv_replicas = saved_r;
+		kv_history = saved_h;
+	}
 	cn_ut_fake_end();
 }

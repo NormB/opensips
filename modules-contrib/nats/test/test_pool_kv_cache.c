@@ -72,6 +72,42 @@ static int s_missing_bucket_created(void)
 		&& nf.n_kv_create == 1;
 }
 
+static int s_expiry_marker(void)
+{
+	/* the server raises an expiry to that of the marker when the bucket
+	 * keeps a history */
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	return open_js() && nats_pool_get_kv("one", 1, 1, 0) != NULL
+		&& nf.marker_ttl == 60000000000LL
+		&& nats_pool_get_kv("many", 1, 5, 0) != NULL
+		&& nf.marker_ttl == 1000000000LL;
+}
+
+static int s_old_server(void)
+{
+	/* nats-server before 2.11: a bucket without expiry, and a warning */
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	nf.no_marker_ttl = 1;
+	return open_js() && nats_pool_get_kv("one", 1, 1, 0) != NULL
+		&& nf.n_kv_create == 1 && nf.marker_ttl == 0
+		&& strstr(nats_ut_log(), "nats kv edit one --marker-ttl 30s") != NULL
+		&& nats_pool_get_kv("many", 1, 5, 0) != NULL
+		&& strstr(nats_ut_log(), "nats kv edit many --marker-ttl 1s") != NULL;
+}
+
+static int s_bucket_info(void)
+{
+	struct nats_bucket_info info;
+
+	if (nats_pool_bucket_info("users", &info) != -1)
+		return 0;               /* no connection */
+	nf.stream.MaxAge = 5;
+	nf.stream.MaxMsgsPerSubject = 64;
+	nf.stream.Replicas = 3;
+	return open_js() && nats_pool_bucket_info("users", &info) == 0
+		&& info.maxage_ns == 5 && info.history == 64 && info.replicas == 3;
+}
+
 static int s_no_answer_not_created(void)
 {
 	nf.kv_bind_status = NATS_TIMEOUT;
@@ -182,6 +218,12 @@ void nats_ut_pool_kv_cache(void)
 		s_bound_once);
 	nats_ut_run("a bucket that does not exist is created, then cached",
 		s_missing_bucket_created);
+	nats_ut_run("a created bucket does not lengthen the expiry of a key",
+		s_expiry_marker);
+	nats_ut_run("a server without key expiry: the bucket is created, a warning",
+		s_old_server);
+	nats_ut_run("the configuration of a bucket is the server's",
+		s_bucket_info);
 	nats_ut_run("a bucket is not created because the bind got no answer",
 		s_no_answer_not_created);
 	nats_ut_run("17th bucket: its handle is destroyed and the call refused",

@@ -33,9 +33,71 @@
 #include <tap.h>
 #include <string.h>
 
+#include "../../nats/nats_bind.h"
+#include "../../../globals.h"
+#include "../cachedb_nats.h"
 #include "../cachedb_nats_url.h"
 
 #include "cn_ut.h"
+#include "cn_ut_fake.h"
+
+void cn_ut_forget_settings(void);
+
+/* a pool with the one server h1:4222, login u:p, no TLS */
+static int f_has_server(const char *ui, int ui_len, const char *h, int hl)
+{
+	if (hl != 7 || memcmp(h, "h1:4222", 7))
+		return 0;
+	return !ui || (ui_len == 3 && !memcmp(ui, "u:p", 3)) ? 1 : -1;
+}
+static int f_no_tls(void) { return 0; }
+static natsConnection *f_no_conn(void) { return NULL; }
+
+/* what opening @url logs; the first one is checked by this process */
+static const char *check(const char *url)
+{
+	cn_ut_fake_log_clear();
+	cdbn_url_check_servers(url, strlen(url));
+	return cn_ut_fake_log();
+}
+
+static void check_servers(void)
+{
+	int saved = process_no;
+	str url = str_init("nats:g://other:1/");
+	cachedb_con *con;
+	const char *log;
+
+	cn_ut_fake_begin();
+	nats_api.pool_has_server = f_has_server;
+	nats_api.pool_uses_tls = f_no_tls;
+	nats_api.pool_get = f_no_conn;
+	cn_ut_forget_settings();
+	process_no = 0;
+	ok(!*check("nats:g://other:1/"), "cdb_url_servers: not checked before the fork");
+	process_no = 1;
+	ok(!*check("nats:g://h1:4222/kv") && !*check("nats:g://u:p@h1:4222/"),
+		"cdb_url_servers: a server of the pool: no warning");
+	log = check("nats:g://u:s3cr3t@h1:4222,other:1/");
+	ok(strstr(log, "h1:4222") && strstr(log, "other credentials") &&
+		!strstr(log, "s3cr3t"),
+		"cdb_url_servers: other credentials: a warning without them");
+	ok(strstr(check("nats:g://h1:4222,other:1/"), "server other:1, which is not") != NULL,
+		"cdb_url_servers: another server: a warning");
+	ok(strstr(check("nats:g://h1:4222/?tls_domain=nats"), "asks for TLS") != NULL,
+		"cdb_url_servers: TLS that the pool does not use: a warning");
+	cn_ut_fake_log_clear();
+	con = nats_cachedb_init(&url);
+	ok(con && strstr(cn_ut_fake_log(), "server other:1, which is not"),
+		"cdb_url_servers: opening a connection checks its URL");
+	if (con)
+		nats_cachedb_destroy(con);
+	process_no = 2;
+	ok(!*check("nats:g://other:1/"), "cdb_url_servers: one process warns");
+	process_no = saved;
+	cn_ut_forget_settings();
+	cn_ut_fake_end();
+}
 
 /* What follows the URL in its buffer: another host and a TLS option, so a
  * parser reading past url_len returns something else (no ASan here). */
@@ -86,12 +148,15 @@ void cn_ut_cdb_url_servers(void)
 		"tls://h1:4222,tls://h2:4223", 0);
 	expect("nats:loc://user:pw@h1:4222/kv?tls_domain=nats",
 		"tls://user:pw@h1:4222", 0);
-	expect("nats:loc://h1:4222/?foo=bar&tls_domain=nats", "tls://h1:4222", 0);
-	expect("nats:loc://h1:4222/?tls_domain=nats&foo=bar", "tls://h1:4222", 0);
+	expect("nats:loc://h1:4222/?tls_domain=nats&", "tls://h1:4222", 0);
+	expect("nats:loc://h1:4222/?", "nats://h1:4222", 0);
 	expect("nats:loc://h1:4222/?tls_domain=redis", NULL, CDBN_URL_TLS_DOMAIN);
 	expect("nats:loc://h1:4222/?tls_domain=", NULL, CDBN_URL_TLS_DOMAIN);
 	expect("nats:loc://h1:4222/?tls_domain=natsx", NULL, CDBN_URL_TLS_DOMAIN);
-	expect("nats:loc://h1:4222/?foo=bar", "nats://h1:4222", 0);
+	/* a mistyped option would mean no TLS */
+	expect("nats:loc://h1:4222/?tls_domian=nats", NULL, CDBN_URL_OPTION);
+	expect("nats:loc://h1:4222/?foo=bar&tls_domain=nats", NULL, CDBN_URL_OPTION);
+	expect("nats:loc://h1:4222/?tls_domain=nats&foo", NULL, CDBN_URL_OPTION);
 
 	diag("unusable URLs:");
 	expect("", NULL, CDBN_URL_BAD);
@@ -120,4 +185,7 @@ void cn_ut_cdb_url_servers(void)
 		int rc = cdbn_url_to_servers("nats:loc://h\0x:4222/", 20, out, sizeof out);
 		ok(rc == CDBN_URL_BAD, "cdb_url_servers: embedded NUL refused (rc=%d)", rc);
 	}
+
+	diag("the servers of the pool are the ones used:");
+	check_servers();
 }

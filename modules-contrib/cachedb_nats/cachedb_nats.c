@@ -249,11 +249,9 @@ int cdbn_fts_on = 0;
  * explicit value wins, whatever the module load order.  See
  * modules-contrib/nats/README.md "How the modules share a connection".
  *
- * Defaults match the previously-hardcoded values so a deployment
- * that doesn't touch the modparams sees exactly the same behaviour
- * as before this commit. */
-int   nats_cdb_reconnect_wait_ms = 2000;
-int   nats_cdb_max_reconnect     = 60;
+ * 0: not set, the pool's default (2000 ms, 60) */
+int   nats_cdb_reconnect_wait_ms = 0;
+int   nats_cdb_max_reconnect     = 0;
 
 /* KV watcher patterns -- built via repeated modparam("kv_watch", "pattern")
  * calls.  When empty (no kv_watch configured), the watcher watches all keys.
@@ -271,6 +269,42 @@ int kv_watch_count = 0;
 #define CDBN_BOOT_DEFERRED  2
 static int *cdbn_boot_state;
 
+/* The process that checks the servers of the cachedb_urls (SHM; 0: none
+ * yet): each process opens them, one warns. */
+static int *cdbn_url_checker;
+
+/* the buckets named by this module's own cachedb_urls, without kv_bucket */
+struct cdbn_bucket {
+	struct cdbn_bucket *next;
+	char name[CDBN_BUCKET_MAX + 1];
+};
+static struct cdbn_bucket *cdbn_url_buckets;
+
+/* set in the script, so to be compared with an existing bucket */
+static int kv_replicas_set, kv_history_set;
+
+static int set_kv_replicas(unsigned int type, void *val)
+{
+	kv_replicas = (int)(long)val;
+	if (kv_replicas < 1) {
+		LM_ERR("kv_replicas: %d is below 1\n", kv_replicas);
+		return -1;
+	}
+	kv_replicas_set = 1;
+	return 0;
+}
+
+static int set_kv_history(unsigned int type, void *val)
+{
+	kv_history = (int)(long)val;
+	if (kv_history < 1 || kv_history > 64) {
+		LM_ERR("kv_history: %d is not in 1..64\n", kv_history);
+		return -1;
+	}
+	kv_history_set = 1;
+	return 0;
+}
+
 static int set_connection(unsigned int type, void *val)
 {
 	return cachedb_store_url(&nats_cdb_urls, (char *)val);
@@ -283,6 +317,12 @@ static int set_watch_pattern(unsigned int type, void *val)
 
 	if (!pattern || !*pattern) {
 		LM_ERR("empty kv_watch pattern\n");
+		return -1;
+	}
+	if (!cdbn_watch_pattern_ok(pattern)) {
+		LM_ERR("kv_watch pattern '%s' matches no key: '*' must stand for a "
+			"whole part between dots, '>' for all the last parts, and no "
+			"part may be empty\n", pattern);
 		return -1;
 	}
 
@@ -318,8 +358,8 @@ static const param_export_t params[] = {
 	{"cachedb_url",    STR_PARAM|USE_FUNC_PARAM, (void *)&set_connection},
 	{"nats_url",       STR_PARAM,                 &nats_url},
 	{"kv_bucket",      STR_PARAM,                 &kv_bucket},
-	{"kv_replicas",    INT_PARAM,                 &kv_replicas},
-	{"kv_history",     INT_PARAM,                 &kv_history},
+	{"kv_replicas",    INT_PARAM|USE_FUNC_PARAM,  (void *)&set_kv_replicas},
+	{"kv_history",     INT_PARAM|USE_FUNC_PARAM,  (void *)&set_kv_history},
 	{"kv_ttl",         INT_PARAM,                 &kv_ttl},
 	{"require_secure_url",  INT_PARAM,            &require_secure_url},
 	{"require_usrloc_safe_bucket", INT_PARAM,     &require_usrloc_safe_bucket},
@@ -572,6 +612,28 @@ static int nats_url_insecure(const char *url)
  * callbacks assume a registered pool config), services last (timers /
  * procs / events reference everything above). */
 
+/* Remember the bucket of a cachedb_url for cdbn_bucket_checks(). */
+static int cdbn_add_url_bucket(const char *name, int len)
+{
+	struct cdbn_bucket *b;
+
+	if (len == (int)strlen(kv_bucket) && !memcmp(name, kv_bucket, len))
+		return 0;
+	for (b = cdbn_url_buckets; b; b = b->next)
+		if (len == (int)strlen(b->name) && !memcmp(name, b->name, len))
+			return 0;
+	b = pkg_malloc(sizeof *b);
+	if (!b) {
+		LM_ERR("no more pkg memory\n");
+		return -1;
+	}
+	memcpy(b->name, name, len);
+	b->name[len] = '\0';
+	b->next = cdbn_url_buckets;
+	cdbn_url_buckets = b;
+	return 0;
+}
+
 /* Phase 1: validate operator parameters -- fail closed at boot. */
 static int init_check_params(void)
 {
@@ -604,23 +666,38 @@ static int init_check_params(void)
 		       nats_expired_linger);
 		return -1;
 	}
+	if (nats_cas_retries < 1) {
+		LM_ERR("cas_retries: %d is below 1\n", nats_cas_retries);
+		return -1;
+	}
+	if (nats_map_marker_ttl < 0) {
+		LM_ERR("map_marker_ttl: %d is negative (0: the marker of a removed "
+			"map field stays)\n", nats_map_marker_ttl);
+		return -1;
+	}
+	if (index_resync_interval_secs < 0) {
+		LM_ERR("index_resync_interval_secs: %d is negative (0: off)\n",
+			index_resync_interval_secs);
+		return -1;
+	}
 
 	/* the bucket each cachedb_url names: refuse a bad one here, not in
 	 * child_init.  Nothing of the URL is printed: it may hold credentials. */
 	{
 		struct cachedb_url *it;
 		const char *b;
-		int bl, n = 0;
+		int bl, rc, n = 0;
 
-		for (it = nats_cdb_urls; it; it = it->next, n++)
-			if (cdbn_url_bucket(it->url.s, it->url.len, &b, &bl) ==
-					CDBN_URL_BUCKET) {
-				LM_ERR("cachedb_url #%d: the bucket (the path after the "
-					"hosts) must be 1 to %d characters of A-Z a-z 0-9 "
-					"_ -\n",
-					n + 1, CDBN_BUCKET_MAX);
+		for (it = nats_cdb_urls; it; it = it->next) {
+			n++;
+			rc = cdbn_url_bucket(it->url.s, it->url.len, &b, &bl);
+			if (rc < 0) {
+				LM_ERR("cachedb_url #%d: %s\n", n, cdbn_url_error(rc));
 				return -1;
 			}
+			if (bl && cdbn_add_url_bucket(b, bl) < 0)
+				return -1;
+		}
 	}
 	return 0;
 }
@@ -662,17 +739,10 @@ static int init_pool(void)
 			int rc = cdbn_url_to_servers(nats_cdb_urls->url.s,
 				nats_cdb_urls->url.len, url_buf, sizeof(url_buf));
 
-			if (rc == CDBN_URL_TLS_DOMAIN) {
-				LM_ERR("cachedb_url: tls_domain must be \"%s\", the "
-					"tls_mgm client domain all NATS modules take "
-					"their TLS settings from\n", CDBN_TLS_DOMAIN);
-				return -1;
-			}
 			if (rc < 0) {
 				LM_ERR("cachedb_url: cannot derive the NATS servers "
-					"(expected nats:group://[user:pass@]host:port"
-					"[,host:port...]/[?tls_domain=%s]); set nats_url "
-					"or fix cachedb_url\n", CDBN_TLS_DOMAIN);
+					"(%s); set nats_url or fix cachedb_url\n",
+					cdbn_url_error(rc));
 				return -1;
 			}
 			url_to_use = url_buf;
@@ -768,6 +838,20 @@ static int init_engine(void)
 	return 0;
 }
 
+/* Settings of the search index that have no effect as things are. */
+static void check_index_params(void)
+{
+	if (!cdbn_fts_on && index_resync_interval_secs > 0)
+		LM_WARN("index_resync_interval_secs=%d has no effect: "
+			"cachedb_nats_fts is not loaded\n",
+			index_resync_interval_secs);
+	if (cdbn_fts_on && kv_watch_count == 0 &&
+			index_resync_interval_secs == 0)
+		LM_WARN("no kv_watch pattern and no index_resync_interval_secs: "
+			"the search index does not learn of what other nodes write, "
+			"and index_resync_on_reconnect has no effect\n");
+}
+
 /* Phase 4: optional FTS bind, dedicated procs (reaper always; +watcher
  * when kv_watch is set) hosting the reap/resync passes,
  * E_NATS_KV_CHANGE registration. */
@@ -791,6 +875,8 @@ static int init_services(void)
 				"bucket for others\n");
 		}
 	}
+
+	check_index_params();
 
 	/* Periodic index resync: optional belt-and-braces rebuild for
 	 * deployments that want a hard upper bound on index staleness.
@@ -874,13 +960,19 @@ static int mod_init(void)
 		return -1;
 	}
 	*cdbn_boot_state = CDBN_BOOT_PENDING;
+	cdbn_url_checker = shm_malloc(sizeof(*cdbn_url_checker));
+	if (!cdbn_url_checker) {
+		LM_ERR("no more shm memory\n");
+		return -1;
+	}
+	*cdbn_url_checker = 0;
 
 	if (init_check_params() < 0 || init_pool() < 0 ||
 	    init_engine() < 0 || init_services() < 0)
 		return -1;
 
-	LM_INFO("cachedb_nats: bucket=%s replicas=%d history=%d ttl=%d\n",
-		kv_bucket, kv_replicas, kv_history, kv_ttl);
+	LM_INFO("cachedb_nats: bucket=%s; if it has to be created: replicas=%d "
+		"history=%d ttl=%d\n", kv_bucket, kv_replicas, kv_history, kv_ttl);
 
 	return 0;
 }
@@ -930,12 +1022,69 @@ static int cdbn_open_connections(void)
 	return 0;
 }
 
-/* Checks of the bound bucket, once (rank 1 at startup, or the reaper
- * process once NATS is up).  Returns -1 if require_usrloc_safe_bucket=1
- * must refuse the bucket. */
-static int cdbn_bucket_checks(void)
+void cdbn_url_check_servers(const char *url, int url_len)
 {
-	int64_t maxage_ns = 0;
+	struct cdbn_url_parts p;
+	const char *h, *he, *end;
+	int rc;
+
+	/* not in mod_init: more modules may register servers */
+	if (process_no == 0 || cdbn_url_parts(url, url_len, &p) < 0)
+		return;
+	rc = __sync_val_compare_and_swap(cdbn_url_checker, 0, process_no);
+	if (rc != 0 && rc != process_no)
+		return;
+
+	if (p.tls && !nats_pool_uses_tls())
+		LM_WARN("a cachedb_url asks for TLS (tls_domain=%s), but the "
+			"connection of the NATS modules has none: use tls:// in "
+			"nats_url\n", CDBN_TLS_DOMAIN);
+	end = p.hosts + p.hosts_len;
+	for (h = p.hosts; h < end; h = he + 1) {
+		he = memchr(h, ',', end - h);
+		if (!he)
+			he = end;
+		rc = nats_pool_has_server(p.userinfo, p.userinfo_len, h, he - h);
+		if (rc == 1)
+			continue;
+		LM_WARN("a cachedb_url names the server %.*s, %s: its data goes "
+			"through the one connection of the NATS modules (nats_url)\n",
+			(int)(he - h), h, rc == 0 ? "which is not configured for the "
+			"NATS modules" : "with other credentials than configured for "
+			"the NATS modules");
+		return;
+	}
+}
+
+/* An existing bucket keeps its configuration: say so where the script asks
+ * for another one. */
+static void cdbn_bucket_differs(const char *bucket, const char *what,
+	int is_set, int want, int64_t have)
+{
+	if (is_set && have != want)
+		LM_WARN("cachedb_nats: bucket '%s' exists with %lld %s; kv_%s=%d "
+			"applies only to a bucket that this module creates\n", bucket,
+			(long long)have, what, what, want);
+}
+
+/* The checks of one bucket.  -1: refused. */
+static int cdbn_bucket_check(const char *bucket, int from_url)
+{
+	struct nats_bucket_info info;
+
+	if (nats_pool_bucket_info(bucket, &info) != 0) {
+		/* the pool has warned */
+		if (!require_usrloc_safe_bucket)
+			return 0;
+		LM_ERR("cachedb_nats: the configuration of bucket '%s' cannot "
+			"be read and require_usrloc_safe_bucket=1 -- refusing to "
+			"start\n", bucket);
+		return -1;
+	}
+	cdbn_bucket_differs(bucket, "replicas", kv_replicas_set, kv_replicas,
+		info.replicas);
+	cdbn_bucket_differs(bucket, "history", kv_history_set, kv_history,
+		info.history);
 
 	/* A PRE-EXISTING bucket may already carry a non-zero
 	 * backing-stream MaxAge (older deployment / another tool).  The kv_ttl
@@ -945,29 +1094,48 @@ static int cdbn_bucket_checks(void)
 	 * remediation -- the documented migration policy, never a silent expiry.
 	 * WARN (not refuse) by default so a generic cachedb_nats TTL-cache user
 	 * is not broken; require_usrloc_safe_bucket=1 makes it fail closed --
-	 * a usrloc deployment must recreate the bucket with MaxAge=0. */
-	if (nats_pool_bucket_maxage_ns(kv_bucket, &maxage_ns) == 0 &&
-			cdbn_kv_legacy_bucket_maxage_warn(maxage_ns)) {
-		if (require_usrloc_safe_bucket) {
+	 * a usrloc deployment must recreate the bucket with MaxAge=0.
+	 * The bucket of a URL often is no usrloc one, and may want its age. */
+	if (from_url && !require_usrloc_safe_bucket)
+		return 0;
+	if (cdbn_kv_legacy_bucket_maxage_warn(info.maxage_ns)) {
+		if (require_usrloc_safe_bucket && !from_url) {
 			LM_ERR("cachedb_nats: bound bucket '%s' has a non-zero "
 				"backing-stream MaxAge (%lld ns) and "
 				"require_usrloc_safe_bucket=1 -- refusing to start "
 				"(it would SILENTLY EXPIRE permanent contacts). "
 				"Recreate the bucket with MaxAge=0 (kv_ttl=0) and "
 				"migrate.\n",
-				kv_bucket, (long long)maxage_ns);
+				bucket, (long long)info.maxage_ns);
 			return -1;
 		}
 		LM_WARN("cachedb_nats: bound bucket '%s' has a non-zero backing-stream "
 			"MaxAge (%lld ns) -- it will SILENTLY EXPIRE ALL keys including "
 			"PERMANENT contacts (expires==0). If this bucket backs usrloc, "
 			"recreate it with MaxAge=0 (kv_ttl=0) and migrate.\n",
-			kv_bucket, (long long)maxage_ns);
+			bucket, (long long)info.maxage_ns);
 	}
 	/* Reaper-only expiry: a history-keeping bucket is fine
 	 * for nats_kv_history() consumers; no per-message TTL exists to
 	 * misbehave on it, so nothing to surface beyond the MaxAge
 	 * check above. */
+	return 0;
+}
+
+/* Checks of the buckets, once (rank 1 at startup, or the reaper process
+ * once NATS is up).  Returns -1 if require_usrloc_safe_bucket=1 must refuse
+ * kv_bucket. */
+static int cdbn_bucket_checks(void)
+{
+	struct cdbn_bucket *b;
+
+	if (cdbn_bucket_check(kv_bucket, 0) < 0)
+		return -1;
+	for (b = cdbn_url_buckets; b; b = b->next)
+		/* the first use creates it */
+		if (nats_pool_get_kv(b->name, kv_replicas, kv_history,
+				(int64_t)kv_ttl) && cdbn_bucket_check(b->name, 1) < 0)
+			return -1;
 	return 0;
 }
 
@@ -979,9 +1147,19 @@ static int cdbn_bucket_checks(void)
  * bucket.  The reaper is the single process that runs it (one instance).
  */
 #ifdef UNIT_TESTS
-/* mod_init's URL policy and bucket checks, for the unit tests */
+/* steps of mod_init and child_init, for the unit tests */
 int cn_ut_init_pool(void) { return init_pool(); }
 int cn_ut_bucket_checks(void) { return cdbn_bucket_checks(); }
+int cn_ut_check_params(void) { return init_check_params(); }
+void cn_ut_check_index_params(void) { check_index_params(); }
+int cn_ut_add_url_bucket(const char *name)
+{ return cdbn_add_url_bucket(name, strlen(name)); }
+void cn_ut_forget_settings(void)
+{
+	cdbn_url_buckets = NULL;
+	kv_replicas_set = kv_history_set = 0;
+	*cdbn_url_checker = 0;
+}
 #endif
 
 void nats_cdb_deferred_boot_checks(void)
@@ -1176,8 +1354,9 @@ static int w_nats_kv_revision_wrap(struct sip_msg *msg, str *bucket, str *key,
 /**
  * mi_nats_kv_status() -- MI handler for "nats_kv_status".
  *
- * Returns a JSON object with the KV bucket configuration (name, replicas,
- * history depth, TTL) and the current NATS connection state.
+ * Returns a JSON object with the KV bucket configuration (name, and as the
+ * server has them: replicas, history depth, maximum age; left out while it
+ * cannot be asked) and the current NATS connection state.
  *
  * @param params    MI parameters (unused).
  * @param async_hdl MI async handler (unused).
@@ -1188,6 +1367,7 @@ static mi_response_t *mi_nats_kv_status(const mi_params_t *params,
 {
 	mi_response_t *resp;
 	mi_item_t *resp_obj;
+	struct nats_bucket_info info;
 
 	resp = init_mi_result_object(&resp_obj);
 	if (!resp)
@@ -1197,13 +1377,14 @@ static mi_response_t *mi_nats_kv_status(const mi_params_t *params,
 			kv_bucket, strlen(kv_bucket)) < 0)
 		goto error;
 
-	if (add_mi_number(resp_obj, MI_SSTR("replicas"), kv_replicas) < 0)
-		goto error;
-
-	if (add_mi_number(resp_obj, MI_SSTR("history"), kv_history) < 0)
-		goto error;
-
-	if (add_mi_number(resp_obj, MI_SSTR("ttl"), kv_ttl) < 0)
+	if (nats_pool_is_connected() &&
+			nats_pool_bucket_info(kv_bucket, &info) == 0 &&
+			(add_mi_number(resp_obj, MI_SSTR("replicas"),
+				info.replicas) < 0 ||
+			 add_mi_number(resp_obj, MI_SSTR("history"),
+				info.history) < 0 ||
+			 add_mi_number(resp_obj, MI_SSTR("ttl"),
+				info.maxage_ns / 1000000000LL) < 0))
 		goto error;
 
 	if (add_mi_string_fmt(resp_obj, MI_SSTR("connected"), "%s",

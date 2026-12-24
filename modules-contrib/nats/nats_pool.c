@@ -2121,55 +2121,30 @@ jsCtx *nats_pool_get_js(void)
  * The KV cache is process-local.  The _kv_stale flag is set by the
  * reconnect callback (nats.c thread) and consumed here via atomic_exchange.
  */
-/* Read the bound bucket's backing-stream MaxAge (ns). */
-int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns)
+/* See nats_pool.h. */
+int nats_pool_bucket_info(const char *bucket, struct nats_bucket_info *out)
 {
 	char stream[160];
 	jsStreamInfo *si = NULL;
 	jsErrCode jerr = 0;
 	natsStatus s;
 
-	if (!_js || !bucket || !out_ns)
+	if (!bucket || !out || !atomic_load(&_connected) || !nats_pool_get_js())
 		return -1;
 	snprintf(stream, sizeof(stream), "KV_%s", bucket);
 
 	s = nats_dl.js_GetStreamInfo(&si, _js, stream, NULL, &jerr);
 	if (s != NATS_OK || !si || !si->Config) {
 		LM_WARN("NATS pool: GetStreamInfo(%s) failed (%s, jerr=%d); cannot "
-			"read bucket MaxAge\n", stream, nats_dl.natsStatus_GetText(s), jerr);
-		if (si)
-			nats_dl.jsStreamInfo_Destroy(si);
-		return -1;
-	}
-	*out_ns = (int64_t)si->Config->MaxAge;
-	nats_dl.jsStreamInfo_Destroy(si);
-	return 0;
-}
-
-/* read the bound bucket's backing-stream MaxMsgsPerSubject
- * (the KV history depth) for the module's startup surfacing.  Mirrors
- * nats_pool_bucket_maxage_ns.  0 = ok (*out_mmps filled), -1 = unavailable. */
-int nats_pool_bucket_mmps(const char *bucket, int64_t *out_mmps)
-{
-	char stream[160];
-	jsStreamInfo *si = NULL;
-	jsErrCode jerr = 0;
-	natsStatus s;
-
-	if (!_js || !bucket || !out_mmps)
-		return -1;
-	snprintf(stream, sizeof(stream), "KV_%s", bucket);
-
-	s = nats_dl.js_GetStreamInfo(&si, _js, stream, NULL, &jerr);
-	if (s != NATS_OK || !si || !si->Config) {
-		LM_WARN("NATS pool: GetStreamInfo(%s) failed (%s, jerr=%d); cannot "
-			"read bucket MaxMsgsPerSubject\n", stream,
+			"read the configuration of the bucket\n", stream,
 			nats_dl.natsStatus_GetText(s), jerr);
 		if (si)
 			nats_dl.jsStreamInfo_Destroy(si);
 		return -1;
 	}
-	*out_mmps = (int64_t)si->Config->MaxMsgsPerSubject;
+	out->maxage_ns = si->Config->MaxAge;
+	out->history = si->Config->MaxMsgsPerSubject;
+	out->replicas = si->Config->Replicas;
 	nats_dl.jsStreamInfo_Destroy(si);
 	return 0;
 }

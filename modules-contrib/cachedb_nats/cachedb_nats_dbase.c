@@ -132,13 +132,10 @@ static int cdbn_stage_bucket(const char *url, int len)
 
 	init_bucket_len = 0;
 	rc = cdbn_url_bucket(url, len, &b, &bl);
-	if (rc == CDBN_URL_BUCKET)
-		LM_ERR("cachedb_url: the bucket (the path after the hosts) must be "
-			"1 to %d characters of A-Z a-z 0-9 _ -\n", CDBN_BUCKET_MAX);
-	else if (rc < 0)
-		LM_ERR("cachedb_url is not a usable NATS URL\n");
-	if (rc < 0)
+	if (rc < 0) {
+		LM_ERR("cachedb_url: %s\n", cdbn_url_error(rc));
 		return -1;
+	}
 	if (bl)
 		memcpy(init_bucket, b, bl);
 	init_bucket_len = bl;
@@ -325,6 +322,7 @@ cachedb_con *nats_cachedb_init(str *url)
 
 	if (cdbn_stage_bucket(url->s, url->len) < 0)
 		return NULL;
+	cdbn_url_check_servers(url->s, url->len);
 	con = cachedb_do_init(url, (void *)nats_new_connection);
 	init_bucket_len = 0;
 	return con;

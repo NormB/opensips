@@ -110,6 +110,69 @@ static int url_split(const char *url, int url_len, const char **auth,
 	return 0;
 }
 
+#define STR_(x) #x
+#define XSTR(x) STR_(x)
+
+const char *cdbn_url_error(int rc)
+{
+	switch (rc) {
+	case CDBN_URL_TLS_DOMAIN:
+		return "tls_domain must be \"" CDBN_TLS_DOMAIN "\", the tls_mgm "
+			"client domain all NATS modules take their TLS settings from";
+	case CDBN_URL_BUCKET:
+		return "the bucket (the path after the hosts) must be 1 to "
+			XSTR(CDBN_BUCKET_MAX) " characters of A-Z a-z 0-9 _ -";
+	case CDBN_URL_OPTION:
+		return "the only option after the '?' is tls_domain="
+			CDBN_TLS_DOMAIN;
+	}
+	return "expected nats:group://[user:pass@]host:port[,host:port...]/"
+		"[bucket][?tls_domain=" CDBN_TLS_DOMAIN "]";
+}
+
+/* The '&'-separated options in ["?opts", end): only tls_domain=nats is known,
+ * an empty one is skipped.  Returns 1 with it, 0 without, or an error. */
+static int url_options(const char *opt, const char *end)
+{
+	static const char key[] = "tls_domain=";
+	const int kl = sizeof(key) - 1;
+	int tls = 0;
+
+	if (opt < end)
+		opt++;
+	while (opt < end) {
+		const char *oe = memchr(opt, '&', end - opt);
+		int ol = (oe ? oe : end) - opt;
+
+		if (ol >= kl && !memcmp(opt, key, kl)) {
+			if (ol - kl != (int)strlen(CDBN_TLS_DOMAIN) ||
+					memcmp(opt + kl, CDBN_TLS_DOMAIN, ol - kl))
+				return CDBN_URL_TLS_DOMAIN;
+			tls = 1;
+		} else if (ol > 0) {
+			return CDBN_URL_OPTION;
+		}
+		opt += ol + 1;
+	}
+	return tls;
+}
+
+int cdbn_url_parts(const char *url, int url_len, struct cdbn_url_parts *p)
+{
+	const char *auth, *at, *limit, *hosts, *hosts_end;
+
+	if (url_split(url, url_len, &auth, &at, &limit, &hosts, &hosts_end) < 0)
+		return CDBN_URL_BAD;
+	p->tls = url_options(limit, url + url_len);
+	if (p->tls < 0)
+		return p->tls;
+	p->userinfo = at ? auth : NULL;
+	p->userinfo_len = at ? at - auth : 0;
+	p->hosts = hosts;
+	p->hosts_len = hosts_end - hosts;
+	return 0;
+}
+
 int cdbn_url_bucket(const char *url, int url_len, const char **bucket,
 		int *bucket_len)
 {
@@ -119,6 +182,9 @@ int cdbn_url_bucket(const char *url, int url_len, const char **bucket,
 	if (!bucket || !bucket_len ||
 			url_split(url, url_len, &auth, &at, &limit, &hosts, &hosts_end) < 0)
 		return CDBN_URL_BAD;
+	n = url_options(limit, url + url_len);
+	if (n < 0)
+		return n;
 
 	*bucket = NULL;
 	*bucket_len = 0;
@@ -140,46 +206,31 @@ int cdbn_url_bucket(const char *url, int url_len, const char **bucket,
 
 int cdbn_url_to_servers(const char *url, int url_len, char *out, int out_size)
 {
-	const char *end, *auth, *limit, *at, *hosts, *hosts_end;
-	const char *opt, *c;
-	int tls = 0, pos = 0, cred_len = 0;
+	struct cdbn_url_parts p;
+	const char *hosts_end, *c;
+	int rc, pos = 0;
 
-	if (!out || out_size <= 0 ||
-			url_split(url, url_len, &auth, &at, &limit, &hosts, &hosts_end) < 0)
+	if (!out || out_size <= 0)
 		return CDBN_URL_BAD;
-	end = url + url_len;
-
-	/* "?opts" after the authority; options are '&'-separated */
-	if (limit < end) {
-		for (opt = limit + 1; opt < end; ) {
-			const char *oe = memchr(opt, '&', end - opt);
-			int ol = (oe ? oe : end) - opt;
-			static const char key[] = "tls_domain=";
-			int kl = sizeof(key) - 1;
-
-			if (ol >= kl && !memcmp(opt, key, kl)) {
-				if (ol - kl != (int)strlen(CDBN_TLS_DOMAIN) ||
-						memcmp(opt + kl, CDBN_TLS_DOMAIN, ol - kl))
-					return CDBN_URL_TLS_DOMAIN;
-				tls = 1;
-			}
-			opt += ol + 1;
-		}
-	}
-	if (at)
-		cred_len = at - auth + 1;
+	rc = cdbn_url_parts(url, url_len, &p);
+	if (rc < 0)
+		return rc;
+	hosts_end = p.hosts + p.hosts_len;
 
 	/* one scheme://[cred@]host per comma-separated host */
-	for (c = hosts; c <= hosts_end; ) {
+	for (c = p.hosts; c <= hosts_end; ) {
 		const char *he = memchr(c, ',', hosts_end - c);
 		int hl = (he ? he : hosts_end) - c;
 
 		if (!url_host_ok(c, hl))
 			return CDBN_URL_BAD;
 		if ((pos && url_put(out, out_size, &pos, ",", 1) < 0) ||
-		    url_put(out, out_size, &pos, tls ? "tls://" : "nats://",
-				tls ? 6 : 7) < 0 ||
-		    url_put(out, out_size, &pos, auth, cred_len) < 0 ||
+		    url_put(out, out_size, &pos, p.tls ? "tls://" : "nats://",
+				p.tls ? 6 : 7) < 0 ||
+		    (p.userinfo &&
+				(url_put(out, out_size, &pos, p.userinfo,
+					p.userinfo_len) < 0 ||
+				 url_put(out, out_size, &pos, "@", 1) < 0)) ||
 		    url_put(out, out_size, &pos, c, hl) < 0)
 			return CDBN_URL_BAD;
 		if (!he)

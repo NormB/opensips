@@ -183,6 +183,17 @@ static int s_reconnect_negative_refused(void)
 		&& nats_pool_register("nats://h1:1", "test", 0, -1) == -1;
 }
 
+static int s_has_server(void)
+{
+	return reg("nats://a:x@h1,nats://h2:4223", "test") == 0
+		&& nats_pool_has_server(NULL, 0, "H1:4222", 7) == 1
+		&& nats_pool_has_server("a:x", 3, "h1", 2) == 1
+		&& nats_pool_has_server("a:y", 3, "h1", 2) == -1
+		&& nats_pool_has_server(NULL, 0, "h2", 2) == 0
+		&& nats_pool_has_server(NULL, 0, "h3", 2) == 0
+		&& !nats_pool_uses_tls();
+}
+
 static int s_sixteen_fit(void)
 {
 	return reg(hosts(1, MAX_SERVERS), "test") == 0
@@ -256,6 +267,7 @@ void nats_ut_pool_merge(void)
 		s_reconnect_values_differ);
 	nats_ut_run("negative reconnect values: refused",
 		s_reconnect_negative_refused);
+	nats_ut_run("which servers the pool uses", s_has_server);
 	nats_ut_run("16 servers fit", s_sixteen_fit);
 	nats_ut_run("first registration with 17 servers: refused, nothing kept",
 		s_first_registration_overflow_refused);

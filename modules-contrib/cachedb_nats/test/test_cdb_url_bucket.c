@@ -102,7 +102,7 @@ void cn_ut_cdb_url_bucket(void)
 	expect("nats:g://h:4222/kv", "kv", 0);
 	expect("nats:g://h:4222/My_bucket-2?tls_domain=nats", "My_bucket-2", 0);
 	expect("nats:g://h1:4222,h2:4223,h3:4224/kv", "kv", 0);
-	expect("nats:g://[::1]:4222,[fe80::1]:4223/kv?x=y", "kv", 0);
+	expect("nats:g://[::1]:4222,[fe80::1]:4223/kv?", "kv", 0);
 	expect("nats:g://[::1]:4222/", "", 0);
 
 	diag("a '/' or '@' in the userinfo is not the path:");
@@ -139,6 +139,11 @@ void cn_ut_cdb_url_bucket(void)
 	expect("nats:g://h:4222/a*", NULL, CDBN_URL_BUCKET);
 	expect("nats:g://h:4222//", NULL, CDBN_URL_BUCKET);
 	expect("nats:g://svc:pa/ss@h:4222/a.b", NULL, CDBN_URL_BUCKET);
+
+	diag("so are options other than tls_domain=nats:");
+	expect("nats:g://h:4222/kv?x=y", NULL, CDBN_URL_OPTION);
+	expect("nats:g://h:4222/?tls_domian=nats", NULL, CDBN_URL_OPTION);
+	expect("nats:g://h:4222/kv?tls_domain=other", NULL, CDBN_URL_TLS_DOMAIN);
 
 	diag("127 bytes yes, 128 no:");
 	memset(name, 'b', 127);

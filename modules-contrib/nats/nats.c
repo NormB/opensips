@@ -200,8 +200,9 @@ static int load_nats(struct nats_binds *b)
 	b->pool_should_init = nats_pool_should_init;
 	b->pool_get_server_info = nats_pool_get_server_info;
 	b->pool_set_pub_ack_cb = nats_pool_set_pub_ack_cb;
-	b->pool_bucket_maxage_ns = nats_pool_bucket_maxage_ns;
-	b->pool_bucket_mmps = nats_pool_bucket_mmps;
+	b->pool_bucket_info = nats_pool_bucket_info;
+	b->pool_has_server = nats_pool_has_server;
+	b->pool_uses_tls = nats_pool_uses_tls;
 	b->pool_auth_configured = nats_pool_auth_configured;
 
 	b->js_ack_timeout_ms = &nats_pool_js_ack_timeout_ms;

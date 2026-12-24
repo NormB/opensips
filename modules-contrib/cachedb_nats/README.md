@@ -889,6 +889,14 @@ removed by hand.
 before, it overwrote the key without a check.  A negative revision is an error.
 - `cache_raw_query` refuses words that a command does not take, such as a
 pattern after `KV KEYS`, which was ignored.
+- OpenSIPS does not start any more with some settings that were ignored or
+replaced without a word: an option other than `tls_domain=nats` in a
+[cachedb_url](#cachedb_url-string), a [kv_watch](#kv_watch-string) pattern
+that matches no key, [cas_retries](#cas_retries-integer) below 1, a negative
+*map_marker_ttl*, *index_resync_interval_secs*, *reconnect_wait_ms* or
+*max_reconnect*, a NATS server URL with another scheme than those of the
+[nats module](../nats/README.md), one server with two different credentials,
+and a password without a user.
 
 
 ### Limitations
@@ -900,10 +908,11 @@ reaper, up to [reap_interval](#reap_interval-integer) +
 expiry time.
 - **Bucket settings apply only when the module creates the bucket.**
 [kv_replicas](#kv_replicas-integer), [kv_history](#kv_history-integer)
-and [kv_ttl](#kv_ttl-integer) are ignored for an existing
-bucket.  An existing bucket with a maximum age only produces a warning,
-unless [require_usrloc_safe_bucket](#require_usrloc_safe_bucket-integer)
-is set.
+and [kv_ttl](#kv_ttl-integer) do not change an existing
+bucket.  When the first two are set and the bucket differs, there is a
+warning at startup.  An existing bucket with a maximum age only produces a
+warning, unless
+[require_usrloc_safe_bucket](#require_usrloc_safe_bucket-integer) is set.
 - **An expiry needs a bucket that allows it.**  `cache_store`,
 `cache_add` and `cache_sub` with an *expires* fail on any other bucket
 and store nothing (see [Expiry of a key](#expiry-of-a-key)).
@@ -1020,6 +1029,14 @@ servers (and their credentials); the URL still registers the group and
 still names its bucket.
 
 
+All NATS modules share one connection, so the servers, the credentials and
+the `tls_domain` of any other cachedb_url, also one given to a module such as
+*usrloc* or *b2b_entities*, are not used.  A URL that names a server or
+credentials the NATS modules are not configured with, or asks for TLS that the
+connection does not have, gives a warning at startup.  `tls_domain=nats` is the
+only option; any other refuses the URL.
+
+
 The optional `<bucket>` (the path after the hosts) names the KV bucket
 the group's cache operations (`cache_store`, `cache_fetch`, `cache_add`,
 ...) use; without it the group uses [kv_bucket](#kv_bucket-string).  Two
@@ -1029,8 +1046,10 @@ like kv_bucket: if it does not exist it is created on first use with
 [kv_replicas](#kv_replicas-integer), [kv_history](#kv_history-integer) and
 [kv_ttl](#kv_ttl-integer) (so no maximum age: provision a bucket that needs
 one beforehand, e.g. with `nats kv add --ttl`); an existing bucket is used
-as it is.  The startup checks, the expiry reaper, the KV watcher and the
-registration index work on kv_bucket only.
+as it is.  The expiry reaper, the KV watcher and the registration index
+work on kv_bucket only.  The startup checks cover the bucket of each URL set
+here too; its maximum age gives a warning only with
+[require_usrloc_safe_bucket](#require_usrloc_safe_bucket-integer) = 1.
 
 
 A bucket name is 1 to 127 characters of `A-Z a-z 0-9 _ -`; any other
@@ -1143,8 +1162,8 @@ replication, history, and TTL settings defined by the
 and [kv_ttl](#kv_ttl-integer) parameters.
 
 
-If the bucket already exists the creation parameters are ignored and
-the existing bucket configuration is used as-is.  To change
+If the bucket already exists its configuration is used as it is (see
+[Limitations](#limitations)).  To change
 replication on an existing bucket use the NATS CLI:
 `nats kv update <bucket> --replicas=N`.
 
@@ -1169,8 +1188,9 @@ modparam("cachedb_nats", "kv_bucket", "opensips-prod")
 The JetStream replication factor for the KV bucket.  A value of 3
 means every key-value entry is replicated to three NATS nodes,
 tolerating single-node failure without data loss.  This parameter
-only takes effect when the bucket is first created; it is ignored
-if the bucket already exists.
+only takes effect when the bucket is first created; if it is set and an
+existing bucket has another value, a warning says so.  A value below 1
+refuses startup.
 
 
 For development or single-node deployments use a value of 1.
@@ -1189,8 +1209,9 @@ modparam("cachedb_nats", "kv_replicas", 1)
 #### kv_history (integer)
 
 
-The number of value revisions to retain per key.  This parameter
-only takes effect when the bucket is first created.
+The number of value revisions to retain per key, 1 to 64.  This parameter
+only takes effect when the bucket is first created; if it is set and an
+existing bucket has another value, a warning says so.
 
 
 **Keep this at 1 for registration
@@ -1339,7 +1360,8 @@ Patterns use NATS wildcards on dot-separated tokens: `>` matches the
 rest of the key (`usrloc.>` watches every key under `usrloc.`,
 and `>` alone watches the whole bucket), and `*` matches exactly one
 token.  Wildcards must be whole tokens, so a prefix such as `json_`
-cannot be watched as `json_>`; watch `>` or use a dotted prefix.
+cannot be watched as `json_>`; watch `>` or use a dotted prefix.  A
+pattern that cannot match a key refuses startup.
 
 
 The parameter may be set more than once; all patterns are watched
@@ -1362,7 +1384,7 @@ modparam("cachedb_nats", "kv_watch", ">")
 
 Total number of compare-and-swap attempts (the first try included)
 made by atomic counter increments (`cache_add()`) and JSON field
-updates (`cache_update()`); a value of 0 or less is treated as 1.
+updates (`cache_update()`); a value below 1 refuses startup.
 Each attempt reads the key and writes it back conditionally; between
 attempts a jittered backoff (50 us base, doubling, 5 ms cap) sleeps
 at most ~16 ms in total at the default.  When the retry
@@ -1438,8 +1460,11 @@ insufficient.  Each tick costs one
 `kvStore_WatchAll` snapshot drain.
 
 
-Ignored when
-the *cachedb_nats_fts* module is not loaded.
+It has no effect, and gives a warning, when
+the *cachedb_nats_fts* module is not loaded.  A negative value refuses
+startup.  With that module and neither this parameter nor a
+[kv_watch](#kv_watch-string) pattern, the index does not learn of what other
+nodes write: that gives a warning too.
 
 
 *Default value is "0" (disabled).*
@@ -2331,9 +2356,11 @@ Response fields:
 
 
 - *bucket* (string) - name of the configured KV bucket.
-- *replicas* (integer) - configured replication factor.
-- *history* (integer) - configured history depth per key.
-- *ttl* (integer) - configured bucket TTL in seconds (0 = no expiry).
+- *replicas* (integer) - replication factor of the bucket.
+- *history* (integer) - history depth per key of the bucket.
+- *ttl* (integer) - maximum age of a key in seconds (0 = no limit).  These
+three are what the server has, not the parameters; they are left out while it
+cannot be asked.
 - *connected* (string) - *yes* if the NATS connection pool is
 currently connected, *no* otherwise.
 

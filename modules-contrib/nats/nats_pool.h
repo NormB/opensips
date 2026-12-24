@@ -276,13 +276,19 @@ void nats_pool_unregister(void);
  */
 
 /*
- * Read the bound bucket's backing-stream MaxAge (ns) into *out_ns.
- * Used at child_init to detect a PRE-EXISTING bucket that already carries a
- * non-zero MaxAge (which would silently expire permanent contacts).  Returns
- * 0 on success (*out_ns set), -1 if the stream info is unavailable.
+ * How a bucket is configured on the server, which can differ from what the
+ * module that uses it has set: those settings apply only to a bucket that
+ * nats_pool_get_kv() creates.
  */
+struct nats_bucket_info {
+	int64_t maxage_ns;   /* 0: keys do not expire by age */
+	int64_t history;     /* revisions kept per key */
+	int64_t replicas;
+};
+
+/* Returns 0, or -1 if the server cannot be asked. */
 #ifndef NATS_POOL_NO_PROTOTYPES
-int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns);
+int nats_pool_bucket_info(const char *bucket, struct nats_bucket_info *out);
 #endif
 
 /* A bucket that the pool creates keeps the server's marker of an expired key
@@ -291,12 +297,14 @@ int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns);
 #define NATS_KV_EXPIRY_MARKER_SECS   60
 
 /*
- *: read the bound bucket's backing-stream MaxMsgsPerSubject
- * (the KV history depth) into *out_mmps, for startup surfacing of a
- * PRE-EXISTING history-keeping bucket.  0 on success, -1 if unavailable.
+ * Whether the pool uses the server host[:port]: 1 yes (also when the servers
+ * come from DNS SRV, which cannot be told here), 0 no, -1 yes but not with
+ * @userinfo ("user:password" or a token; NULL: do not compare).
  */
 #ifndef NATS_POOL_NO_PROTOTYPES
-int nats_pool_bucket_mmps(const char *bucket, int64_t *out_mmps);
+int nats_pool_has_server(const char *userinfo, int ui_len, const char *host,
+	int host_len);
+int nats_pool_uses_tls(void);
 #endif
 
 /*

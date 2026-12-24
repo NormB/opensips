@@ -669,6 +669,22 @@ static void watcher_loop(void)
 }
 /* ------------------------------------------------------------------ */
 
+int cdbn_watch_pattern_ok(const char *pattern)
+{
+	const char *t = pattern;
+	size_t n;
+
+	for (;;) {
+		n = strcspn(t, ".");
+		if (n == 0 || (n > 1 && strcspn(t, "*>") < n) ||
+				(*t == '>' && t[n]))
+			return 0;
+		if (!t[n])
+			return 1;
+		t += n + 1;
+	}
+}
+
 /* The kv_watch_list / kv_watch_count globals are owned by
  * cachedb_nats.c; their declarations live in cachedb_nats_watch.h
  * so this translation unit can read them without a duplicate decl. */

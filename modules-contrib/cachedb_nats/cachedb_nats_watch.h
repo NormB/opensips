@@ -37,6 +37,10 @@ struct kv_watch_entry {
 extern struct kv_watch_entry *kv_watch_list;
 extern int kv_watch_count;
 
+/* Can a pattern match a key: tokens separated by '.', none empty, '*' only
+ * as a whole token and '>' only as the whole last one. */
+int cdbn_watch_pattern_ok(const char *pattern);
+
 /**
  * nats_watcher_proc_main() -- Dedicated-process watcher entry point.
  *

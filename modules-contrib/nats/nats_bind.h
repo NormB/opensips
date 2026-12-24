@@ -54,8 +54,9 @@ extern struct nats_binds nats_api;
 #define nats_pool_should_init                    nats_api.pool_should_init
 #define nats_pool_get_server_info                nats_api.pool_get_server_info
 #define nats_pool_set_pub_ack_cb                 nats_api.pool_set_pub_ack_cb
-#define nats_pool_bucket_maxage_ns               nats_api.pool_bucket_maxage_ns
-#define nats_pool_bucket_mmps                    nats_api.pool_bucket_mmps
+#define nats_pool_bucket_info                    nats_api.pool_bucket_info
+#define nats_pool_has_server                     nats_api.pool_has_server
+#define nats_pool_uses_tls                       nats_api.pool_uses_tls
 #define nats_pool_auth_configured                nats_api.pool_auth_configured
 #define nats_pool_js_ack_timeout_ms              (*nats_api.js_ack_timeout_ms)
 #define nats_pool_js_publish_retries             (*nats_api.js_publish_retries)

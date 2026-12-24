@@ -36,6 +36,8 @@
 #include "nats_dl.h"
 #include "nats_validate.h"
 
+struct nats_bucket_info;   /* nats_pool.h */
+
 struct nats_binds {
 	/* the libnats function table, filled by nats.so (nats_dl.h) */
 	nats_dl_funcs_t *dl;
@@ -58,8 +60,10 @@ struct nats_binds {
 	int (*pool_should_init)(int rank);
 	const char *(*pool_get_server_info)(void);
 	void (*pool_set_pub_ack_cb)(void (*cb)(int outcome));
-	int (*pool_bucket_maxage_ns)(const char *bucket, int64_t *out_ns);
-	int (*pool_bucket_mmps)(const char *bucket, int64_t *out_mmps);
+	int (*pool_bucket_info)(const char *bucket, struct nats_bucket_info *out);
+	int (*pool_has_server)(const char *userinfo, int ui_len,
+		const char *host, int host_len);
+	int (*pool_uses_tls)(void);
 	int (*pool_auth_configured)(void);
 
 	/* tunables of the shared connection, read by the modules */
