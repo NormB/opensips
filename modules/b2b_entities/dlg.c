@@ -3796,7 +3796,7 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 
 	if(dlg== NULL)
 	{
-		if(etype==B2B_CLIENT && method_id==METHOD_INVITE &&
+		if(method_id==METHOD_INVITE &&
 			statuscode>=200 && statuscode<300 && msg && msg!=FAKED_REPLY)
 		{
 			B2BE_LOCK_RELEASE(htable, hash_index);
@@ -3870,6 +3870,15 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 			LM_DBG("I don't care anymore about this transaction for dlg [%p]"
 				" last_method=%d method_id=%d t=[%p] dlg->uac_tran=[%p]\n",
 					dlg, dlg->last_method, method_id, t, dlg->uac_tran);
+			/* the entity has ended (its INVITE timed out, for one): what was
+			 * answered is a call that nobody wants */
+			if(statuscode>=200 && statuscode<300 &&
+			dlg->state==B2B_TERMINATED && msg && msg!=FAKED_REPLY)
+			{
+				B2BE_LOCK_RELEASE(htable, hash_index);
+				b2b_end_unwanted_call(msg, &callid, &from_tag, &to_tag);
+				goto done;
+			}
 			/* if confirmed - send ACK */
 			if(statuscode>=200 && statuscode<300 &&
 			(dlg->state==B2B_ESTABLISHED || dlg->state==B2B_TERMINATED))
