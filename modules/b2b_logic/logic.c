@@ -655,6 +655,7 @@ int run_init_negreply_cb(struct sip_msg *msg, b2bl_tuple_t *tuple,
 	str ekey= {NULL, 0};
 	b2bl_cb_params_t cb_params;
 	b2bl_dlg_stat_t stats;
+	struct b2bl_key_copy key_copy;
 	int ret;
 	int entity_no;
 	int etype;
@@ -682,7 +683,7 @@ int run_init_negreply_cb(struct sip_msg *msg, b2bl_tuple_t *tuple,
 		ekey.len = entity->key.len;
 		cb_params.msg = msg;
 		cb_params.entity = entity_no;
-		cb_params.key = tuple->key;
+		cb_params.key = b2bl_copy_key(&key_copy, tuple->key);
 
 		B2BL_LOCK_RELEASE(cur_route_ctx.hash_index);
 
@@ -1069,6 +1070,9 @@ int _b2b_handle_reply(struct sip_msg *msg, b2bl_tuple_t *tuple,
 	b2bl_cback_f cbf = NULL;
 	str ekey= {NULL, 0};
 	b2bl_cb_params_t cb_params;
+	struct b2bl_key_copy key_copy;
+	unsigned int hash_index, local_index;
+	int etype;
 	b2b_rpl_data_t rpl_data;
 	b2b_req_data_t req_data;
 	b2b_dlginfo_t dlginfo;
@@ -1384,18 +1388,22 @@ int _b2b_handle_reply(struct sip_msg *msg, b2bl_tuple_t *tuple,
 					cb_params.stat = NULL;
 					cb_params.msg = msg;
 					cb_params.entity = entity->no;
-					cb_params.key = tuple->key;
+					cb_params.key = b2bl_copy_key(&key_copy, tuple->key);
 
-					B2BL_LOCK_RELEASE(tuple->hash_index);
+					hash_index = tuple->hash_index;
+					local_index = tuple->id;
+					etype = entity->type;
+
+					B2BL_LOCK_RELEASE(hash_index);
 
 					ret = cbf(&cb_params, B2B_CONFIRMED_CB);
 
-					B2BL_LOCK_GET(tuple->hash_index);
+					B2BL_LOCK_GET(hash_index);
 
 					/* must search the tuple again
 					 * you can't know what might have happened with it */
-					if (0!=post_cb_sanity_check(&tuple, tuple->hash_index, tuple->id,
-						&entity, entity->type, &ekey))
+					if (0!=post_cb_sanity_check(&tuple, hash_index, local_index,
+						&entity, etype, &ekey))
 					{
 						pkg_free(ekey.s);
 						goto error;
@@ -1817,6 +1825,7 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 	int request_id;
 	b2bl_cb_params_t cb_params;
 	b2bl_dlg_stat_t stats;
+	struct b2bl_key_copy key_copy;
 	b2b_rpl_data_t rpl_data;
 	int locked = 0;
 	int routeid;
@@ -1981,7 +1990,7 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 			cb_params.stat = &stats;
 			cb_params.msg = msg;
 			cb_params.entity = entity->no;
-			cb_params.key = tuple->key;
+			cb_params.key = b2bl_copy_key(&key_copy, tuple->key);
 
 			B2BL_LOCK_RELEASE(hash_index);
 			LM_DBG("entity->no = %d\n", entity->no);
@@ -1993,7 +2002,7 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 			/* must search the tuple again
 			 * you can't know what might have happened with it */
 			if (0!=post_cb_sanity_check(&tuple, hash_index, local_index,
-						&entity, entity->type, &ekey))
+						&entity, src, &ekey))
 			{
 				pkg_free(ekey.s);
 				goto error;
@@ -2074,7 +2083,7 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 			cb_params.stat = NULL;
 			cb_params.msg = msg;
 			cb_params.entity = entity->no;
-			cb_params.key = tuple->key;
+			cb_params.key = b2bl_copy_key(&key_copy, tuple->key);
 			B2BL_LOCK_RELEASE(hash_index);
 
 			LM_DBG("entity->no = %d\n", entity->no);
@@ -2085,7 +2094,7 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 			/* must search the tuple again
 			 * you can't know what might have happened with it */
 			if (0!=post_cb_sanity_check(&tuple, hash_index, local_index,
-						&entity, entity->type, &ekey))
+						&entity, src, &ekey))
 			{
 				pkg_free(ekey.s);
 				goto error;

@@ -91,6 +91,20 @@ struct b2bl_new_entity {
 #define MAX_BRIDGE_ENT		3
 /* "<hash>.<index>-<key_id>-<16 hex digits>", see b2bl_generate_key() */
 #define MAX_B2BL_KEY		72
+
+/* a copy of a key for a callback that runs without the lock of the tuple */
+struct b2bl_key_copy {
+	str key;
+	char buf[MAX_B2BL_KEY];
+};
+
+static inline str *b2bl_copy_key(struct b2bl_key_copy *copy, const str *key)
+{
+	copy->key.s = copy->buf;
+	copy->key.len = key->len;
+	memcpy(copy->buf, key->s, key->len);
+	return &copy->key;
+}
 #define MAX_B2BL_KEY_ID		32
 /* with it a key fits in the 64 characters of its database column */
 #define MAX_B2BL_KEY_ID_DB	28

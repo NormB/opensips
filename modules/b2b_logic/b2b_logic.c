@@ -1747,10 +1747,31 @@ b2bl_tuple_t *get_ctx_tuple(int *locked)
 	return tuple;
 }
 
+/* Gives a string of a tuple to the script, which uses it after the lock of the
+ * tuple is released: a copy. An expression may hold several of them. */
+static int pv_get_tuple_str(struct sip_msg *msg, pv_param_t *param,
+	pv_value_t *res, const str *val)
+{
+	static str bufs[8];
+	static unsigned int next;
+	str *buf = &bufs[next++ % 8];
+
+	/* never 0: an empty value is a string, too */
+	if (pkg_str_extend(buf, val->len + 1) < 0)
+		return pv_get_null(msg, param, res);
+	memcpy(buf->s, val->s, val->len);
+
+	res->rs.s = buf->s;
+	res->rs.len = val->len;
+	res->flags = PV_VAL_STR;
+	return 0;
+}
+
 int pv_get_b2bl_key(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 {
 	b2bl_tuple_t *tuple;
 	int locked = 0;
+	int ret;
 
 	tuple = get_ctx_tuple(&locked);
 	if (!tuple) {
@@ -1758,19 +1779,19 @@ int pv_get_b2bl_key(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 		return pv_get_null(msg, param, res);
 	}
 
-	res->flags = PV_VAL_STR;
-	res->rs = *tuple->key;
+	ret = pv_get_tuple_str(msg, param, res, tuple->key);
 
 	if (locked)
 		B2BL_LOCK_RELEASE_AUX(tuple->hash_index);
 
-	return 0;
+	return ret;
 }
 
 int pv_get_scenario(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 {
 	b2bl_tuple_t *tuple;
 	int locked = 0;
+	int ret;
 
 	tuple = get_ctx_tuple(&locked);
 	if (!tuple) {
@@ -1778,13 +1799,12 @@ int pv_get_scenario(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 		return pv_get_null(msg, param, res);
 	}
 
-	res->flags = PV_VAL_STR;
-	res->rs = *tuple->scenario_id;
+	ret = pv_get_tuple_str(msg, param, res, tuple->scenario_id);
 
 	if (locked)
 		B2BL_LOCK_RELEASE_AUX(tuple->hash_index);
 
-	return 0;
+	return ret;
 }
 
 int pv_parse_entity_name(pv_spec_p sp, const str *in)
@@ -1850,6 +1870,7 @@ int pv_get_entity(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	str callid = {NULL, 0};
 	int i;
 	int locked = 0;
+	int ret;
 
 	tuple = get_ctx_tuple(&locked);
 	if (!tuple) {
@@ -1990,11 +2011,11 @@ int pv_get_entity(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 		goto ret_null;
 	}
 
-	res->flags = PV_VAL_STR;
+	ret = pv_get_tuple_str(msg, param, res, &res->rs);
 
 	B2BL_LOCK_RELEASE_AUX(tuple->hash_index);
 
-	return 0;
+	return ret;
 
 ret_null:
 	B2BL_LOCK_RELEASE_AUX(tuple->hash_index);

@@ -424,6 +424,8 @@ int process_bridge_negreply(b2bl_tuple_t* tuple,
 	str ekey={NULL, 0};
 	b2bl_cb_params_t cb_params;
 	b2bl_dlg_stat_t stats;
+	struct b2bl_key_copy key_copy;
+	int etype = entity->type;
 
 	entity_no = bridge_get_entityno(tuple, entity);
 	switch (entity_no)
@@ -460,7 +462,7 @@ int process_bridge_negreply(b2bl_tuple_t* tuple,
 		cb_params.stat = &stats;
 		cb_params.msg = msg;
 		cb_params.entity = entity_no;
-		cb_params.key = tuple->key;
+		cb_params.key = b2bl_copy_key(&key_copy, tuple->key);
 
 		B2BL_LOCK_RELEASE(hash_index);
 
@@ -471,7 +473,7 @@ int process_bridge_negreply(b2bl_tuple_t* tuple,
 		/* must search the tuple again
 		 * you can't know what might have happened with it */
 		if (0!=post_cb_sanity_check(&tuple, hash_index, local_index,
-					&entity, entity->type, &ekey))
+					&entity, etype, &ekey))
 		{
 			pkg_free(ekey.s);
 			return 1;
