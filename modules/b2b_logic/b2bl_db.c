@@ -248,10 +248,14 @@ void cdb_add_n_pairs(cdb_dict_t *pairs, int idx_start, int idx_end)
 		}
 }
 
+/* so many writes in a row that the cachedb refuses end a dump: with a
+ * store that is away, each may hold its hash entry for a timeout */
+#define MAX_REFUSED 3
+
 void b2b_logic_dump(int no_lock)
 {
 	b2bl_tuple_t* tuple;
-	int i, j;
+	int i, j, refused = 0;
 	int n_insert_cols;
 	cdb_dict_t cdb_pairs;
 	str *cdb_key;
@@ -356,17 +360,11 @@ void b2b_logic_dump(int no_lock)
 							qvals[j].nul = 0;
 					}
 
-					j = b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs);
+					refused = b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL,
+						&cdb_pairs) ? refused + 1 : 0;
 
 					pkg_free(cdb_key->s);
 					cdb_free_entries(&cdb_pairs, NULL);
-
-					if (j) {
-						/* keep the flag: the next dump must insert the full
-						 * record again, an update would store a partial one */
-						LM_ERR("cachedb set failed\n");
-						goto next;
-					}
 				} else {
 					n_insert_cols = DB_COLS_NO;
 
@@ -394,8 +392,8 @@ void b2b_logic_dump(int no_lock)
 
 					cdb_add_n_pairs(&cdb_pairs, n_query_update, n_insert_cols-1);
 
-					if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs))
-						LM_ERR("cachedb set failed\n");
+					refused = b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL,
+						&cdb_pairs) ? refused + 1 : 0;
 
 					pkg_free(cdb_key->s);
 					cdb_free_entries(&cdb_pairs, NULL);
@@ -410,6 +408,19 @@ void b2b_logic_dump(int no_lock)
 						return;
 					}
 				}
+			}
+			if (refused) {
+				/* keep the flag: the next dump writes the same again, for a
+				 * new tuple the full record */
+				LM_ERR("cachedb set failed\n");
+				if (refused == MAX_REFUSED) {
+					LM_ERR("%d writes refused in a row, the rest "
+						"waits for the next dump\n", refused);
+					if(!no_lock)
+						B2BL_LOCK_RELEASE(i);
+					return;
+				}
+				goto next;
 			}
 			tuple->db_flag = NO_UPDATEDB_FLAG;
 next:
@@ -1065,8 +1076,11 @@ void b2bl_db_update(b2bl_tuple_t* tuple)
 
 		cdb_add_n_pairs(&cdb_pairs, n_query_update, ci - 1);
 
-		if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs) != 0)
+		if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs) != 0) {
 			LM_ERR("cachedb set failed\n");
+			/* the next dump writes it again */
+			tuple->db_flag = UPDATEDB_FLAG;
+		}
 
 		pkg_free(cdb_key->s);
 		cdb_free_entries(&cdb_pairs, NULL);

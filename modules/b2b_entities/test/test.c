@@ -25,6 +25,7 @@
 #include "../dlg.h"
 #include "../ua_api.h"
 #include "../b2b_entities.h"
+#include "../b2be_db.h"
 
 /* opensips.cfg sets 16 server and 8 client hash entries */
 
@@ -94,8 +95,67 @@ static void test_lookup_out_of_range(void)
 		"lookup in both tables past both tables finds nothing");
 }
 
+static int set_calls, set_refuse_from, set_refuse_to;
+
+static int fake_map_set(cachedb_con *con, const str *key, const str *subkey,
+		const cdb_dict_t *pairs)
+{
+	set_calls++;
+	return set_calls >= set_refuse_from && set_calls <= set_refuse_to ? -1 : 0;
+}
+
+static cachedb_con *fake_init(str *url)
+{
+	return NULL;
+}
+
+/* one dump of 6 dialogs, the writes from..to refused: how many are tried */
+static int dump(int from, int to)
+{
+	set_calls = 0;
+	set_refuse_from = from;
+	set_refuse_to = to;
+	b2b_entities_dump(0);
+	return set_calls;
+}
+
+static void test_dump_refused(void)
+{
+	static b2b_dlg_t d[6];
+	int i;
+
+	for (i = 0; i < 6; i++) {
+		d[i].state = B2B_ESTABLISHED;
+		d[i].db_flag = i % 2 ? INSERTDB_FLAG : UPDATEDB_FLAG;
+		d[i].next = i % 3 < 2 ? &d[i + 1] : NULL;
+	}
+	server_htable[0].first = &d[0];
+	server_htable[1].first = &d[3];
+	b2be_initialize();
+	b2be_cdb_url = str_init("fake:");
+	b2be_cdbf.init = fake_init;
+	b2be_cdbf.map_set = fake_map_set;
+
+	ok(dump(2, 3) == 6 && d[0].db_flag == NO_UPDATEDB_FLAG &&
+		d[1].db_flag == INSERTDB_FLAG && d[2].db_flag == UPDATEDB_FLAG &&
+		d[3].db_flag == NO_UPDATEDB_FLAG && d[5].db_flag == NO_UPDATEDB_FLAG,
+		"a refused write keeps its flag and does not stop the others");
+	ok(dump(0, 0) == 2 && dump(0, 0) == 0,
+		"the next dump writes only what was refused, and once");
+
+	for (i = 0; i < 6; i++)
+		d[i].db_flag = UPDATEDB_FLAG;
+	ok(dump(1, 6) == 3 && dump(0, 0) == 6,
+		"three refused in a row end the dump, the next one writes all");
+
+	server_htable[0].first = server_htable[1].first = NULL;
+	memset(&b2be_cdbf, 0, sizeof b2be_cdbf);
+	memset(&b2be_cdb_url, 0, sizeof b2be_cdb_url);
+}
+
 void mod_tests(void)
 {
+	test_dump_refused();
 	test_parse_key();
 	test_lookup_out_of_range();
 }

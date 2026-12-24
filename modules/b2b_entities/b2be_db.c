@@ -458,9 +458,13 @@ int b2be_db_update(b2b_dlg_t* dlg, int type)
 	return 0;
 }
 
+/* so many writes in a row that the cachedb refuses end a dump: with a
+ * store that is away, each may hold its hash entry for a timeout */
+#define MAX_REFUSED 3
+
 void store_b2b_dlg(b2b_table htable, unsigned int hsize, int type, int no_lock)
 {
-	int i;
+	int i, refused = 0;
 	dlg_leg_t* leg;
 	b2b_dlg_t* dlg;
 	int cols_no;
@@ -554,11 +558,8 @@ void store_b2b_dlg(b2b_table htable, unsigned int hsize, int type, int no_lock)
 			if(dlg->db_flag == INSERTDB_FLAG)
 			{
 				if (b2be_cdb_url.s) {
-					if (b2be_cdb_insert(type, dlg, cols_no)) {
-						if(!no_lock)
-							lock_release(&htable[i].lock);
-						return;
-					}
+					refused = b2be_cdb_insert(type, dlg, cols_no) ?
+						refused + 1 : 0;
 				} else {
 					/* insert into database */
 					if(b2be_dbf.insert(b2be_db, qcols, qvals, cols_no)< 0)
@@ -573,11 +574,8 @@ void store_b2b_dlg(b2b_table htable, unsigned int hsize, int type, int no_lock)
 			else
 			{
 				if (b2be_cdb_url.s) {
-					if (b2be_cdb_update(type, dlg, cols_no)) {
-						if(!no_lock)
-							lock_release(&htable[i].lock);
-						return;
-					}
+					refused = b2be_cdb_update(type, dlg, cols_no) ?
+						refused + 1 : 0;
 				} else {
 					if(b2be_dbf.update(b2be_db, qcols, 0, qvals,
 								qcols+n_start_update, qvals+n_start_update,
@@ -589,6 +587,19 @@ void store_b2b_dlg(b2b_table htable, unsigned int hsize, int type, int no_lock)
 						return;
 					}
 				}
+			}
+
+			if (refused) {
+				/* the flag stays: the next dump writes it again */
+				if (refused == MAX_REFUSED) {
+					LM_ERR("%d writes refused in a row, the rest "
+						"waits for the next dump\n", refused);
+					if(!no_lock)
+						lock_release(&htable[i].lock);
+					return;
+				}
+				dlg = dlg->next;
+				continue;
 			}
 
 			if (dlg->storage.len) {
