@@ -1971,7 +1971,8 @@ static int map_lacking(nats_cachedb_con *ncon, const char *filter,
 		/* "NAME":N,"NAME":N}; the server gives 100,000 names at a time */
 		for (got = 0, p = p ? p + list.len : end;
 				p < end && *p == '"'; got++) {
-			q = memchr(++p, '"', end - p);
+			p++;
+			q = memchr(p, '"', end - p);
 			if (!q || (len = q - p - plen) <= 0 || len >= (int)sizeof name ||
 					memcmp(p, prefix, plen))
 				break;
