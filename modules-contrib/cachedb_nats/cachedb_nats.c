@@ -1156,9 +1156,14 @@ int cn_ut_add_url_bucket(const char *name)
 { return cdbn_add_url_bucket(name, strlen(name)); }
 void cn_ut_forget_settings(void)
 {
+	/* not the shared one: a SIP worker of the test's OpenSIPS may still be
+	 * in child_init, and would become the one process that checks */
+	static int checker;
+
 	cdbn_url_buckets = NULL;
 	kv_replicas_set = kv_history_set = 0;
-	*cdbn_url_checker = 0;
+	checker = 0;
+	cdbn_url_checker = &checker;
 }
 #endif
 
