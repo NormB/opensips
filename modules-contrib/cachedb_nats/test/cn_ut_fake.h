@@ -27,6 +27,7 @@
 #ifndef CN_UT_FAKE_H
 #define CN_UT_FAKE_H
 
+#include "../cachedb_nats_dbase.h"
 #include <stdint.h>
 
 /* one KV entry a fake hands out (kvWatcher_Next / kvStore_Get) */
@@ -95,7 +96,6 @@ struct cn_ut_fake {
 };
 
 extern struct cn_ut_fake cf;
-extern char *kv_bucket;          /* the bucket that the search index covers */
 
 void cn_ut_fake_begin(void);
 void cn_ut_fake_end(void);

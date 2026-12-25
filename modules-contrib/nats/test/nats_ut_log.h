@@ -90,7 +90,7 @@ static const char *ut_log(void)
 	return ut_log_buf;
 }
 
-static void ut_log_clear(void)
+static inline void ut_log_clear(void)
 {
 	fflush(stderr);
 	if (ftruncate(ut_log_fd, 0) < 0)
