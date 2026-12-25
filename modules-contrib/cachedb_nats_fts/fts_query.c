@@ -195,7 +195,7 @@ static int qry_intersect_keys(char **a, int a_count,
 	int alloc = (a_count < b_count) ? a_count : b_count;
 	_intkeyset_t bset;
 
-	if (alloc == 0) {
+	if (alloc <= 0) {
 		*out_keys = NULL;
 		*out_count = 0;
 		return 0;

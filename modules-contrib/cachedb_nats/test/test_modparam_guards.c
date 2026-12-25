@@ -44,8 +44,7 @@
 
 int cn_ut_check_params(void);
 void cn_ut_check_index_params(void);
-extern int nats_cas_retries, nats_map_marker_ttl, index_resync_interval_secs;
-extern int cdbn_fts_on;
+extern int nats_cas_retries, index_resync_interval_secs;
 
 /* does mod_init's check refuse @v for the parameter? */
 static int refused(int *param, int v)

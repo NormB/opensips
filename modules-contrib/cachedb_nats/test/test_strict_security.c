@@ -48,7 +48,6 @@ int cn_ut_init_pool(void);
 int cn_ut_bucket_checks(void);
 int cn_ut_add_url_bucket(const char *name);
 void cn_ut_forget_settings(void);
-extern int kv_replicas, kv_history;
 extern int require_secure_url, require_usrloc_safe_bucket;
 
 static int n_reg;
