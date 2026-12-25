@@ -1431,7 +1431,7 @@ static natsStatus map_stream_state(jsCtx *js, const char *stream,
 static int map_reader_names(map_reader_t *r)
 {
 	char stream[160], filter[2 * sizeof r->subject];
-	jsStreamState before, after;
+	jsStreamState before = {0}, after;
 	jsStreamInfo *si;
 	jsErrCode jerr = 0;
 	jsOptions o;
