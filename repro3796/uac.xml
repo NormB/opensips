@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<scenario name="invite-once">
+  <send retrans="500">
+    <![CDATA[
+      INVITE sip:bob@127.0.0.1:5070 SIP/2.0
+      Via: SIP/2.0/UDP 127.0.0.1:[local_port];branch=[branch]
+      From: caller <sip:alice@127.0.0.1:[local_port]>;tag=[call_number]
+      To: bob <sip:bob@127.0.0.1:5070>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: <sip:alice@127.0.0.1:[local_port]>
+      Max-Forwards: 70
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=alice 1 1 IN IP4 127.0.0.1
+      s=-
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 6000 RTP/AVP 0
+      a=rtpmap:0 PCMU/8000
+    ]]>
+  </send>
+  <recv response="100" optional="true"/>
+  <recv response="180" optional="true"/>
+  <recv response="200" optional="true"/>
+  <pause milliseconds="2000"/>
+</scenario>
