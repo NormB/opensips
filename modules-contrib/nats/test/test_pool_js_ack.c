@@ -34,6 +34,7 @@
  */
 
 #include <tap.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -214,31 +215,37 @@ static int s_list_full(void)
 		outcomes[NATS_PUB_ACK_FAILED] == NATS_JS_PUBLISH_ASYNC_MAX_PENDING + 1;
 }
 
-static int s_stop_waits_for_resend(void)
-{
-	if (!start())
-		return 0;
-	ack_err(0, NATS_NO_RESPONDERS, 0);
-	nats_pool_at_exit();
-	/* sent, and the acks waited for once more */
-	return nf.n_resend == 1 && nf.n_flush == 1 && nf.seq_async_complete == 2
-		&& lines("message lost") == 0;
-}
-
 static int s_stop_gives_up(void)
 {
 	if (!start())
 		return 0;
-	nats_pool_drain_timeout_ms = 20;
 	ack_err(0, NATS_NO_RESPONDERS, 0);
 	nats_pool_at_exit();
-	if (nf.n_resend != 0 || nf.destroyed[0] != 1 ||
+	if (nf.n_resend != 0 || nf.seq != 0 || nf.destroyed[0] != 1 ||
 			lines("id 'call-7:started'") != 1)
 		return 0;
 	/* one refused after that does not start the thread again */
 	ack_err(1, NATS_NO_RESPONDERS, 0);
 	usleep(150000);
 	return nf.n_resend == 0 && nf.destroyed[1] == 1;
+}
+
+static int s_stop_in_signal_handler(void)
+{
+	sigset_t term, old;
+	int left_alone;
+
+	if (!start())
+		return 0;
+	ack_err(0, NATS_NO_RESPONDERS, 0);
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	pthread_sigmask(SIG_BLOCK, &term, &old);
+	nats_pool_at_exit();
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	left_alone = nf.destroyed[0] == 0 && lines("message lost") == 0;
+	nats_pool_at_exit();
+	return left_alone && nf.destroyed[0] == 1;
 }
 
 static int s_without_id_as_before(void)
@@ -270,9 +277,10 @@ static void refused(void)
 	nats_ut_run("many lost: 20 lines, the next one tells how many had none",
 		s_lost_ones_counted);
 	nats_ut_run("4096 messages wait at most", s_list_full);
-	nats_ut_run("a stop waits for a resend", s_stop_waits_for_resend);
-	nats_ut_run("...within drain_timeout_ms, the rest is lost and named",
+	nats_ut_run("a stop does not wait for a resend: lost, and named",
 		s_stop_gives_up);
+	nats_ut_run("...but not inside the SIGTERM handler",
+		s_stop_in_signal_handler);
 	nats_ut_run("a message without an id is resent at once, 3 times",
 		s_without_id_as_before);
 	process_no = 0;

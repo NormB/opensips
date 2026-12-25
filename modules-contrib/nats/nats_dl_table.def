@@ -106,7 +106,7 @@ NATS_DL_FN(nats_Sleep)
 /* Connection */
 NATS_DL_FN(natsConnection_Connect)
 NATS_DL_FN(natsConnection_Destroy)
-NATS_DL_FN(natsConnection_FlushTimeout)
+NATS_DL_FN(natsConnection_DrainTimeout)
 NATS_DL_FN(natsConnection_GetConnectedUrl)
 NATS_DL_FN(natsConnection_JetStream)
 NATS_DL_FN(natsConnection_Publish)

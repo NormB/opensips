@@ -43,8 +43,6 @@ struct nats_ut_fake {
 	natsStatus kv_create_status;   /* of the first js_CreateKeyValue */
 	const char *lib_error;         /* of nats_GetLastError */
 	natsStatus ignore_auth_status; /* of natsOptions_SetIgnoreAuthErrorAbort */
-	natsStatus flush_status;       /* of natsConnection_FlushTimeout */
-	natsStatus complete_status;    /* of js_PublishAsyncComplete */
 	const char *last_error;        /* of natsConnection_ReadLastError */
 	jsStreamConfig stream;         /* of js_GetStreamInfo */
 	int no_marker_ttl;             /* js_CreateKeyValue refuses it (< 2.11) */
@@ -80,16 +78,16 @@ struct nats_ut_fake {
 	/* library and connection life cycle */
 	int n_open, n_close, n_connect, n_sleep;
 	long long slept_ms;
-	int n_conn_destroy, n_js_destroy, n_kv_destroy, n_flush;
+	int n_conn_destroy, n_js_destroy, n_kv_destroy, n_drain;
 	int n_kv_bind, n_kv_create;
 	int n_kv_ask, n_kv_create_ask; /* the refused calls too */
 	long long marker_ttl;          /* kvConfig.LimitMarkerTTL */
 	/* order of the teardown calls: each takes the next number, 0 = never */
 	int seq;
-	int seq_kv_destroy, seq_async_complete, seq_js_destroy, seq_flush,
+	int seq_kv_destroy, seq_async_complete, seq_js_destroy, seq_drain,
 	    seq_conn_destroy;
 	long long async_complete_wait; /* MaxWait of js_PublishAsyncComplete */
-	long long flush_wait;          /* of natsConnection_FlushTimeout */
+	long long drain_wait;          /* of natsConnection_DrainTimeout */
 
 	/* JetStream publish acks */
 	jsPubAckHandler ack_handler;   /* the one the pool installed */

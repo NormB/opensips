@@ -94,8 +94,7 @@ static int s_mod_reconnect_buf_size(void)
 static int s_mod_drain_timeout(void)
 {
 	return modparam("drain_timeout_ms", INT_PARAM, (void *)(long)750) == 0
-		&& connect_pool() && (nats_pool_destroy(),
-			nf.flush_wait <= 750 && nf.flush_wait > 0);
+		&& connect_pool() && (nats_pool_destroy(), nf.drain_wait == 750);
 }
 
 static int s_ping_values_differ(void)

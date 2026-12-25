@@ -616,24 +616,13 @@ modparam("nats", "reconnect_buf_size", 33554432)
 #### drain_timeout_ms (integer)
 
 
-Shutdown drain timeout, in milliseconds.  When OpenSIPS stops, every
-process waits for what it has published: for the JetStream acks first,
-then until the server has got the rest.  This parameter is the longest
-wait of a process, for both together.  A process that is not connected does
-not wait.  What is not confirmed in time is logged as a warning.
+Shutdown drain timeout, in milliseconds.  When OpenSIPS stops, the main
+process waits up to this time for the JetStream acks of what it has
+published itself.  `0` means the default.
 
 
-OpenSIPS kills the processes that are still there after 5 seconds, so a
-process waits 4000 ms at most; a larger value, set explicitly, gives a
-warning.  `0` means the default.
-
-
-The processes wait at the same time, not one after the other.  The main
-process waits after them, for what it has written itself during the stop
-(the B2B modules store their calls then), up to the full value.  With a
-server that does not answer, a stop can so take 4 seconds plus this value,
-plus the time of those writes.  Keep that below the stop time of a
-container (10 seconds by default in Docker).
+The other processes do not wait: a message that one of them publishes just
+before the stop can be lost.
 
 
 *event_nats* and *cachedb_nats* accept the same parameter and pass it
@@ -646,7 +635,7 @@ after that the largest value wins.  A negative value refuses startup.
 
 ```opensips title="Set drain_timeout_ms parameter"
 ...
-modparam("nats", "drain_timeout_ms", 2000)
+modparam("nats", "drain_timeout_ms", 15000)
 ...
 ```
 

@@ -396,10 +396,9 @@ int nats_pool_should_init(int rank);
 #endif
 
 /*
- * How long, in milliseconds, a process waits at shutdown until the server
- * has got what it published, the JetStream acks included.  A process that
- * the core ends waits less than GRACEFUL_SHUTDOWN_TIMEOUT whatever is set
- * (nats_pool_at_exit()).
+ * How long, in milliseconds, nats_pool_destroy() waits for the JetStream
+ * acks of what the main process published.  The other processes do not wait
+ * at their end.
  *
  * Read from any thread; write only from mod_init (pre-fork, single-
  * threaded), so no synchronization is required.
@@ -435,8 +434,8 @@ static inline int nats_pool_drain_timeout_decide(int current_ms,
 int nats_pool_drain_timeout_setter(unsigned int type, void *val);
 
 /* atexit() handler of every process with a connection, except the attendant:
- * waits, drain_timeout_ms and less than the core's shutdown limit, for what
- * the process published. */
+ * ends the thread that resends refused JetStream messages.  Waits for no
+ * message. */
 void nats_pool_at_exit(void);
 #endif
 

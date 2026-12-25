@@ -172,9 +172,9 @@ static natsStatus f_ConnUrl(natsConnection *nc, char *buf, size_t len)
 		snprintf(buf, len, "%s", nf.connurl ? nf.connurl : "nats://fake:4222");
 	return nf.connurl_status;
 }
-static natsStatus f_FlushTimeout(natsConnection *nc, int64_t ms)
-{ (void)nc; nf.n_flush++; nf.flush_wait = ms; nf.seq_flush = ++nf.seq;
-  return nf.flush_status; }
+static natsStatus f_DrainTimeout(natsConnection *nc, int64_t ms)
+{ (void)nc; nf.n_drain++; nf.drain_wait = ms; nf.seq_drain = ++nf.seq;
+  return NATS_OK; }
 static void f_ConnDestroy(natsConnection *nc)
 { (void)nc; nf.n_conn_destroy++; nf.seq_conn_destroy = ++nf.seq; }
 
@@ -194,7 +194,7 @@ static void f_jsDestroy(jsCtx *js)
 { (void)js; nf.n_js_destroy++; nf.seq_js_destroy = ++nf.seq; }
 static natsStatus f_PubAsyncComplete(jsCtx *js, jsPubOptions *o)
 { (void)js; nf.async_complete_wait = o ? o->MaxWait : -1;
-  nf.seq_async_complete = ++nf.seq; return nf.complete_status; }
+  nf.seq_async_complete = ++nf.seq; return NATS_OK; }
 static void f_MsgDestroy(natsMsg *m)
 {
 	char *p = (char *)m;
@@ -304,7 +304,7 @@ static void fill_table(void)
 	nats_dl.natsOptions_SetNKeyFromSeed = f_NKey;
 	nats_dl.natsConnection_Connect = f_Connect;
 	nats_dl.natsConnection_GetConnectedUrl = f_ConnUrl;
-	nats_dl.natsConnection_FlushTimeout = f_FlushTimeout;
+	nats_dl.natsConnection_DrainTimeout = f_DrainTimeout;
 	nats_dl.natsConnection_Destroy = f_ConnDestroy;
 	nats_dl.jsOptions_Init = f_jsOptInit;
 	nats_dl.jsPubOptions_Init = f_PubOptInit;
@@ -331,8 +331,6 @@ static void reset_recorders(void)
 	nf.kv_create_status = NATS_OK;
 	nf.connurl_status = NATS_OK;
 	nf.ignore_auth_status = NATS_OK;
-	nf.flush_status = NATS_OK;
-	nf.complete_status = NATS_OK;
 	nf.last_no_randomize = -1;
 	nf.last_reconnect_buf = -1;
 	nf.last_secure = -1;

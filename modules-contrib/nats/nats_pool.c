@@ -83,7 +83,7 @@
 #include "../../mem/mem.h"
 #include "../../ut.h"
 #include "../../globals.h"   /* process_no, ready_time */
-#include "../../config.h"    /* GRACEFUL_SHUTDOWN_TIMEOUT */
+#include "../../config.h"    /* TLS_CA_DIRECTORY */
 #include "../../ipc.h"
 #include "nats_url_scheme.h"
 #include "nats_pool.h"
@@ -144,7 +144,6 @@ typedef struct nats_pool_cfg {
 	int   auth_plain_warned;              /* plain-text credential warning given */
 	int   auth_mixed_warned;              /* servers with different credentials */
 	int   order_warned;                   /* no_randomize=0 with a DNS SRV URL */
-	int   drain_warned;                   /* drain_timeout_ms above the core's limit */
 	int   tls_warned;                     /* unused settings of the TLS domain */
 } nats_pool_cfg;
 
@@ -1139,11 +1138,10 @@ static void pool_resend(jsCtx *js, natsMsg *msg)
 static struct {
 	pthread_mutex_t mu;
 	pthread_cond_t wake;           /* a new message, or stop */
-	pthread_cond_t idle;           /* none left, or the thread has ended */
+	pthread_cond_t done;           /* the thread has ended */
 	pthread_t thread;
 	int running, stop, ended;
 	int n;                         /* in q[] */
-	int busy;                      /* one more, being sent */
 	struct { natsMsg *msg; jsCtx *js; int64_t due; }
 		q[NATS_JS_PUBLISH_ASYNC_MAX_PENDING];
 } _resend = { .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -1182,16 +1180,12 @@ static void *pool_resend_main(void *arg)
 		msg = _resend.q[next].msg;
 		js = _resend.q[next].js;
 		_resend.q[next] = _resend.q[--_resend.n];
-		_resend.busy = 1;
 		pthread_mutex_unlock(&_resend.mu);
 		pool_resend(js, msg);
 		pthread_mutex_lock(&_resend.mu);
-		_resend.busy = 0;
-		if (!_resend.n)
-			pthread_cond_broadcast(&_resend.idle);
 	}
 	_resend.ended = 1;
-	pthread_cond_broadcast(&_resend.idle);
+	pthread_cond_broadcast(&_resend.done);
 	pthread_mutex_unlock(&_resend.mu);
 	return NULL;
 }
@@ -1208,7 +1202,7 @@ static int pool_resend_start(void)
 	pthread_condattr_init(&a);
 	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
 	pthread_cond_init(&_resend.wake, &a);
-	pthread_cond_init(&_resend.idle, &a);
+	pthread_cond_init(&_resend.done, &a);
 	pthread_condattr_destroy(&a);
 	/* the signals are for the threads that OpenSIPS knows */
 	_resend.ended = 0;
@@ -1242,21 +1236,6 @@ static int pool_resend_later(jsCtx *js, natsMsg *msg, int wait_ms)
 	return rc;
 }
 
-/* Wait until no message waits any more, or until @end_ms.  Returns how many
- * do. */
-static int pool_resend_wait(int64_t end_ms)
-{
-	int n;
-
-	pthread_mutex_lock(&_resend.mu);
-	while (_resend.running && _resend.n + _resend.busy > 0 &&
-			pool_now_ms() < end_ms)
-		pool_wait_until(&_resend.idle, end_ms);
-	n = _resend.n + _resend.busy;
-	pthread_mutex_unlock(&_resend.mu);
-	return n;
-}
-
 /* The process ends: no resend any more; what still waits is lost. */
 static void pool_resend_stop(void)
 {
@@ -1271,7 +1250,7 @@ static void pool_resend_stop(void)
 	/* It is one publish away at most.  Should that hang in libnats, the
 	 * thread is left to the end of the process, with its list. */
 	while (running && !_resend.ended && pool_now_ms() < end)
-		pool_wait_until(&_resend.idle, end);
+		pool_wait_until(&_resend.done, end);
 	ended = _resend.ended;
 	pthread_mutex_unlock(&_resend.mu);
 	if (!running)
@@ -1384,10 +1363,6 @@ static void pool_merge_reconnect(int *cur, int *set, int v, const char *name,
 	*set = 1;
 }
 
-/* A worker that ends has this long to get its messages out: the core kills
- * what is left after GRACEFUL_SHUTDOWN_TIMEOUT. */
-#define POOL_EXIT_FLUSH_MAX_MS (GRACEFUL_SHUTDOWN_TIMEOUT * 1000 - 1000)
-
 /* Settings that the shared connection can only honour in part. */
 static void pool_warn_partial(const char *module, int max_reconnect)
 {
@@ -1406,14 +1381,6 @@ static void pool_warn_partial(const char *module, int max_reconnect)
 		LM_WARN("NATS pool: no_randomize=0 does not shuffle the plain "
 			"server URLs next to a DNS SRV URL: the list keeps its "
 			"order\n");
-	}
-	if (_drain_explicit && !pool_cfg->drain_warned &&
-			nats_pool_drain_timeout_ms > POOL_EXIT_FLUSH_MAX_MS) {
-		pool_cfg->drain_warned = 1;
-		LM_WARN("NATS pool: drain_timeout_ms=%d: a process waits %d ms at "
-			"most, because OpenSIPS kills its processes %d s after the "
-			"shutdown began\n", nats_pool_drain_timeout_ms,
-			POOL_EXIT_FLUSH_MAX_MS, GRACEFUL_SHUTDOWN_TIMEOUT);
 	}
 }
 
@@ -1915,48 +1882,13 @@ static int pool_expand_servers(void)
 	return 0;
 }
 
-/* Wait until JetStream has acked what was published and the server has read
- * the rest, @budget_ms in all.  Without a connection there is nothing to wait
- * for: only what is still open is reported.  No resends after it. */
-static void pool_flush(int budget_ms)
-{
-	jsPubOptions po;
-	natsStatus s = NATS_OK;
-	int up = atomic_load(&_connected), left = budget_ms, waiting = 0;
-	int64_t end = pool_now_ms() + budget_ms;
-
-	if (_js) do {
-		nats_dl.jsPubOptions_Init(&po);
-		po.MaxWait = up && left > 0 ? left : 1;
-		s = nats_dl.js_PublishAsyncComplete(_js, &po);
-		/* a message refused meanwhile is sent, and acked, once more */
-		waiting = pool_resend_wait(0);
-		if (up && waiting)
-			pool_resend_wait(end);
-		left = (int)(end - pool_now_ms());
-	} while (s == NATS_OK && up && waiting && left > 0);
-	if (s == NATS_OK && up)
-		s = nats_dl.natsConnection_FlushTimeout(_nc, left > 0 ? left : 1);
-	pool_resend_stop();
-	if (s != NATS_OK)
-		LM_WARN("NATS pool: shutdown: not everything published was "
-			"confirmed by the server within %d ms (%s): messages may be "
-			"lost.  Raise drain_timeout_ms if the server is slow.\n",
-			up ? budget_ms : 0, nats_dl.natsStatus_GetText(s));
-}
-
-/* 0 would be "wait for ever" to libnats */
-static int pool_drain_budget(void)
-{
-	return nats_pool_drain_timeout_ms > 0 ? nats_pool_drain_timeout_ms : 5000;
-}
-
 /* The end of a worker: it leaves through exit() (rpc_process_terminate(), the
- * core's SIGTERM handler), and no module callback runs in it. */
+ * core's SIGTERM handler), and no module callback runs in it.  It waits for
+ * nothing that was published: this only ends the thread of the resends, before
+ * exit() takes away what it uses, and names the messages that it still had. */
 void nats_pool_at_exit(void)
 {
 	sigset_t blocked;
-	int budget = pool_drain_budget();
 
 	/* a process forked by this one has the handles, not the threads */
 	if (!_nc || _nc_pid != getpid())
@@ -1966,12 +1898,7 @@ void nats_pool_at_exit(void)
 	if (pthread_sigmask(SIG_SETMASK, NULL, &blocked) != 0 ||
 			sigismember(&blocked, SIGTERM))
 		return;
-	if (atomic_load(&_closed)) {
-		pool_resend_stop();
-		return;
-	}
-	pool_flush(budget < POOL_EXIT_FLUSH_MAX_MS ? budget :
-		POOL_EXIT_FLUSH_MAX_MS);
+	pool_resend_stop();
 }
 
 natsConnection *nats_pool_get(void)
@@ -2283,8 +2210,9 @@ natsConnection *nats_pool_get(void)
 		if (atexit(nats_pool_at_exit) == 0)
 			_atexit_registered = 1;
 		else
-			LM_WARN("NATS pool: atexit failed: messages published just "
-				"before the shutdown can be lost\n");
+			LM_WARN("NATS pool: atexit failed: JetStream messages that "
+				"wait for a resend at the shutdown are lost without "
+				"a warning\n");
 	}
 
 	/* Degraded start: skip the connected bookkeeping -- the
@@ -2656,10 +2584,10 @@ static void pool_prefork_teardown(void)
  * threads may still be running when we enter this function:
  *
  * 1. KV handles destroyed first — they depend on _js.
- * 2. Flush: the JetStream acks, then what the server has yet to read
- *    (pool_flush()).  natsConnection_DrainTimeout() is no help: it returns
- *    at once and drains in the background.
- * 3. JetStream context destroyed — it depends on _nc — then the connection.
+ * 2. JetStream context destroyed — it depends on _nc — after a bounded wait
+ *    for the acks.
+ * 3. Connection drained, then destroyed.  natsConnection_DrainTimeout()
+ *    returns at once and drains in the background: it is no wait.
  * 4. Shared config freed last — it's SHM, no thread dependency.
  *
  * Thread safety: Must only be called from OpenSIPS process context
@@ -2687,7 +2615,9 @@ void nats_pool_unregister(void)
 
 void nats_pool_destroy(void)
 {
-	int i;
+	jsPubOptions po;
+	natsStatus s;
+	int i, budget_ms;
 
 	/* Idempotent: tolerate a direct call or a repeated last-unregister. */
 	if (!pool_cfg && !_nc && !_js) {
@@ -2706,17 +2636,34 @@ void nats_pool_destroy(void)
 	}
 	_kv_cache_cnt = 0;
 
-	/* Step 2: Flush */
-	if (_nc)
-		pool_flush(pool_drain_budget());
+	/* 0 would be "wait for ever" to libnats */
+	budget_ms = nats_pool_drain_timeout_ms > 0 ?
+		nats_pool_drain_timeout_ms : 5000;
 
-	/* Step 3: Destroy the JetStream context, then the connection */
-	atomic_store(&_closing, 1);
+	/* Step 2: Destroy the JetStream context (depends on _nc).  First wait
+	 * (bounded) for outstanding async publishes to be acked, so events
+	 * published just before shutdown are not silently abandoned when the
+	 * JS context is torn down. */
 	if (_js) {
+		nats_dl.jsPubOptions_Init(&po);
+		po.MaxWait = budget_ms;
+		(void)nats_dl.js_PublishAsyncComplete(_js, &po);
+		pool_resend_stop();
 		nats_dl.jsCtx_Destroy(_js);
 		_js = NULL;
 	}
+
+	/* Step 3: Drain, then destroy the connection.  Shutdown must complete,
+	 * whatever the drain returns. */
+	atomic_store(&_closing, 1);
 	if (_nc) {
+		s = nats_dl.natsConnection_DrainTimeout(_nc, budget_ms);
+		if (s != NATS_OK)
+			LM_WARN("NATS pool: connection drain returned %s after %d ms; "
+				"in-flight JetStream publishes may not have acked before "
+				"destroy.  Raise drain_timeout_ms (event_nats or "
+				"cachedb_nats) if you are seeing ack loss on shutdown.\n",
+				nats_dl.natsStatus_GetText(s), budget_ms);
 		nats_dl.natsConnection_Destroy(_nc);
 		_nc = NULL;
 	}

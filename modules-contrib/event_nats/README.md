@@ -572,11 +572,10 @@ modparam("event_nats", "max_reconnect", 30)
 
 
 Shutdown drain timeout, in milliseconds, for the connection shared by
-the NATS modules.  When OpenSIPS stops, every process waits for what it
-has published: for the JetStream acks first, then until the server has
-got the rest.  This parameter is the longest wait of a process, for both
-together; it waits 4000 ms at most, as OpenSIPS kills its processes after
-5 seconds.  What is not confirmed by then is logged.
+the NATS modules.  When OpenSIPS stops, the main process waits up to this
+time for the JetStream acks of what it has published itself.  The other
+processes do not wait: a message that one of them publishes just before the
+stop can be lost.
 
 
 Cross-DC deployments with high broker round-trip latency
@@ -953,9 +952,8 @@ none.  `0` disables all resends.  Values from `0` to `10`; any other value
 refuses startup.
 
 
-When OpenSIPS stops, a process waits for the messages that are still to be
-resent, within [drain_timeout_ms](#drain_timeout_ms-integer); the rest is
-lost, with the same warning.
+When OpenSIPS stops, a message that waits to be resent is lost, with the same
+warning.
 
 
 Every resend must reach the server within the duplicate window of the
