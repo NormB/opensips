@@ -161,6 +161,11 @@ class Lab:
                            stdin=subprocess.DEVNULL, text=True)
         return p.returncode, p.stdout
 
+    def noexp_bucket(self):
+        # a cluster that has just started can refuse it: 'no suitable peers'
+        self.until(lambda: self.cli('kv', 'add', NOEXP, '--history', str(self.history),
+                                    '--replicas', str(self.n))[0] == 0, 20, 'bucket ' + NOEXP)
+
     @staticmethod
     def until(cond, secs, what):
         end = time.time() + secs
@@ -341,7 +346,7 @@ def c_expiry(lab, args):
 
 def c_noexp(lab, args):
     """f: a bucket that takes no expiry, and the way out from the log"""
-    lab.cli('kv', 'add', NOEXP, '--history', str(lab.history), '--replicas', str(lab.n))
+    lab.noexp_bucket()
     lab.start_opensips()
     db = dict(db='nats:noexp')
     check(lab.do('store', 'f', val='old', **db)[0] == 1, 'f: a store without an expiry')
@@ -464,7 +469,7 @@ def c_old(lab, args):
 
 def c_memory(lab, args):
     """no memory lost over many calls, failures included"""
-    lab.cli('kv', 'add', NOEXP, '--history', str(lab.history), '--replicas', str(lab.n))
+    lab.noexp_bucket()
     lab.start_opensips()
 
     def loop(n):
